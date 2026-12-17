@@ -1,0 +1,5 @@
+# Build und Pakete
+build/
+dist/
+# Laufzeitdaten der portablen Fassung
+*.ini

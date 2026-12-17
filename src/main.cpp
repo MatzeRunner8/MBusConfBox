@@ -1,0 +1,2650 @@
+// MBusConfBox - Oberflaeche (Win32, ein Fenster mit Seitenleiste)
+#include <windows.h>
+#include <windowsx.h>
+#include <commctrl.h>
+#include <commdlg.h>
+#include <dbt.h>
+#include <shellapi.h>
+#include <shlwapi.h>
+#include <algorithm>
+#include <atomic>
+#include <cstdarg>
+#include <functional>
+#include <map>
+#include <memory>
+#include <string>
+#include <vector>
+#include "drivers.h"
+#include "master.h"
+#include "port.h"
+#include "theme.h"
+#include "version.h"
+
+using namespace gui;
+using mbus::Bytes;
+using mbus::Result;
+
+namespace {
+
+enum Page { PgRead, PgScan, PgIdent, PgCmd, PgRecord, PgRaw, PgDrivers, PgCount };
+
+enum : int {
+    ID_PORT = 100, ID_REFRESH, ID_BAUD, ID_ADDR, ID_READ, ID_CANCEL, ID_OPTO, ID_MDK, ID_RETRIES, ID_EXTRA, ID_NAV, ID_LOG, ID_STATUS,
+    ID_NKE = 200, ID_ALLTELE, ID_RECORDS, ID_COPY, ID_CSV,
+    ID_SC_PRIM = 300, ID_SC_FROM, ID_SC_TO, ID_SC_READ, ID_SC_SEC, ID_SC_MASK, ID_SC_MAN, ID_SC_START, ID_SC_LIST, ID_SC_USE,
+    ID_ID_PRIM = 400, ID_ID_PRIMBTN, ID_ID_ID, ID_ID_MAN, ID_ID_VER, ID_ID_MED, ID_ID_SECBTN, ID_ID_BAUD, ID_ID_BAUDBTN,
+    ID_CM_NKE = 500, ID_CM_RESETSUB, ID_CM_RESET, ID_CM_DESEL, ID_CM_FREEZE, ID_CM_LONG, ID_CM_SHORT, ID_CM_PROT,
+    ID_RC_DIF = 600, ID_RC_STOR, ID_RC_TARIF, ID_RC_SUB, ID_RC_VIF, ID_RC_VIFHEX, ID_RC_VAL, ID_RC_WRITE,
+    ID_RW_UD = 700, ID_RW_C, ID_RW_CI, ID_RW_DATA, ID_RW_FULL, ID_RW_HEX, ID_RW_REPLY, ID_RW_SEND,
+    ID_DR_LIST = 800, ID_DR_SCAN, ID_DR_INSTALL, ID_DR_DEVMGMT, ID_DR_VENDOR,
+};
+enum { TIMER_DEVCHANGE = 1 };
+enum {
+    IDM_COPY = 900, IDM_CSV, IDM_SAVELOG, IDM_CLEARLOG, IDM_EXIT, IDM_AUTOREAD, IDM_HELP, IDM_ABOUT, IDM_READ, IDM_RELEASE,
+    IDM_LANG0 = 920, IDM_THEME0 = 930
+};
+enum { WM_APP_LOG = WM_APP + 1, WM_APP_READ, WM_APP_FOUND, WM_APP_PROGRESS, WM_APP_DONE, WM_APP_OPENPORT, WM_APP_DRVDONE };
+
+const int kBauds[] = { 300, 600, 1200, 2400, 4800, 9600, 19200, 38400 };
+const int kExtra[] = { 0, 100, 200, 500, 1000, 2000, 5000 };
+
+struct Settings {
+    std::wstring port, addr = L"254", lang = L"auto";
+    int baud = 2400, retries = 3, extra = 0, page = PgRead;
+    bool opto = false, mdk = false, nke = true, allTele = true, autoRead = true;
+    int scanMode = 0, scanFrom = 0, scanTo = 250;
+    bool scanRead = true;
+    std::wstring scanMask = L"FFFFFFFF", scanMan;
+    int rcDif = 0, rcVif = 19;
+    std::wstring rcStor = L"0", rcTarif = L"0", rcSub = L"0", rcVifHex, rcVal;
+    int rawMode = 0;
+    std::wstring rawC = L"53", rawCi = L"51", rawData, rawHex;
+    bool rawReply = true;
+    ThemeMode theme = ThemeMode::System;
+    int x = INT_MIN, y = INT_MIN, w = 0, h = 0;
+    bool maximized = false;
+} g_set;
+
+struct Ctl {
+    HWND h;
+    int page;                                   // -1 = immer sichtbar
+    std::function<std::wstring()> text;         // Beschriftung (wird bei Sprachwechsel neu gesetzt)
+};
+
+struct Ui {
+    HWND lblPort, port, refresh, lblBaud, baud, lblAddr, addr, read, cancel, opto, mdk, lblRetries, retries, lblExtra, extra;
+    HWND nav, lblLog, log, status, tip;
+    HWND info, nke, allTele, records, copy, csv;
+    HWND scPrim, scFrom, scToLbl, scTo, scRead, scSec, scMask, scManLbl, scMan, scStart, scHint, scList, scUse;
+    HWND idHead1, idPrimLbl, idPrim, idPrimBtn, idHead2, idIdLbl, idId, idManLbl, idMan, idVerLbl, idVer, idMedLbl, idMed, idSecBtn, idHead3,
+        idBaudLbl, idBaud, idBaudBtn, idBaudNote;
+    HWND cmHead1, cmNke, cmNkeTxt, cmResetSub, cmReset, cmResetTxt, cmDesel, cmDeselTxt, cmHead2, cmWarn, cmFreeze, cmFreezeTxt, cmLong, cmLongTxt,
+        cmShort, cmShortTxt, cmProt, cmProtTxt;
+    HWND rcHead, rcDifLbl, rcDif, rcSTLbl, rcStor, rcTarif, rcSub, rcVifLbl, rcVif, rcVifHex, rcValLbl, rcVal, rcPrevLbl, rcPrev, rcWrite, rcNote;
+    HWND rwHead, rwUd, rwCLbl, rwC, rwCiLbl, rwCi, rwDataLbl, rwData, rwFull, rwHex, rwReply, rwSend, rwNote;
+    HWND drHead, drText, drList, drScan, drInstall, drDevmgmt, drVendor, drResult;
+} u;
+
+struct Job {
+    std::wstring title, port;
+    port::Port* dev = nullptr;                  // gehoert g_dev; bleibt nach dem Auftrag offen
+    bool quiet = false;                         // Fehler nur protokollieren, kein Meldungsfenster
+    mbus::Options opt;
+    std::function<Result(mbus::Master&)> work;
+    std::function<void()> onOk;                 // im Oberflaechen-Thread nach Erfolg
+    bool readAfter = false;
+    Result result = Result::Ok;
+    std::wstring openError;
+};
+
+HINSTANCE g_inst;
+HWND g_wnd;
+HFONT g_fUi, g_fBold, g_fHead, g_fMono;
+HIMAGELIST g_navImg;
+UINT g_dpi = 96;
+bool g_de = true;
+int g_page = PgRead;
+std::vector<Ctl> g_ctl;
+std::vector<port::PortInfo> g_ports;
+std::vector<mbus::Telegram> g_tele;
+std::vector<mbus::Found> g_found;
+std::vector<uint8_t> g_medCodes;
+std::unique_ptr<Job> g_job;
+std::unique_ptr<port::Port> g_dev;              // zuletzt benutzter Anschluss, bleibt offen (Busspannung an)
+std::wstring g_devName;
+std::vector<drivers::Adapter> g_adapters;       // Seite "Adapter und Treiber"
+std::vector<std::wstring> g_noDriverSeen;       // schon gemeldete Adapter ohne Treiber (Instanz-IDs)
+HANDLE g_drvThread = nullptr;
+std::map<std::wstring, std::wstring> g_drvNote;  // letztes Ergebnis der Treibersuche je Geraet
+std::wstring g_drvPending;                      // nach der Installation dessen Anschluss waehlen
+HANDLE g_thread = nullptr;
+std::atomic<bool> g_cancel{ false };
+bool g_closing = false;
+int g_rowH = 23;
+
+#define TR(d, e) (g_de ? L##d : L##e)
+#define TXT(d, e) [] { return std::wstring(TR(d, e)); }
+
+int S(int v) { return MulDiv(v, (int)g_dpi, 96); }
+
+std::wstring Fmt(const wchar_t* f, ...)
+{
+    wchar_t b[2048];
+    va_list a;
+    va_start(a, f);
+    _vsnwprintf_s(b, _TRUNCATE, f, a);
+    va_end(a);
+    return b;
+}
+
+std::wstring GetText(HWND h)
+{
+    int n = GetWindowTextLengthW(h);
+    std::wstring s((size_t)n, L'\0');
+    if (n) GetWindowTextW(h, s.data(), n + 1);
+    return s;
+}
+
+std::wstring Trim(const std::wstring& s)
+{
+    size_t a = s.find_first_not_of(L" \t\r\n"), b = s.find_last_not_of(L" \t\r\n");
+    return a == std::wstring::npos ? L"" : s.substr(a, b - a + 1);
+}
+
+bool Checked(HWND h) { return SendMessageW(h, BM_GETCHECK, 0, 0) == BST_CHECKED; }
+void SetCheck(HWND h, bool on) { SendMessageW(h, BM_SETCHECK, on ? BST_CHECKED : BST_UNCHECKED, 0); }
+int ComboSel(HWND h) { return (int)SendMessageW(h, CB_GETCURSEL, 0, 0); }
+
+int MsgBox(const std::wstring& text, UINT flags)
+{
+    return DarkMessageBox(g_wnd, text, APP_NAME, flags, TR("&Ja", "&Yes"), TR("&Nein", "&No"), L"OK", TR("Abbrechen", "Cancel"));
+}
+
+// ----------------------------------------------------------------------- Einstellungen (INI neben der EXE)
+
+std::wstring IniPath()
+{
+    wchar_t p[1024];
+    GetModuleFileNameW(nullptr, p, _countof(p));
+    PathRemoveFileSpecW(p);
+    return std::wstring(p) + L"\\MBusConfBox.ini";
+}
+
+std::wstring IniStr(const wchar_t* key, const std::wstring& def)
+{
+    wchar_t b[2048];
+    GetPrivateProfileStringW(L"Settings", key, def.c_str(), b, _countof(b), IniPath().c_str());
+    return b;
+}
+int IniInt(const wchar_t* key, int def) { return _wtoi(IniStr(key, std::to_wstring(def)).c_str()); }
+bool IniBool(const wchar_t* key, bool def) { return IniInt(key, def ? 1 : 0) != 0; }
+void IniSet(const wchar_t* key, const std::wstring& v) { WritePrivateProfileStringW(L"Settings", key, v.c_str(), IniPath().c_str()); }
+void IniSet(const wchar_t* key, int v) { IniSet(key, std::to_wstring(v)); }
+
+void LoadSettings()
+{
+    Settings& s = g_set;
+    s.port = IniStr(L"Port", L"");
+    s.baud = IniInt(L"Baud", 2400);
+    if (std::find(std::begin(kBauds), std::end(kBauds), s.baud) == std::end(kBauds)) s.baud = 2400;
+    s.addr = IniStr(L"Address", L"254");
+    s.retries = std::clamp(IniInt(L"Retries", 3), 0, 5);
+    s.extra = IniInt(L"ExtraTimeout", 0);
+    s.opto = IniBool(L"OpticalHead", false);
+    s.mdk = IniBool(L"InductiveHead", false);
+    s.nke = IniBool(L"ResetBeforeRead", true);
+    s.allTele = IniBool(L"ReadAllTelegrams", true);
+    s.autoRead = IniBool(L"ReadAfterWrite", true);
+    s.page = std::clamp(IniInt(L"Page", 0), 0, PgCount - 1);
+    s.scanMode = IniInt(L"ScanMode", 0) ? 1 : 0;
+    s.scanFrom = std::clamp(IniInt(L"ScanFrom", 0), 0, 250);
+    s.scanTo = std::clamp(IniInt(L"ScanTo", 250), 0, 250);
+    s.scanRead = IniBool(L"ScanReadInfo", true);
+    s.scanMask = IniStr(L"ScanMask", L"FFFFFFFF");
+    s.scanMan = IniStr(L"ScanManufacturer", L"");
+    s.rcDif = IniInt(L"RecordType", 0);
+    s.rcVif = IniInt(L"RecordUnit", 19);
+    s.rcStor = IniStr(L"RecordStorage", L"0");
+    s.rcTarif = IniStr(L"RecordTariff", L"0");
+    s.rcSub = IniStr(L"RecordSubunit", L"0");
+    s.rcVifHex = IniStr(L"RecordVifHex", L"");
+    s.rcVal = IniStr(L"RecordValue", L"");
+    s.rawMode = IniInt(L"RawMode", 0) ? 1 : 0;
+    s.rawC = IniStr(L"RawC", L"53");
+    s.rawCi = IniStr(L"RawCI", L"51");
+    s.rawData = IniStr(L"RawData", L"");
+    s.rawHex = IniStr(L"RawHex", L"");
+    s.rawReply = IniBool(L"RawWaitReply", true);
+    s.lang = IniStr(L"Language", L"auto");
+    s.theme = ParseThemeMode(IniStr(L"Theme", L"system"));
+    s.x = IniInt(L"X", INT_MIN);
+    s.y = IniInt(L"Y", INT_MIN);
+    s.w = IniInt(L"Width", 0);
+    s.h = IniInt(L"Height", 0);
+    s.maximized = IniBool(L"Maximized", false);
+}
+
+void SaveSettings()
+{
+    const Settings& s = g_set;
+    IniSet(L"Port", s.port);
+    IniSet(L"Baud", s.baud);
+    IniSet(L"Address", s.addr);
+    IniSet(L"Retries", s.retries);
+    IniSet(L"ExtraTimeout", s.extra);
+    IniSet(L"OpticalHead", s.opto);
+    IniSet(L"InductiveHead", s.mdk);
+    IniSet(L"ResetBeforeRead", s.nke);
+    IniSet(L"ReadAllTelegrams", s.allTele);
+    IniSet(L"ReadAfterWrite", s.autoRead);
+    IniSet(L"Page", s.page);
+    IniSet(L"ScanMode", s.scanMode);
+    IniSet(L"ScanFrom", s.scanFrom);
+    IniSet(L"ScanTo", s.scanTo);
+    IniSet(L"ScanReadInfo", s.scanRead);
+    IniSet(L"ScanMask", s.scanMask);
+    IniSet(L"ScanManufacturer", s.scanMan);
+    IniSet(L"RecordType", s.rcDif);
+    IniSet(L"RecordUnit", s.rcVif);
+    IniSet(L"RecordStorage", s.rcStor);
+    IniSet(L"RecordTariff", s.rcTarif);
+    IniSet(L"RecordSubunit", s.rcSub);
+    IniSet(L"RecordVifHex", s.rcVifHex);
+    IniSet(L"RecordValue", s.rcVal);
+    IniSet(L"RawMode", s.rawMode);
+    IniSet(L"RawC", s.rawC);
+    IniSet(L"RawCI", s.rawCi);
+    IniSet(L"RawData", s.rawData);
+    IniSet(L"RawHex", s.rawHex);
+    IniSet(L"RawWaitReply", s.rawReply);
+    IniSet(L"Language", s.lang);
+    IniSet(L"Theme", ThemeModeName(s.theme));
+    if (s.x != INT_MIN) {
+        IniSet(L"X", s.x);
+        IniSet(L"Y", s.y);
+        IniSet(L"Width", s.w);
+        IniSet(L"Height", s.h);
+    }
+    IniSet(L"Maximized", s.maximized);
+}
+
+void ResolveLanguage()
+{
+    std::wstring l = g_set.lang;
+    wchar_t env[16];
+    if (GetEnvironmentVariableW(L"MBCB_LANG", env, _countof(env))) l = env;     // nur fuer Tests
+    if (_wcsicmp(l.c_str(), L"de") == 0) g_de = true;
+    else if (_wcsicmp(l.c_str(), L"en") == 0) g_de = false;
+    else g_de = PRIMARYLANGID(GetUserDefaultUILanguage()) == LANG_GERMAN;
+}
+
+// ----------------------------------------------------------------------- Hersteller und Geraete
+
+const wchar_t* ManufacturerName(const std::wstring& code)
+{
+    struct M { const wchar_t* c; const wchar_t* n; };
+    static const M tab[] = {
+        { L"ABB", L"ABB" }, { L"ACW", L"Itron (Actaris)" }, { L"AMT", L"Aquametro" }, { L"APA", L"Apator" }, { L"BEC", L"Berg" },
+        { L"DME", L"Diehl Metering" }, { L"DZG", L"DZG Metering" }, { L"EFE", L"Engelmann" }, { L"ELS", L"Elster" }, { L"ELV", L"Elvaco" },
+        { L"EMH", L"EMH metering" }, { L"EMU", L"EMU Elektronik" }, { L"GMC", L"GMC-I Messtechnik" }, { L"GWF", L"GWF" },
+        { L"HYD", L"Hydrometer" }, { L"ISK", L"Iskraemeco" }, { L"ITW", L"Itron" }, { L"KAM", L"Kamstrup" }, { L"KST", L"Kundo SystemTechnik" },
+        { L"LSE", L"Landis & Staefa" }, { L"LUG", L"Landis+Gyr" }, { L"MAD", L"Maddalena" }, { L"NZR", L"NZR" }, { L"QDS", L"Qundis" },
+        { L"REL", L"Relay" }, { L"SBC", L"Saia-Burgess" }, { L"SEN", L"Sensus" }, { L"SLB", L"Schlumberger" }, { L"SON", L"Sontex" },
+        { L"SPX", L"Sensus (Spanner-Pollux)" }, { L"TCH", L"Techem" }, { L"ZRI", L"Zenner" }, { L"ZRM", L"Zenner" },
+    };
+    for (const M& m : tab)
+        if (code == m.c) return m.n;
+    return nullptr;
+}
+
+std::wstring ManText(uint16_t man)
+{
+    std::wstring c = mbus::ManufacturerString(man);
+    const wchar_t* n = ManufacturerName(c);
+    return n ? c + L" (" + n + L")" : c;
+}
+
+// Relay-Geraete erkennt das Vorbild an der oberen Haelfte des Versionsbytes
+std::wstring DeviceName(const mbus::Header& h)
+{
+    if (!h.present || h.fixed || mbus::ManufacturerString(h.man) != L"REL") return {};
+    const wchar_t* n = nullptr;
+    switch (h.version >> 4) {
+    case 0x0: n = L"PadPuls M1"; break;
+    case 0x1: n = L"PadPuls M4"; break;
+    case 0x2: n = L"PadIn4"; break;
+    case 0x3: n = L"AnDi4"; break;
+    case 0x4: n = L"PadPuls M2"; break;
+    case 0x5: n = L"PadPuls M2W"; break;
+    case 0x9: n = L"CS-M-Bus"; break;
+    }
+    if (!n) return {};
+    return Fmt(TR("Relay %s (erkannt an Version %02X)", "Relay %s (identified by version %02X)"), n, h.version);
+}
+
+// ----------------------------------------------------------------------- Steuerelemente anlegen
+
+HWND Make(const wchar_t* cls, DWORD style, int id, int page, std::function<std::wstring()> text = nullptr, DWORD ex = 0)
+{
+    HWND h = CreateWindowExW(ex, cls, L"", WS_CHILD | style | ((page < 0 || page == g_page) ? WS_VISIBLE : 0), 0, 0, 10, 10, g_wnd,
+                             (HMENU)(INT_PTR)id, g_inst, nullptr);
+    g_ctl.push_back({ h, page, std::move(text) });
+    return h;
+}
+HWND Label(int page, std::function<std::wstring()> t, DWORD extra = SS_CENTERIMAGE)
+{
+    return Make(WC_STATICW, SS_LEFT | SS_NOPREFIX | extra, 0, page, std::move(t));
+}
+HWND Edit(int page, int id, DWORD extra = 0) { return Make(WC_EDITW, WS_TABSTOP | ES_AUTOHSCROLL | extra, id, page, nullptr, WS_EX_CLIENTEDGE); }
+HWND Combo(int page, int id) { return Make(WC_COMBOBOXW, WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWNLIST, id, page); }
+HWND Button(int page, int id, std::function<std::wstring()> t) { return Make(WC_BUTTONW, WS_TABSTOP | BS_PUSHBUTTON, id, page, std::move(t)); }
+HWND Check(int page, int id, std::function<std::wstring()> t) { return Make(WC_BUTTONW, WS_TABSTOP | BS_AUTOCHECKBOX, id, page, std::move(t)); }
+HWND Radio(int page, int id, std::function<std::wstring()> t) { return Make(WC_BUTTONW, WS_TABSTOP | BS_RADIOBUTTON, id, page, std::move(t)); }
+HWND List(int page, int id, DWORD style)
+{
+    HWND h = Make(WC_LISTVIEWW, WS_TABSTOP | LVS_REPORT | LVS_SHOWSELALWAYS | style, id, page, nullptr, WS_EX_CLIENTEDGE);
+    ListView_SetExtendedListViewStyle(h, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER | LVS_EX_LABELTIP);
+    return h;
+}
+
+void AddTip(HWND ctl, std::function<std::wstring()> text)
+{
+    // Text wird bei Bedarf abgefragt (LPSTR_TEXTCALLBACK), damit der Sprachwechsel greift
+    TTTOOLINFOW ti{ sizeof ti };
+    ti.uFlags = TTF_IDISHWND | TTF_SUBCLASS;
+    ti.hwnd = g_wnd;
+    ti.uId = (UINT_PTR)ctl;
+    ti.lpszText = LPSTR_TEXTCALLBACKW;
+    SendMessageW(u.tip, TTM_ADDTOOLW, 0, (LPARAM)&ti);
+    SetPropW(ctl, L"MBCB.Tip", (HANDLE) new std::function<std::wstring()>(std::move(text)));
+}
+
+void AddColumn(HWND lv, int i, int width, int fmt = LVCFMT_LEFT)
+{
+    LVCOLUMNW c{};
+    c.mask = LVCF_WIDTH | LVCF_FMT | LVCF_TEXT;
+    c.fmt = fmt;
+    c.cx = S(width);
+    c.pszText = (LPWSTR)L"";
+    ListView_InsertColumn(lv, i, &c);
+}
+
+void SetColumns(HWND lv, const std::vector<const wchar_t*>& names)
+{
+    for (int i = 0; i < (int)names.size(); ++i) {
+        LVCOLUMNW c{};
+        c.mask = LVCF_TEXT;
+        c.pszText = (LPWSTR)names[i];
+        ListView_SetColumn(lv, i, &c);
+    }
+}
+
+void SetCell(HWND lv, int row, int col, const std::wstring& s)
+{
+    if (col == 0) {
+        LVITEMW it{};
+        it.mask = LVIF_TEXT;
+        it.iItem = row;
+        it.pszText = (LPWSTR)s.c_str();
+        ListView_InsertItem(lv, &it);
+    } else {
+        ListView_SetItemText(lv, row, col, (LPWSTR)s.c_str());
+    }
+}
+
+// ----------------------------------------------------------------------- Auswahllisten
+
+struct DifType { uint8_t dif; int len; bool bcd; const wchar_t *de, *en; };
+const DifType kDif[] = {
+    { 0x0C, 4, true, L"8 Ziffern BCD (DIF 0C)", L"8-digit BCD (DIF 0C)" },
+    { 0x0E, 6, true, L"12 Ziffern BCD (DIF 0E)", L"12-digit BCD (DIF 0E)" },
+    { 0x0B, 3, true, L"6 Ziffern BCD (DIF 0B)", L"6-digit BCD (DIF 0B)" },
+    { 0x0A, 2, true, L"4 Ziffern BCD (DIF 0A)", L"4-digit BCD (DIF 0A)" },
+    { 0x09, 1, true, L"2 Ziffern BCD (DIF 09)", L"2-digit BCD (DIF 09)" },
+    { 0x04, 4, false, L"Ganzzahl 32 Bit (DIF 04)", L"Integer 32 bit (DIF 04)" },
+    { 0x02, 2, false, L"Ganzzahl 16 Bit (DIF 02)", L"Integer 16 bit (DIF 02)" },
+    { 0x01, 1, false, L"Ganzzahl 8 Bit (DIF 01)", L"Integer 8 bit (DIF 01)" },
+    { 0x03, 3, false, L"Ganzzahl 24 Bit (DIF 03)", L"Integer 24 bit (DIF 03)" },
+    { 0x06, 6, false, L"Ganzzahl 48 Bit (DIF 06)", L"Integer 48 bit (DIF 06)" },
+    { 0x07, 8, false, L"Ganzzahl 64 Bit (DIF 07)", L"Integer 64 bit (DIF 07)" },
+};
+
+// Einheiten wie im Vorbild: VIF 00..1F, Heizkostenverteiler, beliebige VIF, dazu eigene VIF in Hex
+int VifCount() { return 32 + 3; }
+int VifCode(int i) { return i < 32 ? i : i == 32 ? 0x6E : i == 33 ? 0x7E : -1; }
+std::wstring VifLabel(int i)
+{
+    static const wchar_t* steps[4][8] = {
+        { L"1 mWh", L"10 mWh", L"100 mWh", L"1 Wh", L"10 Wh", L"100 Wh", L"1 kWh", L"10 kWh" },
+        { L"1 J", L"10 J", L"100 J", L"1 kJ", L"10 kJ", L"100 kJ", L"1 MJ", L"10 MJ" },
+        { L"1 ml", L"10 ml", L"100 ml", L"1 l", L"10 l", L"100 l", L"1 m³", L"10 m³" },
+        { L"1 g", L"10 g", L"100 g", L"1 kg", L"10 kg", L"100 kg", L"1 t", L"10 t" },
+    };
+    if (i < 32) {
+        const wchar_t* g = (i < 16) ? TR("Energie", "Energy") : (i < 24) ? TR("Volumen", "Volume") : TR("Masse", "Mass");
+        return Fmt(L"%s %s   (VIF %02X)", g, steps[i / 8][i % 8], i);
+    }
+    if (i == 32) return TR("Heizkostenverteiler-Einheiten   (VIF 6E)", "H.C.A. units   (VIF 6E)");
+    if (i == 33) return TR("beliebige Größe   (VIF 7E)", "any quantity   (VIF 7E)");
+    return TR("eigene VIF/VIFE in Hex …", "own VIF/VIFE in hex …");
+}
+
+struct ResetSub { int code; const wchar_t *de, *en; };
+const ResetSub kReset[] = {
+    { -1, L"ohne Subcode", L"without subcode" },
+    { 0x00, L"00 – alles", L"00 – all" },
+    { 0x10, L"10 – Benutzerdaten", L"10 – user data" },
+    { 0x20, L"20 – einfache Abrechnung (kurzes Telegramm)", L"20 – simple billing (short telegram)" },
+    { 0x30, L"30 – erweiterte Abrechnung (langes Telegramm)", L"30 – enhanced billing (long telegram)" },
+    { 0x40, L"40 – Mehrtarif-Abrechnung", L"40 – multi-tariff billing" },
+    { 0x50, L"50 – Momentanwerte", L"50 – instantaneous values" },
+    { 0x60, L"60 – Lastmanagement", L"60 – load management" },
+    { 0x80, L"80 – Installation und Inbetriebnahme", L"80 – installation and startup" },
+    { 0x90, L"90 – Test", L"90 – testing" },
+    { 0xA0, L"A0 – Kalibrierung", L"A0 – calibration" },
+    { 0xB0, L"B0 – Herstellung", L"B0 – manufacturing" },
+    { 0xC0, L"C0 – Entwicklung", L"C0 – development" },
+    { 0xD0, L"D0 – Selbsttest", L"D0 – self-test" },
+};
+
+void FillCombos()
+{
+    auto refill = [](HWND cb, int count, const std::function<std::wstring(int)>& text) {
+        int sel = ComboSel(cb);
+        SendMessageW(cb, CB_RESETCONTENT, 0, 0);
+        for (int i = 0; i < count; ++i) SendMessageW(cb, CB_ADDSTRING, 0, (LPARAM)text(i).c_str());
+        if (sel >= 0) SendMessageW(cb, CB_SETCURSEL, sel, 0);
+    };
+    refill(u.baud, _countof(kBauds), [](int i) { return std::to_wstring(kBauds[i]); });
+    refill(u.idBaud, _countof(kBauds), [](int i) { return std::to_wstring(kBauds[i]); });
+    refill(u.retries, 6, [](int i) { return std::to_wstring(i); });
+    refill(u.extra, _countof(kExtra), [](int i) { return Fmt(L"%d ms", kExtra[i]); });
+    refill(u.rcDif, _countof(kDif), [](int i) { return std::wstring(g_de ? kDif[i].de : kDif[i].en); });
+    refill(u.rcVif, VifCount(), [](int i) { return VifLabel(i); });
+    refill(u.cmResetSub, _countof(kReset), [](int i) { return std::wstring(g_de ? kReset[i].de : kReset[i].en); });
+    g_medCodes.clear();
+    g_medCodes.push_back(0xFF);
+    for (int m = 0; m <= 0x36; ++m) {
+        std::wstring n = mbus::MediumName((uint8_t)m, true);
+        if (n.rfind(L"reserviert", 0) == 0) continue;
+        g_medCodes.push_back((uint8_t)m);
+    }
+    refill(u.idMed, (int)g_medCodes.size(), [](int i) {
+        if (i == 0) return std::wstring(TR("unverändert", "unchanged"));
+        return Fmt(L"%02X – %s", g_medCodes[i], mbus::MediumName(g_medCodes[i], g_de).c_str());
+    });
+}
+
+void FillPorts()
+{
+    std::wstring cur;
+    int sel = ComboSel(u.port);
+    if (sel >= 0 && sel < (int)g_ports.size()) cur = g_ports[sel].name;
+    g_ports = port::Enumerate();
+    // zuerst der zuletzt gewaehlte Anschluss (kommt z. B. nach dem Wiedereinstecken zurueck)
+    for (const auto& pi : g_ports)
+        if (!g_set.port.empty() && _wcsicmp(pi.name.c_str(), g_set.port.c_str()) == 0) cur = g_set.port;
+    g_ports.push_back({ L"SIM", TR("SIM – Simulator (ohne Zähler ausprobieren)", "SIM – simulator (try without a meter)") });
+    SendMessageW(u.port, CB_RESETCONTENT, 0, 0);
+    int pick = 0;
+    for (int i = 0; i < (int)g_ports.size(); ++i) {
+        SendMessageW(u.port, CB_ADDSTRING, 0, (LPARAM)g_ports[i].label.c_str());
+        if (_wcsicmp(g_ports[i].name.c_str(), cur.c_str()) == 0) pick = i;
+    }
+    SendMessageW(u.port, CB_SETCURSEL, pick, 0);
+    // aufgeklappte Liste so breit, dass lange Geraetenamen ganz lesbar sind
+    HDC dc = GetDC(u.port);
+    HGDIOBJ old = SelectObject(dc, g_fUi);
+    int w = 0;
+    for (const auto& p : g_ports) {
+        SIZE sz{};
+        GetTextExtentPoint32W(dc, p.label.c_str(), (int)p.label.size(), &sz);
+        w = std::max(w, (int)sz.cx);
+    }
+    SelectObject(dc, old);
+    ReleaseDC(u.port, dc);
+    SendMessageW(u.port, CB_SETDROPPEDWIDTH, w + S(30), 0);
+}
+
+// ----------------------------------------------------------------------- Protokoll und Statuszeile
+
+void SetStatus(int part, const std::wstring& s) { SendMessageW(u.status, SB_SETTEXTW, part, (LPARAM)s.c_str()); }
+
+std::wstring Stamp()
+{
+    SYSTEMTIME t;
+    GetLocalTime(&t);
+    return Fmt(L"%02d:%02d:%02d.%03d", t.wHour, t.wMinute, t.wSecond, t.wMilliseconds);
+}
+
+void AppendLog(mbus::LogKind k, const std::wstring& text, const std::wstring& stamp)
+{
+    static const wchar_t* mark[] = { L"  ", L"\u2192 ", L"\u2190 ", L"! ", L"\u00D7 " };
+    std::wstring line = stamp + L"  " + mark[(int)k] + text + L"\r\n";
+    int len = GetWindowTextLengthW(u.log);
+    if (len > 400000) {                                  // aelteren Teil abschneiden
+        int cut = (int)SendMessageW(u.log, EM_LINEINDEX, (WPARAM)SendMessageW(u.log, EM_LINEFROMCHAR, 100000, 0) + 1, 0);
+        SendMessageW(u.log, EM_SETSEL, 0, cut);
+        SendMessageW(u.log, EM_REPLACESEL, FALSE, (LPARAM)L"");
+        len = GetWindowTextLengthW(u.log);
+    }
+    SendMessageW(u.log, EM_SETSEL, len, len);
+    SendMessageW(u.log, EM_REPLACESEL, FALSE, (LPARAM)line.c_str());
+}
+void LogUi(mbus::LogKind k, const std::wstring& text) { AppendLog(k, text, Stamp()); }
+
+struct LogMsg { mbus::LogKind kind; std::wstring text, stamp; };
+void PostLog(mbus::LogKind k, const std::wstring& s) { PostMessageW(g_wnd, WM_APP_LOG, 0, (LPARAM) new LogMsg{ k, s, Stamp() }); }
+void PostFound(const mbus::Found& f) { PostMessageW(g_wnd, WM_APP_FOUND, 0, (LPARAM) new mbus::Found(f)); }
+void PostProgress(int pos, int max, const std::wstring& t)
+{
+    PostMessageW(g_wnd, WM_APP_PROGRESS, MAKEWPARAM(pos, max), (LPARAM) new std::wstring(t));
+}
+
+// ----------------------------------------------------------------------- Seiten
+
+void UpdatePreview();
+
+void ShowPage(int p)
+{
+    if (p < 0 || p >= PgCount) return;
+    g_page = p;
+    g_set.page = p;
+    for (const Ctl& c : g_ctl)
+        if (c.page >= 0) ShowWindow(c.h, c.page == p ? SW_SHOWNA : SW_HIDE);
+    UpdatePreview();
+    if (ListView_GetNextItem(u.nav, -1, LVNI_SELECTED) != p) {
+        ListView_SetItemState(u.nav, p, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
+    }
+}
+
+bool AnyNeedsDriver()
+{
+    for (const auto& a : g_adapters)
+        if (a.NeedsDriver()) return true;
+    return false;
+}
+
+// Seitenleiste: Warnzeichen, solange ein Adapter keinen Treiber hat
+void UpdateNavDriverMark()
+{
+    std::wstring s = TR("Adapter und Treiber", "Adapters and drivers");
+    if (AnyNeedsDriver()) s += L"  (!)";
+    ListView_SetItemText(u.nav, PgDrivers, 0, (LPWSTR)s.c_str());
+}
+
+void FillNav()
+{
+    ListView_DeleteAllItems(u.nav);
+    const wchar_t* names[PgCount] = {
+        TR("Auslesen", "Read"), TR("Bus durchsuchen", "Scan bus"), TR("Adresse und Kennung", "Address and ID"),
+        TR("Befehle", "Commands"), TR("Datensatz schreiben", "Write record"), TR("Eigenes Telegramm", "Own telegram"),
+        TR("Adapter und Treiber", "Adapters and drivers"),
+    };
+    for (int i = 0; i < PgCount; ++i) SetCell(u.nav, i, 0, names[i]);
+    UpdateNavDriverMark();
+    ListView_SetItemState(u.nav, g_page, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
+}
+
+std::wstring InfoText()
+{
+    if (g_tele.empty())
+        return TR("Noch nichts gelesen. Oben Anschluss und Adresse wählen, dann „Lesen“ (F5).\n"
+                  "Ohne Zähler: Anschluss „SIM – Simulator“ wählen; dort antworten Geräte an den Adressen 1 bis 4.",
+                  "Nothing read yet. Choose port and address above, then “Read” (F5).\n"
+                  "Without a meter: choose the port “SIM – simulator”; devices answer at addresses 1 to 4.");
+    const mbus::Header& h = g_tele[0].h;
+    size_t nrec = 0;
+    for (auto& t : g_tele) nrec += t.records.size();
+    std::wstring s;
+    if (h.present)
+        s = Fmt(TR("Kennnummer %s      Hersteller %s      Version %02X      Medium %02X – %s", "ID %s      Manufacturer %s      Version %02X      Medium %02X – %s"),
+                h.idText.c_str(), h.fixed ? L"–" : ManText(h.man).c_str(), h.version, h.medium, mbus::MediumName(h.medium, g_de).c_str());
+    else
+        s = TR("Antwort ohne Kennnummer (kurzer oder fehlender Datenkopf)", "Reply without ID (short or missing header)");
+    s += L"\n" + Fmt(TR("Zugriffsnummer %u      Status %02X – %s      %u Telegramm(e), %u Datensätze", "Access number %u      Status %02X – %s      %u telegram(s), %u records"),
+                     h.access, h.status, mbus::StatusText(h.status, g_de).c_str(), (unsigned)g_tele.size(), (unsigned)nrec);
+    std::wstring dev = DeviceName(h);
+    if (!dev.empty()) s += L"\n" + std::wstring(TR("Gerät: ", "Device: ")) + dev;
+    for (auto& t : g_tele)
+        if (!t.error.empty()) {
+            s += L"\n" + std::wstring(TR("Hinweis: ", "Note: ")) + t.error;
+            break;
+        }
+    return s;
+}
+
+void FillRecords()
+{
+    SendMessageW(u.records, WM_SETREDRAW, FALSE, 0);
+    ListView_DeleteAllItems(u.records);
+    int row = 0;
+    for (size_t ti = 0; ti < g_tele.size(); ++ti) {
+        const mbus::Telegram& t = g_tele[ti];
+        for (const mbus::Record& r : t.records) {
+            SetCell(u.records, row, 0, std::to_wstring(row + 1));
+            SetCell(u.records, row, 1, r.name);
+            SetCell(u.records, row, 2, r.value);
+            SetCell(u.records, row, 3, r.unit);
+            SetCell(u.records, row, 4, mbus::FunctionName(r.function, g_de));
+            SetCell(u.records, row, 5, std::to_wstring(r.storage));
+            SetCell(u.records, row, 6, std::to_wstring(r.tariff));
+            SetCell(u.records, row, 7, std::to_wstring(r.subunit));
+            SetCell(u.records, row, 8, r.note);
+            SetCell(u.records, row, 9, mbus::HexString(r.dib) + L" | " + mbus::HexString(r.vib));
+            SetCell(u.records, row, 10, mbus::HexString(r.data));
+            ++row;
+        }
+        if (!t.manufacturerData.empty()) {
+            SetCell(u.records, row, 0, std::to_wstring(row + 1));
+            SetCell(u.records, row, 1, TR("Herstellerdaten", "Manufacturer data"));
+            SetCell(u.records, row, 2, Fmt(TR("%u Byte", "%u bytes"), (unsigned)t.manufacturerData.size()));
+            SetCell(u.records, row, 9, t.moreFollows ? L"1F" : L"0F");
+            SetCell(u.records, row, 10, mbus::HexString(t.manufacturerData));
+            ++row;
+        }
+    }
+    SendMessageW(u.records, WM_SETREDRAW, TRUE, 0);
+    InvalidateRect(u.records, nullptr, TRUE);
+    SetWindowTextW(u.info, InfoText().c_str());
+}
+
+std::wstring FoundText(const mbus::Found& f, int col)
+{
+    bool sec = f.haveSec || f.viaSecondary;
+    switch (col) {
+    case 0: return std::to_wstring(f.primary);
+    case 1: return sec ? mbus::BcdId(f.sec.id) : L"–";
+    case 2: return sec && f.sec.man != 0xFFFF ? ManText(f.sec.man) : L"–";
+    case 3: return sec && f.sec.version != 0xFF ? Fmt(L"%02X", f.sec.version) : L"–";
+    case 4: return sec && f.sec.medium != 0xFF ? Fmt(L"%02X – %s", f.sec.medium, mbus::MediumName(f.sec.medium, g_de).c_str()) : L"–";
+    default: return f.note;
+    }
+}
+
+void AddFoundRow(const mbus::Found& f)
+{
+    int row = ListView_GetItemCount(u.scList);
+    for (int c = 0; c < 6; ++c) SetCell(u.scList, row, c, FoundText(f, c));
+}
+
+void FillAdapters();
+
+void UpdateTexts()
+{
+    for (const Ctl& c : g_ctl)
+        if (c.text) SetWindowTextW(c.h, c.text().c_str());
+    SetColumns(u.records, { L"Nr", TR("Größe", "Quantity"), TR("Wert", "Value"), TR("Einheit", "Unit"), TR("Funktion", "Function"),
+                            TR("Speicher", "Storage"), TR("Tarif", "Tariff"), TR("Untereinh.", "Subunit"), TR("Zusatz", "Extension"),
+                            L"DIF | VIF", TR("Daten (hex)", "Data (hex)") });
+    SetColumns(u.scList, { TR("Primär", "Primary"), TR("Kennnummer", "ID"), TR("Hersteller", "Manufacturer"), L"Version", L"Medium",
+                           TR("Hinweis", "Note") });
+    SetColumns(u.drList, { TR("Anschluss", "Port"), TR("Gerät", "Device"), TR("Baustein", "Chip"), L"USB-ID", TR("Treiber", "Driver"),
+                           TR("Zustand", "State") });
+    FillCombos();
+    FillNav();
+    // Simulator-Eintrag der Portliste uebersetzen
+    if (!g_ports.empty()) FillPorts();
+    FillAdapters();
+    FillRecords();
+    SendMessageW(u.scList, WM_SETREDRAW, FALSE, 0);
+    ListView_DeleteAllItems(u.scList);
+    for (const auto& f : g_found) AddFoundRow(f);
+    SendMessageW(u.scList, WM_SETREDRAW, TRUE, 0);
+}
+
+// ----------------------------------------------------------------------- Datensatz bauen
+
+bool ParseUInt(const std::wstring& s, unsigned long long& v, unsigned long long max)
+{
+    std::wstring t = Trim(s);
+    if (t.empty() || t.size() > 20 || !std::all_of(t.begin(), t.end(), iswdigit)) return false;
+    wchar_t* e = nullptr;
+    v = wcstoull(t.c_str(), &e, 10);
+    return e && !*e && v <= max;
+}
+
+bool BuildRecord(Bytes& out, std::wstring& err)
+{
+    out.clear();
+    int di = ComboSel(u.rcDif);
+    if (di < 0 || di >= (int)_countof(kDif)) di = 0;
+    const DifType& dt = kDif[di];
+    unsigned long long stor, tar, sub;
+    if (!ParseUInt(GetText(u.rcStor), stor, 0x1FFFFFFFFULL) || !ParseUInt(GetText(u.rcTarif), tar, 0xFFFFF) || !ParseUInt(GetText(u.rcSub), sub, 0x3FF)) {
+        err = TR("Speicher, Tarif und Untereinheit müssen ganze Zahlen ab 0 sein.", "Storage, tariff and subunit must be whole numbers from 0.");
+        return false;
+    }
+    out.push_back((uint8_t)(dt.dif | ((stor & 1) << 6)));
+    unsigned long long s = stor >> 1, t = tar, n = sub;
+    int dife = 0;
+    while (s || t || n) {
+        if (++dife > 10) {
+            err = TR("Zu viele DIFE.", "Too many DIFEs.");
+            return false;
+        }
+        out.back() |= 0x80;
+        out.push_back((uint8_t)((s & 15) | ((t & 3) << 4) | ((n & 1) << 6)));
+        s >>= 4;
+        t >>= 2;
+        n >>= 1;
+    }
+    int vi = ComboSel(u.rcVif);
+    int code = VifCode(vi);
+    if (code >= 0) {
+        out.push_back((uint8_t)code);
+    } else {
+        Bytes v;
+        if (!mbus::ParseHex(GetText(u.rcVifHex), v) || v.empty()) {
+            err = TR("Eigene VIF bitte als Hexbytes eingeben, z. B. 13 oder FD 48.", "Please enter the own VIF as hex bytes, e.g. 13 or FD 48.");
+            return false;
+        }
+        for (size_t i = 0; i + 1 < v.size(); ++i)
+            if (!(v[i] & 0x80)) {
+                err = TR("Bei mehreren VIF-Bytes muss in allen außer dem letzten das Erweiterungsbit (80) gesetzt sein.",
+                         "With several VIF bytes, all but the last must have the extension bit (80) set.");
+                return false;
+            }
+        if (v.back() & 0x80) {
+            err = TR("Im letzten VIF-Byte darf das Erweiterungsbit (80) nicht gesetzt sein.", "The last VIF byte must not have the extension bit (80) set.");
+            return false;
+        }
+        out.insert(out.end(), v.begin(), v.end());
+    }
+    std::wstring val = Trim(GetText(u.rcVal));
+    if (val.empty()) {
+        err = TR("Bitte einen Wert eingeben.", "Please enter a value.");
+        return false;
+    }
+    if (dt.bcd) {
+        unsigned long long v;
+        if (!std::all_of(val.begin(), val.end(), iswdigit) || (int)val.size() > dt.len * 2 || !ParseUInt(val, v, ~0ULL)) {
+            err = Fmt(TR("Der Wert muss eine ganze Zahl mit höchstens %d Ziffern sein.", "The value must be a whole number with at most %d digits."), dt.len * 2);
+            return false;
+        }
+        for (int i = 0; i < dt.len; ++i) {
+            int lo = (int)(v % 10);
+            v /= 10;
+            int hi = (int)(v % 10);
+            v /= 10;
+            out.push_back((uint8_t)(hi << 4 | lo));
+        }
+    } else {
+        bool neg = val[0] == L'-';
+        unsigned long long v;
+        unsigned long long lim = dt.len >= 8 ? ~0ULL : ((1ULL << (dt.len * 8)) - 1);
+        if (!ParseUInt(neg ? val.substr(1) : val, v, neg ? (lim >> 1) + 1 : lim)) {
+            err = Fmt(TR("Der Wert passt nicht in %d Bit.", "The value does not fit into %d bits."), dt.len * 8);
+            return false;
+        }
+        if (neg) v = (unsigned long long)(-(long long)v);
+        for (int i = 0; i < dt.len; ++i) out.push_back((uint8_t)(v >> (8 * i)));
+    }
+    return true;
+}
+
+void UpdatePreview()
+{
+    ShowWindow(u.rcVifHex, (g_page == PgRecord && VifCode(ComboSel(u.rcVif)) < 0) ? SW_SHOWNA : SW_HIDE);
+    Bytes b;
+    std::wstring err;
+    SetWindowTextW(u.rcPrev, BuildRecord(b, err) ? (L"SND_UD  CI 51  " + mbus::HexString(b)).c_str() : err.c_str());
+}
+
+// ----------------------------------------------------------------------- Auftraege (laufen in eigenem Thread)
+
+void SetRunning(bool on)
+{
+    for (const Ctl& c : g_ctl) {
+        if (c.h == u.cancel || c.page == PgDrivers) continue;
+        wchar_t cls[32];
+        GetClassNameW(c.h, cls, 32);
+        if (_wcsicmp(cls, WC_BUTTONW) == 0 && (GetWindowLongW(c.h, GWL_STYLE) & BS_TYPEMASK) == BS_PUSHBUTTON) {
+            if (c.h == u.copy || c.h == u.csv || c.h == u.scUse) continue;
+            EnableWindow(c.h, !on);
+        }
+    }
+    EnableWindow(u.port, !on);
+    EnableWindow(u.baud, !on);
+    EnableWindow(u.cancel, on);
+    HMENU m = GetMenu(g_wnd);
+    EnableMenuItem(m, IDM_READ, on ? MF_GRAYED : MF_ENABLED);
+}
+
+DWORD WINAPI JobProc(void* p)
+{
+    Job* j = (Job*)p;
+    mbus::Master m(*j->dev, j->opt, [](mbus::LogKind k, const std::wstring& s) { PostLog(k, s); }, &g_cancel);
+    std::wstring err;
+    if (!m.Open(err)) {
+        j->openError = err;
+        j->result = Result::PortError;
+        j->dev->Close();
+    } else {
+        j->result = j->work(m);
+        m.Close();
+        if (j->result == Result::PortError) j->dev->Close();      // beim naechsten Auftrag neu oeffnen
+    }
+    PostMessageW(g_wnd, WM_APP_DONE, 0, 0);
+    return 0;
+}
+
+bool CollectOptions(mbus::Options& o, std::wstring& portName)
+{
+    int pi = ComboSel(u.port);
+    if (pi < 0 || pi >= (int)g_ports.size()) {
+        MsgBox(TR("Bitte einen Anschluss wählen.", "Please choose a port."), MB_OK | MB_ICONWARNING);
+        return false;
+    }
+    portName = g_ports[pi].name;
+    int bi = ComboSel(u.baud);
+    o.baud = kBauds[bi < 0 ? 3 : bi];
+    o.retries = std::max(0, ComboSel(u.retries));
+    o.extraTimeoutMs = kExtra[std::max(0, ComboSel(u.extra))];
+    o.opto = Checked(u.opto);
+    o.mdk = Checked(u.mdk);
+    o.de = g_de;
+    return true;
+}
+
+bool CollectTarget(mbus::Target& t, bool forRead)
+{
+    std::wstring err;
+    if (!mbus::ParseTarget(GetText(u.addr), t, err, g_de)) {
+        MsgBox(err, MB_OK | MB_ICONWARNING);
+        SetFocus(u.addr);
+        return false;
+    }
+    if (forRead && !t.secondary && t.primary == mbus::ADDR_BROADCAST) {
+        MsgBox(TR("Auf Adresse 255 (Rundruf) antwortet kein Zähler. Zum Lesen eine Primäradresse, 254 oder eine Sekundäradresse eingeben.",
+                  "No meter answers on address 255 (broadcast). To read, enter a primary address, 254 or a secondary address."),
+               MB_OK | MB_ICONWARNING);
+        return false;
+    }
+    return true;
+}
+
+bool DriverInstallRunning();
+
+void StartJob(const std::wstring& title, std::function<Result(mbus::Master&)> work, std::function<void()> onOk = nullptr, bool readAfter = false,
+              bool quiet = false)
+{
+    if (g_thread) return;
+    if (DriverInstallRunning()) {
+        if (!quiet) SetStatus(0, TR("Bitte warten – der Treiber wird gerade installiert …", "Please wait – the driver is being installed …"));
+        return;
+    }
+    auto j = std::make_unique<Job>();
+    if (!CollectOptions(j->opt, j->port)) return;
+    if (!g_dev || _wcsicmp(g_devName.c_str(), j->port.c_str()) != 0) {
+        if (g_dev) g_dev->Close();
+        g_dev = port::IsSimulator(j->port) ? port::CreateSimulator() : port::CreateSerial(j->port);
+        g_devName = j->port;
+    }
+    j->dev = g_dev.get();
+    j->opt.keepOpen = true;
+    j->quiet = quiet;
+    j->title = title;
+    j->work = std::move(work);
+    j->onOk = std::move(onOk);
+    j->readAfter = readAfter;
+    g_cancel = false;
+    LogUi(mbus::LogKind::Info, Fmt(L"%s – %s, %d Baud%s", title.c_str(), j->port.c_str(), j->opt.baud,
+                                   j->opt.opto ? TR(", Optokopf", ", optical head") : L""));
+    SetStatus(0, title + L" …");
+    g_job = std::move(j);
+    SetRunning(true);
+    g_thread = CreateThread(nullptr, 0, JobProc, g_job.get(), 0, nullptr);
+    if (!g_thread) {
+        g_job.reset();
+        SetRunning(false);
+        SetStatus(0, TR("Fehler", "Error"));
+    }
+}
+
+void StartRead()
+{
+    mbus::Target t;
+    if (!CollectTarget(t, true)) return;
+    bool nke = Checked(u.nke), all = Checked(u.allTele);
+    ShowPage(PgRead);
+    StartJob(TR("Lesen", "Read"), [t, nke, all](mbus::Master& m) {
+        std::vector<mbus::Telegram> ts;
+        Result r = m.ReadAll(t, nke, all, ts);
+        if (!ts.empty()) PostMessageW(g_wnd, WM_APP_READ, 0, (LPARAM) new std::vector<mbus::Telegram>(std::move(ts)));
+        return r;
+    });
+}
+
+// Echten Anschluss gleich oeffnen, damit der Pegelwandler die Busspannung aufbaut, waehrend die Adresse
+// eingegeben wird (USB-Wandler schalten sie im Energiesparmodus ab)
+void OpenPortEarly()
+{
+    if (g_thread) return;
+    int pi = ComboSel(u.port);
+    if (pi < 0 || pi >= (int)g_ports.size() || port::IsSimulator(g_ports[pi].name)) return;
+    if (g_dev && g_dev->IsOpen() && _wcsicmp(g_devName.c_str(), g_ports[pi].name.c_str()) == 0) return;
+    StartJob(TR("Anschluss öffnen", "Open port"), [](mbus::Master&) { return Result::Ok; }, nullptr, false, true);
+}
+
+void ReleasePort()
+{
+    if (g_thread || !g_dev || !g_dev->IsOpen()) return;
+    g_dev->Close();
+    LogUi(mbus::LogKind::Info, g_devName + TR(" freigegeben", " released"));
+}
+
+// ----------------------------------------------------------------------- Adapter und Treiber
+
+void UpdatePortStatus();
+
+struct DrvJob {
+    bool install = false;
+    std::wstring instanceId, name;
+    std::vector<std::wstring> ids;
+    drivers::WuResult res;
+};
+std::unique_ptr<DrvJob> g_drvJob;
+
+bool DriverInstallRunning() { return g_drvThread && g_drvJob && g_drvJob->install; }
+
+const drivers::Adapter* FindAdapter(const std::wstring& instanceId)
+{
+    for (const auto& a : g_adapters)
+        if (_wcsicmp(a.instanceId.c_str(), instanceId.c_str()) == 0) return &a;
+    return nullptr;
+}
+
+int SelectedAdapter()
+{
+    int i = ListView_GetNextItem(u.drList, -1, LVNI_SELECTED);
+    return i >= 0 && i < (int)g_adapters.size() ? i : -1;
+}
+
+std::wstring AdapterState(const drivers::Adapter& a)
+{
+    if (!a.hasProblem) return TR("in Ordnung", "OK");
+    if (a.NeedsDriver()) return Fmt(TR("kein Treiber (Code %lu)", "no driver (code %lu)"), a.problem);
+    if (a.problem == 22) return TR("deaktiviert", "disabled");
+    return Fmt(TR("Problem (Code %lu)", "problem (code %lu)"), a.problem);
+}
+
+std::wstring AdapterDriver(const drivers::Adapter& a)
+{
+    if (a.NeedsDriver()) return TR("fehlt", "missing");
+    std::wstring s = a.driverProvider;
+    if (!a.driverVersion.empty()) s += (s.empty() ? L"" : L" ") + a.driverVersion;
+    return s;
+}
+
+std::wstring AdapterChip(const drivers::Adapter& a)
+{
+    if (a.chip) return a.chip->name;
+    return a.IsUsb() ? TR("unbekannt", "unknown") : L"";
+}
+
+std::wstring InstallButtonText()
+{
+    int i = SelectedAdapter();
+    if (i >= 0 && !g_adapters[i].NeedsDriver()) return TR("Bei Windows Update nach neuerem Treiber suchen …", "Look for a newer driver on Windows Update …");
+    return TR("Treiber über Windows Update installieren …", "Install driver via Windows Update …");
+}
+
+void UpdateDriverButtons()
+{
+    int i = SelectedAdapter();
+    bool busy = g_drvThread != nullptr;
+    EnableWindow(u.drScan, !busy);
+    EnableWindow(u.drInstall, !busy && i >= 0 && !g_adapters[i].MatchIds().empty());
+    EnableWindow(u.drVendor, i >= 0 && g_adapters[i].chip && g_adapters[i].chip->vendorUrl);
+    SetWindowTextW(u.drInstall, InstallButtonText().c_str());
+}
+
+void ShowAdapterDetails()
+{
+    int i = SelectedAdapter();
+    std::wstring s;
+    if (g_adapters.empty())
+        s = TR("Kein serieller Anschluss und kein USB-Seriell-Adapter gefunden. Adapter anstecken – die Liste aktualisiert sich von selbst.",
+               "No serial port and no USB serial adapter found. Plug in the adapter – the list updates by itself.");
+    else if (i < 0)
+        s = TR("Einen Adapter in der Liste wählen.", "Choose an adapter in the list.");
+    else {
+        const auto& a = g_adapters[i];
+        s = a.name + (a.port.empty() ? std::wstring() : L" – " + a.port) + L"\n";
+        if (a.IsUsb()) s += Fmt(TR("Baustein: %s (USB %s)\n", "Chip: %s (USB %s)\n"), AdapterChip(a).c_str(), a.UsbId().c_str());
+        s += Fmt(TR("Treiber: %s – %s", "Driver: %s – %s"), AdapterDriver(a).c_str(), AdapterState(a).c_str());
+        auto it = g_drvNote.find(a.instanceId);
+        if (it != g_drvNote.end())
+            s += L"\n" + it->second;
+        else if (a.NeedsDriver())
+            s += TR("\nMit dem Knopf unten sucht MBusConfBox bei Windows Update nach dem passenden Treiber und installiert ihn nach Rückfrage.",
+                    "\nThe button below looks for the matching driver on Windows Update and installs it after asking you.");
+    }
+    SetWindowTextW(u.drResult, s.c_str());
+    UpdateDriverButtons();
+}
+
+// Adapter neu einlesen; die Auswahl bleibt, sonst: Adapter ohne Treiber, dann der gewaehlte Anschluss
+void FillAdapters()
+{
+    std::wstring sel;
+    if (int i = SelectedAdapter(); i >= 0) sel = g_adapters[i].instanceId;
+    g_adapters = drivers::Scan();
+    std::wstring curPort;
+    if (int pi = ComboSel(u.port); pi >= 0 && pi < (int)g_ports.size()) curPort = g_ports[pi].name;
+    int pick = -1, noDrv = -1, onPort = -1;
+    SendMessageW(u.drList, WM_SETREDRAW, FALSE, 0);
+    ListView_DeleteAllItems(u.drList);
+    for (int r = 0; r < (int)g_adapters.size(); ++r) {
+        const auto& a = g_adapters[r];
+        SetCell(u.drList, r, 0, a.port.empty() ? L"–" : a.port);
+        SetCell(u.drList, r, 1, a.name);
+        SetCell(u.drList, r, 2, AdapterChip(a));
+        SetCell(u.drList, r, 3, a.UsbId());
+        SetCell(u.drList, r, 4, AdapterDriver(a));
+        SetCell(u.drList, r, 5, AdapterState(a));
+        if (!sel.empty() && _wcsicmp(a.instanceId.c_str(), sel.c_str()) == 0) pick = r;
+        if (noDrv < 0 && a.NeedsDriver()) noDrv = r;
+        if (onPort < 0 && !a.port.empty() && _wcsicmp(a.port.c_str(), curPort.c_str()) == 0) onPort = r;
+    }
+    if (pick < 0) pick = noDrv >= 0 ? noDrv : onPort >= 0 ? onPort : g_adapters.empty() ? -1 : 0;
+    if (pick >= 0) ListView_SetItemState(u.drList, pick, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
+    SendMessageW(u.drList, WM_SETREDRAW, TRUE, 0);
+    UpdateNavDriverMark();
+    ShowAdapterDetails();
+}
+
+// Neue Adapter ohne Treiber einmal im Protokoll melden
+void AnnounceMissingDrivers()
+{
+    for (const auto& a : g_adapters) {
+        if (!a.NeedsDriver() || std::find(g_noDriverSeen.begin(), g_noDriverSeen.end(), a.instanceId) != g_noDriverSeen.end()) continue;
+        g_noDriverSeen.push_back(a.instanceId);
+        std::wstring chip = a.chip ? std::wstring(L", ") + a.chip->name : std::wstring();
+        LogUi(mbus::LogKind::Warn, Fmt(TR("USB-Adapter „%s“ (USB %s%s) hat keinen Treiber – Seite „Adapter und Treiber“ installiert ihn über Windows Update.",
+                                          "USB adapter “%s” (USB %s%s) has no driver – the page “Adapters and drivers” installs it via Windows Update."),
+                                       a.name.c_str(), a.UsbId().c_str(), chip.c_str()));
+        SetStatus(0, TR("USB-Adapter ohne Treiber gefunden", "USB adapter without driver found"));
+    }
+}
+
+// Ein Geraet kam oder ging: Adapter- und Anschlussliste nachziehen, gewaehlten Anschluss wieder oeffnen
+void OnDevicesChanged()
+{
+    FillAdapters();
+    AnnounceMissingDrivers();
+    if (g_thread) return;
+    if (g_dev && g_dev->IsOpen() && !g_dev->Alive()) {
+        g_dev->Close();
+        LogUi(mbus::LogKind::Info, g_devName + TR(" wurde getrennt", " was disconnected"));
+    }
+    if (!g_drvPending.empty()) {
+        const drivers::Adapter* a = FindAdapter(g_drvPending);
+        if (a && !a->port.empty() && !a->hasProblem) {
+            g_set.port = a->port;
+            g_drvPending.clear();
+        }
+    }
+    FillPorts();
+    UpdatePortStatus();
+    OpenPortEarly();
+}
+
+DWORD WINAPI DrvProc(void* p)
+{
+    DrvJob* j = (DrvJob*)p;
+    if (j->install) {
+        CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);   // fuer ShellExecuteEx
+        j->res = drivers::InstallElevated(g_wnd, j->ids);
+    } else {
+        CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+        j->res = drivers::SearchDriver(j->ids);
+    }
+    CoUninitialize();
+    PostMessageW(g_wnd, WM_APP_DRVDONE, 0, 0);
+    return 0;
+}
+
+void StartDriverJob(const std::wstring& instanceId, bool install)
+{
+    const drivers::Adapter* a = FindAdapter(instanceId);
+    if (g_drvThread || !a) return;
+    auto j = std::make_unique<DrvJob>();
+    j->install = install;
+    j->instanceId = a->instanceId;
+    j->name = a->name;
+    j->ids = a->MatchIds();
+    if (install) {
+        if (g_thread) {
+            MsgBox(TR("Bitte erst den laufenden Auftrag beenden.", "Please finish the running job first."), MB_OK | MB_ICONINFORMATION);
+            return;
+        }
+        // Anschluss freigeben, damit Windows den Treiber tauschen kann
+        if (g_dev && g_dev->IsOpen()) {
+            g_dev->Close();
+            LogUi(mbus::LogKind::Info, g_devName + TR(" für die Treiberinstallation freigegeben", " released for the driver installation"));
+            UpdatePortStatus();
+        }
+        LogUi(mbus::LogKind::Info, Fmt(TR("Installiere den Treiber für „%s“ über Windows Update (Windows fragt nach Administratorrechten) …",
+                                          "Installing the driver for “%s” via Windows Update (Windows asks for administrator rights) …"),
+                                       j->name.c_str()));
+        SetStatus(0, TR("Installiere Treiber …", "Installing driver …"));
+    } else {
+        LogUi(mbus::LogKind::Info, Fmt(TR("Suche bei Windows Update nach einem Treiber für „%s“ …", "Looking for a driver for “%s” on Windows Update …"),
+                                       j->name.c_str()));
+        SetStatus(0, TR("Suche bei Windows Update (dauert etwas) …", "Searching Windows Update (takes a moment) …"));
+    }
+    g_drvJob = std::move(j);
+    g_drvThread = CreateThread(nullptr, 0, DrvProc, g_drvJob.get(), 0, nullptr);
+    if (!g_drvThread) g_drvJob.reset();
+    UpdateDriverButtons();
+}
+
+void OnDriverDone()
+{
+    if (!g_drvThread) return;
+    WaitForSingleObject(g_drvThread, INFINITE);
+    CloseHandle(g_drvThread);
+    g_drvThread = nullptr;
+    std::unique_ptr<DrvJob> j = std::move(g_drvJob);
+    if (!j) return;
+    const drivers::WuResult& r = j->res;
+    const drivers::Adapter* a = FindAdapter(j->instanceId);
+    bool missing = a && a->NeedsDriver();
+    bool vendor = a && a->chip && a->chip->vendorUrl;
+    std::wstring note;
+    mbus::LogKind kind = mbus::LogKind::Info;
+    bool offerInstall = false, refresh = false;
+
+    if (!j->install) {
+        if (r.code == drivers::WuResult::Ok) {
+            note = Fmt(TR("Windows Update bietet an: %s", "Windows Update offers: %s"), r.title.c_str());
+            offerInstall = true;
+        } else if (r.code == drivers::WuResult::NotFound) {
+            note = missing ? TR("Windows Update bietet für dieses Gerät keinen Treiber an.", "Windows Update offers no driver for this device.")
+                           : TR("Windows Update bietet keinen neueren Treiber an – der installierte ist aktuell.",
+                                "Windows Update offers no newer driver – the installed one is up to date.");
+            if (missing) {
+                kind = mbus::LogKind::Warn;
+                if (vendor) note += TR(" Den Treiber gibt es auch beim Hersteller (Knopf „Herstellerseite“).", " The manufacturer also offers the driver (button “Manufacturer page”).");
+            }
+        } else {
+            kind = mbus::LogKind::Error;
+            note = Fmt(TR("Suche bei Windows Update fehlgeschlagen (Fehler 0x%08lX). Ist der PC mit dem Internet verbunden?",
+                          "Windows Update search failed (error 0x%08lX). Is the PC connected to the internet?"),
+                       (unsigned long)r.hr);
+        }
+    } else {
+        refresh = true;
+        switch (r.code) {
+        case drivers::WuResult::Ok:
+            note = r.reboot ? TR("Treiber installiert. Windows möchte neu starten, bevor er arbeitet.", "Driver installed. Windows wants to restart before it works.")
+                            : TR("Treiber installiert.", "Driver installed.");
+            g_drvPending = j->instanceId;
+            break;
+        case drivers::WuResult::Cancelled:
+            kind = mbus::LogKind::Warn;
+            note = TR("Installation abgebrochen – ohne Administratorrechte lässt sich kein Treiber installieren.",
+                      "Installation cancelled – a driver cannot be installed without administrator rights.");
+            break;
+        case drivers::WuResult::Eula:
+            kind = mbus::LogKind::Warn;
+            note = TR("Dieser Treiber verlangt eine Lizenzbestätigung. Bitte über Einstellungen → Windows Update → Erweiterte Optionen → Optionale Updates installieren.",
+                      "This driver requires accepting a license. Please install it via Settings → Windows Update → Advanced options → Optional updates.");
+            break;
+        case drivers::WuResult::NotFound:
+            kind = mbus::LogKind::Warn;
+            note = TR("Windows Update bietet den Treiber nicht mehr an.", "Windows Update no longer offers the driver.");
+            break;
+        default:
+            kind = mbus::LogKind::Error;
+            note = Fmt(TR("Installation fehlgeschlagen (Fehler 0x%08lX).", "Installation failed (error 0x%08lX)."), (unsigned long)r.hr);
+            break;
+        }
+    }
+    LogUi(kind, note);
+    SetStatus(0, note);
+    g_drvNote[j->instanceId] = Fmt(L"Windows Update (%s): %s", Stamp().c_str(), note.c_str());
+    if (refresh)
+        OnDevicesChanged();
+    else
+        ShowAdapterDetails();
+
+    if (offerInstall && !g_closing &&
+        MsgBox(Fmt(TR("Windows Update bietet für „%s“ diesen Treiber an:\n\n%s\n\nJetzt installieren? Windows fragt dafür nach Administratorrechten. "
+                      "Der Anschluss wird dazu freigegeben und danach wieder geöffnet.",
+                      "Windows Update offers this driver for “%s”:\n\n%s\n\nInstall it now? Windows asks for administrator rights. "
+                      "The port is released for this and opened again afterwards."),
+                   j->name.c_str(), r.title.c_str()),
+               MB_YESNO | MB_ICONQUESTION) == IDYES)
+        StartDriverJob(j->instanceId, true);
+}
+
+// Doppelklick: Anschluss des Adapters oben waehlen
+void UseAdapterPort()
+{
+    int i = SelectedAdapter();
+    if (i < 0 || g_adapters[i].port.empty() || g_thread) return;
+    g_set.port = g_adapters[i].port;
+    FillPorts();
+    UpdatePortStatus();
+    OpenPortEarly();
+}
+
+// Schreibauftrag an die eingestellte Adresse; vorher ggf. auswaehlen
+void StartWrite(const std::wstring& title, std::function<Result(mbus::Master&, uint8_t)> fn, std::function<void()> onOk = nullptr,
+                bool readAfter = true, bool warnAll = false)
+{
+    mbus::Target t;
+    if (!CollectTarget(t, false)) return;
+    if (!t.secondary && t.primary == mbus::ADDR_TEST && warnAll &&
+        MsgBox(TR("Auf Adresse 254 reagieren alle angeschlossenen Zähler. Nur verwenden, wenn genau ein Zähler am Bus hängt.\n\nTrotzdem senden?",
+                  "All connected meters react to address 254. Only use it with exactly one meter on the bus.\n\nSend anyway?"),
+               MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES)
+        return;
+    if (!t.secondary && t.primary == mbus::ADDR_BROADCAST &&
+        MsgBox(TR("Adresse 255 ist ein Rundruf: Alle Zähler führen den Befehl aus, keiner bestätigt ihn.\n\nTrotzdem senden?",
+                  "Address 255 is a broadcast: all meters execute the command, none acknowledges it.\n\nSend anyway?"),
+               MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES)
+        return;
+    bool again = readAfter && !(!t.secondary && t.primary == mbus::ADDR_BROADCAST);
+    StartJob(title, [t, fn](mbus::Master& m) {
+        Result r = m.Address(t);
+        if (r != Result::Ok) return r;
+        return fn(m, m.Addr(t));
+    }, std::move(onOk), again);
+}
+
+void StartScan()
+{
+    bool sec = Checked(u.scSec);
+    unsigned long long from = 0, to = 0;
+    std::wstring mask;
+    mbus::SecondaryAddress filter;
+    if (!sec) {
+        if (!ParseUInt(GetText(u.scFrom), from, 250) || !ParseUInt(GetText(u.scTo), to, 250) || from > to) {
+            MsgBox(TR("Bereich: zwei Primäradressen von 0 bis 250, die erste nicht größer als die zweite.",
+                      "Range: two primary addresses from 0 to 250, the first not larger than the second."),
+                   MB_OK | MB_ICONWARNING);
+            return;
+        }
+    } else {
+        for (wchar_t c : GetText(u.scMask))
+            if (c != L' ') mask += (wchar_t)towupper(c);
+        uint8_t tmp[4];
+        if (mask.size() != 8 || !mbus::ParseBcdId(mask, tmp, true)) {
+            MsgBox(TR("Das Suchmuster hat 8 Stellen: Ziffern oder F als Platzhalter, z. B. FFFFFFFF oder 1234FFFF.",
+                      "The search pattern has 8 places: digits or F as wildcard, e.g. FFFFFFFF or 1234FFFF."),
+                   MB_OK | MB_ICONWARNING);
+            return;
+        }
+        std::wstring man = Trim(GetText(u.scMan));
+        if (!man.empty() && !mbus::ManufacturerCode(man, filter.man)) {
+            MsgBox(TR("Hersteller: drei Buchstaben oder leer für alle.", "Manufacturer: three letters or empty for all."), MB_OK | MB_ICONWARNING);
+            return;
+        }
+    }
+    g_found.clear();
+    ListView_DeleteAllItems(u.scList);
+    bool readInfo = Checked(u.scRead);
+    StartJob(TR("Bus durchsuchen", "Scan bus"), [=](mbus::Master& m) {
+        if (sec) return mbus::ScanSecondary(m, mask, filter, PostFound, PostProgress);
+        return mbus::ScanPrimary(m, (int)from, (int)to, readInfo, PostFound, PostProgress);
+    });
+}
+
+void UseFound()
+{
+    int i = ListView_GetNextItem(u.scList, -1, LVNI_SELECTED);
+    if (i < 0 || i >= (int)g_found.size()) {
+        MsgBox(TR("Bitte zuerst einen Treffer in der Liste wählen.", "Please select a result in the list first."), MB_OK | MB_ICONINFORMATION);
+        return;
+    }
+    const mbus::Found& f = g_found[i];
+    std::wstring a;
+    if (!f.viaSecondary && f.note.empty()) a = std::to_wstring(f.primary);
+    else {
+        a = mbus::BcdId(f.sec.id);
+        if (f.sec.man != 0xFFFF) a += L" " + mbus::ManufacturerString(f.sec.man);
+        else a += L" *";
+        a += f.sec.version != 0xFF ? Fmt(L" %02X", f.sec.version) : L" *";
+        a += f.sec.medium != 0xFF ? Fmt(L" %02X", f.sec.medium) : L" *";
+    }
+    SetWindowTextW(u.addr, a.c_str());
+    SetStatus(0, TR("Adresse übernommen: ", "Address taken over: ") + a);
+}
+
+// ----------------------------------------------------------------------- Aktionen der Seiten
+
+void WritePrimary()
+{
+    unsigned long long a;
+    if (!ParseUInt(GetText(u.idPrim), a, 250)) {
+        MsgBox(TR("Neue Primäradresse: 0 bis 250.", "New primary address: 0 to 250."), MB_OK | MB_ICONWARNING);
+        return;
+    }
+    mbus::Target t;
+    std::wstring err;
+    bool primTarget = mbus::ParseTarget(GetText(u.addr), t, err, g_de) && !t.secondary;
+    uint8_t na = (uint8_t)a;
+    StartWrite(Fmt(TR("Primäradresse %u schreiben", "Write primary address %u"), na),
+               [na](mbus::Master& m, uint8_t addr) { return m.SndUd(addr, mbus::CI_DATA_SEND, mbus::CmdSetPrimary(na)); },
+               [na, primTarget] {
+                   if (primTarget) SetWindowTextW(u.addr, std::to_wstring(na).c_str());
+               },
+               true, true);
+}
+
+void WriteSecondary()
+{
+    mbus::SecondaryAddress s;
+    if (!mbus::ParseBcdId(Trim(GetText(u.idId)), s.id, false) || Trim(GetText(u.idId)).size() != 8) {
+        MsgBox(TR("Neue Kennnummer: genau 8 Ziffern.", "New ID: exactly 8 digits."), MB_OK | MB_ICONWARNING);
+        return;
+    }
+    std::wstring man = Trim(GetText(u.idMan)), ver = Trim(GetText(u.idVer));
+    if (!man.empty() && !mbus::ManufacturerCode(man, s.man)) {
+        MsgBox(TR("Hersteller: drei Buchstaben oder leer lassen.", "Manufacturer: three letters or leave empty."), MB_OK | MB_ICONWARNING);
+        return;
+    }
+    if (!ver.empty()) {
+        Bytes v;
+        if (!mbus::ParseHex(ver, v) || v.size() != 1) {
+            MsgBox(TR("Version: ein Byte in Hex (00 bis FE) oder leer lassen.", "Version: one hex byte (00 to FE) or leave empty."), MB_OK | MB_ICONWARNING);
+            return;
+        }
+        s.version = v[0];
+    }
+    int mi = ComboSel(u.idMed);
+    s.medium = (mi > 0 && mi < (int)g_medCodes.size()) ? g_medCodes[mi] : 0xFF;
+    bool onlyId = s.man == 0xFFFF && s.version == 0xFF && s.medium == 0xFF;
+    Bytes data = onlyId ? mbus::CmdSetId(s.id) : mbus::CmdSetSecondary(s);
+    mbus::Target t;
+    std::wstring err;
+    bool secTarget = mbus::ParseTarget(GetText(u.addr), t, err, g_de) && t.secondary;
+    std::wstring newAddr = mbus::BcdId(s.id);
+    StartWrite(onlyId ? TR("Kennnummer schreiben", "Write ID") : TR("Sekundäradresse schreiben", "Write secondary address"),
+               [data](mbus::Master& m, uint8_t addr) { return m.SndUd(addr, mbus::CI_DATA_SEND, data); },
+               [secTarget, newAddr] {
+                   if (secTarget) SetWindowTextW(u.addr, newAddr.c_str());
+               },
+               true, true);
+}
+
+void WriteBaud()
+{
+    int bi = ComboSel(u.idBaud);
+    if (bi < 0) return;
+    int nb = kBauds[bi];
+    mbus::Target t;
+    if (!CollectTarget(t, false)) return;
+    StartJob(Fmt(TR("Baudrate %d einstellen", "Set baud rate %d"), nb), [t, nb](mbus::Master& m) { return m.ChangeBaud(t, nb); },
+             [bi] { SendMessageW(u.baud, CB_SETCURSEL, bi, 0); });
+}
+
+void RelayCommand(int which)
+{
+    // 0 einfrieren, 1 langes Telegramm, 2 kurzes Telegramm, 3 Schreibschutz
+    if (which == 3 &&
+        MsgBox(TR("Schreibschutz setzen (0F 55)?\n\nDanach nimmt das Gerät keine Einstellungen mehr an. Ob und wie sich der Schutz "
+                  "wieder aufheben lässt, ist nicht bekannt.",
+                  "Set write protection (0F 55)?\n\nAfterwards the device no longer accepts settings. Whether and how the protection "
+                  "can be removed again is not known."),
+               MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES)
+        return;
+    const wchar_t* titles[] = { TR("Werte einfrieren", "Freeze values"), TR("Langes Telegramm", "Long telegram"),
+                                TR("Kurzes Telegramm", "Short telegram"), TR("Schreibschutz", "Write protection") };
+    StartWrite(titles[which], [which](mbus::Master& m, uint8_t a) {
+        if (which == 0) return m.SndUd(a, 0x54, {});
+        if (which == 3) return m.SndUd(a, mbus::CI_DATA_SEND, { 0x0F, 0x55 });
+        Result r = m.SndUd(a, mbus::CI_DATA_SEND, { 0x01, 0x7F, 0x00 });
+        if (r != Result::Ok) return r;
+        return m.SndUd(a, mbus::CI_APP_RESET, { (uint8_t)(which == 1 ? 0x30 : 0x20) });
+    }, nullptr, which != 3, true);
+}
+
+void AppReset()
+{
+    int i = ComboSel(u.cmResetSub);
+    if (i < 0) i = 0;
+    Bytes data;
+    if (kReset[i].code >= 0) data.push_back((uint8_t)kReset[i].code);
+    StartWrite(L"Application Reset", [data](mbus::Master& m, uint8_t a) { return m.SndUd(a, mbus::CI_APP_RESET, data); }, nullptr, false, false);
+}
+
+void SendNke()
+{
+    mbus::Target t;
+    if (!CollectTarget(t, false)) return;
+    StartJob(L"SND_NKE", [t](mbus::Master& m) {
+        if (!t.secondary) return m.SndNke(t.primary);
+        Result r = m.Address(t);
+        return r == Result::Ok ? m.SndNke(mbus::ADDR_NETWORK) : r;
+    });
+}
+
+void Deselect()
+{
+    StartJob(TR("Auswahl aufheben", "Deselect"), [](mbus::Master& m) { return m.SndNke(mbus::ADDR_NETWORK, 0); });
+}
+
+void WriteRecord()
+{
+    Bytes data;
+    std::wstring err;
+    if (!BuildRecord(data, err)) {
+        MsgBox(err, MB_OK | MB_ICONWARNING);
+        return;
+    }
+    if (MsgBox(TR("Diesen Datensatz an den Zähler schreiben?\n\n", "Write this record to the meter?\n\n") + mbus::HexString(data),
+               MB_YESNO | MB_ICONQUESTION) != IDYES)
+        return;
+    StartWrite(TR("Datensatz schreiben", "Write record"), [data](mbus::Master& m, uint8_t a) { return m.SndUd(a, mbus::CI_DATA_SEND, data); },
+               nullptr, true, true);
+}
+
+void SendRaw()
+{
+    bool full = Checked(u.rwFull), reply = Checked(u.rwReply);
+    Bytes tx;
+    mbus::Target t;
+    bool needTarget = !full;
+    if (full) {
+        if (!mbus::ParseHex(GetText(u.rwHex), tx) || tx.empty()) {
+            MsgBox(TR("Bitte das Telegramm als Hexbytes eingeben, z. B. 10 5B 01 5C 16.", "Please enter the telegram as hex bytes, e.g. 10 5B 01 5C 16."),
+                   MB_OK | MB_ICONWARNING);
+            return;
+        }
+    }
+    Bytes c, ci, data;
+    if (!full) {
+        if (!mbus::ParseHex(GetText(u.rwC), c) || c.size() != 1 || !mbus::ParseHex(GetText(u.rwCi), ci) || ci.size() > 1 ||
+            !mbus::ParseHex(GetText(u.rwData), data)) {
+            MsgBox(TR("C-Feld: ein Hexbyte; CI-Feld: ein Hexbyte oder leer (dann Kurztelegramm); Daten: Hexbytes.",
+                      "C field: one hex byte; CI field: one hex byte or empty (short frame); data: hex bytes."),
+                   MB_OK | MB_ICONWARNING);
+            return;
+        }
+        if (ci.empty() && !data.empty()) {
+            MsgBox(TR("Daten gehen nur zusammen mit einem CI-Feld.", "Data needs a CI field."), MB_OK | MB_ICONWARNING);
+            return;
+        }
+        if (!CollectTarget(t, false)) return;
+    }
+    StartJob(TR("Eigenes Telegramm", "Own telegram"), [=](mbus::Master& m) {
+        Bytes frame = tx;
+        if (needTarget) {
+            Result r = m.Address(t);
+            if (r != Result::Ok) return r;
+            uint8_t a = m.Addr(t);
+            frame = ci.empty() ? mbus::MakeShort(c[0], a) : mbus::MakeLong(c[0], a, ci[0], data);
+        }
+        mbus::Frame rx;
+        Result r = m.Raw(frame, reply, rx);
+        if (r == Result::Ok && rx.type == mbus::FrameType::Long && (rx.c & 0xCF) == mbus::C_RSP_UD) {
+            auto* ts = new std::vector<mbus::Telegram>(1);
+            mbus::DecodeResponse(rx, (*ts)[0], m.De());
+            m.Log(mbus::LogKind::Info, m.De() ? L"Antwort entschlüsselt – siehe Seite „Auslesen“" : L"Reply decoded – see page “Read”");
+            PostMessageW(g_wnd, WM_APP_READ, 0, (LPARAM)ts);
+        }
+        return r;
+    });
+}
+
+// ----------------------------------------------------------------------- Kopieren, Speichern
+
+std::wstring RecordsTable(wchar_t sep)
+{
+    auto q = [sep](const std::wstring& s) {
+        if (sep == L'\t' || (s.find(sep) == std::wstring::npos && s.find(L'"') == std::wstring::npos)) return s;
+        std::wstring r = L"\"";
+        for (wchar_t c : s) {
+            if (c == L'"') r += L'"';
+            r += c;
+        }
+        return r + L"\"";
+    };
+    std::wstring out;
+    const wchar_t* head[] = { L"Nr", TR("Telegramm", "Telegram"), TR("Größe", "Quantity"), TR("Wert", "Value"), TR("Einheit", "Unit"),
+                              TR("Funktion", "Function"), TR("Speicher", "Storage"), TR("Tarif", "Tariff"), TR("Untereinheit", "Subunit"),
+                              TR("Zusatz", "Extension"), L"DIF", L"VIF", TR("Daten", "Data") };
+    for (int i = 0; i < 13; ++i) out += (i ? std::wstring(1, sep) : L"") + head[i];
+    out += L"\r\n";
+    int n = 0;
+    for (size_t ti = 0; ti < g_tele.size(); ++ti)
+        for (const mbus::Record& r : g_tele[ti].records) {
+            std::wstring cols[] = { std::to_wstring(++n), std::to_wstring(ti + 1), r.name, r.value, r.unit, mbus::FunctionName(r.function, g_de),
+                                    std::to_wstring(r.storage), std::to_wstring(r.tariff), std::to_wstring(r.subunit), r.note,
+                                    mbus::HexString(r.dib), mbus::HexString(r.vib), mbus::HexString(r.data) };
+            for (int i = 0; i < 13; ++i) out += (i ? std::wstring(1, sep) : L"") + q(cols[i]);
+            out += L"\r\n";
+        }
+    return out;
+}
+
+void CopyRecords()
+{
+    if (g_tele.empty()) return;
+    std::wstring t = InfoText() + L"\r\n\r\n" + RecordsTable(L'\t');
+    if (!OpenClipboard(g_wnd)) return;
+    EmptyClipboard();
+    HGLOBAL g = GlobalAlloc(GMEM_MOVEABLE, (t.size() + 1) * sizeof(wchar_t));
+    if (g) {
+        memcpy(GlobalLock(g), t.c_str(), (t.size() + 1) * sizeof(wchar_t));
+        GlobalUnlock(g);
+        SetClipboardData(CF_UNICODETEXT, g);
+    }
+    CloseClipboard();
+    SetStatus(0, TR("Datensätze in die Zwischenablage kopiert", "Records copied to the clipboard"));
+}
+
+bool SaveUtf8(const std::wstring& path, const std::wstring& text)
+{
+    int n = WideCharToMultiByte(CP_UTF8, 0, text.c_str(), (int)text.size(), nullptr, 0, nullptr, nullptr);
+    std::string b = "\xEF\xBB\xBF";
+    b.resize(3 + (size_t)n);
+    WideCharToMultiByte(CP_UTF8, 0, text.c_str(), (int)text.size(), b.data() + 3, n, nullptr, nullptr);
+    HANDLE h = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    DWORD w = 0;
+    bool ok = WriteFile(h, b.data(), (DWORD)b.size(), &w, nullptr) && w == b.size();
+    CloseHandle(h);
+    return ok;
+}
+
+bool AskSavePath(std::wstring& path, const wchar_t* filter, const wchar_t* ext)
+{
+    wchar_t buf[MAX_PATH];
+    wcsncpy_s(buf, path.c_str(), _TRUNCATE);
+    OPENFILENAMEW of{ sizeof of };
+    of.hwndOwner = g_wnd;
+    of.lpstrFilter = filter;
+    of.lpstrFile = buf;
+    of.nMaxFile = MAX_PATH;
+    of.lpstrDefExt = ext;
+    of.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+    if (!GetSaveFileNameW(&of)) return false;
+    path = buf;
+    return true;
+}
+
+void SaveCsv()
+{
+    if (g_tele.empty()) {
+        MsgBox(TR("Es gibt noch keine gelesenen Datensätze.", "There are no records read yet."), MB_OK | MB_ICONINFORMATION);
+        return;
+    }
+    SYSTEMTIME st;
+    GetLocalTime(&st);
+    std::wstring id = g_tele[0].h.present ? g_tele[0].h.idText : L"MBus";
+    std::wstring path = Fmt(L"%s_%04d-%02d-%02d_%02d%02d.csv", id.c_str(), st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute);
+    if (!AskSavePath(path, TR("CSV-Datei (*.csv)\0*.csv\0Alle Dateien\0*.*\0", "CSV file (*.csv)\0*.csv\0All files\0*.*\0"), L"csv")) return;
+    if (!SaveUtf8(path, RecordsTable(L';'))) MsgBox(TR("Die Datei ließ sich nicht schreiben.", "The file could not be written."), MB_OK | MB_ICONERROR);
+    else SetStatus(0, TR("Gespeichert: ", "Saved: ") + path);
+}
+
+void SaveLog()
+{
+    std::wstring path = L"MBusConfBox-Protokoll.txt";
+    if (!AskSavePath(path, TR("Textdatei (*.txt)\0*.txt\0Alle Dateien\0*.*\0", "Text file (*.txt)\0*.txt\0All files\0*.*\0"), L"txt")) return;
+    if (!SaveUtf8(path, GetText(u.log))) MsgBox(TR("Die Datei ließ sich nicht schreiben.", "The file could not be written."), MB_OK | MB_ICONERROR);
+}
+
+// ----------------------------------------------------------------------- Menue, Hilfe
+
+HMENU BuildMenu()
+{
+    HMENU bar = CreateMenu();
+    HMENU file = CreatePopupMenu();
+    AppendMenuW(file, MF_STRING, IDM_READ, TR("Zähler &lesen\tF5", "&Read meter\tF5"));
+    AppendMenuW(file, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(file, MF_STRING, IDM_COPY, TR("Datensätze &kopieren", "&Copy records"));
+    AppendMenuW(file, MF_STRING, IDM_CSV, TR("Datensätze als &CSV speichern …\tStrg+S", "Save records as &CSV …\tCtrl+S"));
+    AppendMenuW(file, MF_STRING, IDM_SAVELOG, TR("&Protokoll speichern …", "Save &log …"));
+    AppendMenuW(file, MF_STRING, IDM_CLEARLOG, TR("Protokoll &leeren", "C&lear log"));
+    AppendMenuW(file, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(file, MF_STRING, IDM_RELEASE, TR("Anschluss &freigeben (für andere Programme)", "Release &port (for other programs)"));
+    AppendMenuW(file, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(file, MF_STRING, IDM_EXIT, TR("&Beenden", "E&xit"));
+    AppendMenuW(bar, MF_POPUP, (UINT_PTR)file, TR("&Datei", "&File"));
+
+    HMENU set = CreatePopupMenu();
+    AppendMenuW(set, MF_STRING | (g_set.autoRead ? MF_CHECKED : 0), IDM_AUTOREAD, TR("Nach dem Schreiben neu &lesen", "&Read again after writing"));
+    AppendMenuW(set, MF_SEPARATOR, 0, nullptr);
+    HMENU lang = CreatePopupMenu();
+    AppendMenuW(lang, MF_STRING, IDM_LANG0, TR("&Automatisch (Windows)", "&Automatic (Windows)"));
+    AppendMenuW(lang, MF_STRING, IDM_LANG0 + 1, L"&Deutsch");
+    AppendMenuW(lang, MF_STRING, IDM_LANG0 + 2, L"&English");
+    int li = _wcsicmp(g_set.lang.c_str(), L"de") == 0 ? 1 : _wcsicmp(g_set.lang.c_str(), L"en") == 0 ? 2 : 0;
+    CheckMenuRadioItem(lang, IDM_LANG0, IDM_LANG0 + 2, IDM_LANG0 + li, MF_BYCOMMAND);
+    AppendMenuW(set, MF_POPUP, (UINT_PTR)lang, TR("&Sprache", "&Language"));
+    HMENU th = CreatePopupMenu();
+    AppendMenuW(th, MF_STRING, IDM_THEME0, TR("Wie &Windows", "Like &Windows"));
+    AppendMenuW(th, MF_STRING, IDM_THEME0 + 1, TR("&Hell", "&Light"));
+    AppendMenuW(th, MF_STRING, IDM_THEME0 + 2, TR("&Dunkel", "&Dark"));
+    CheckMenuRadioItem(th, IDM_THEME0, IDM_THEME0 + 2, IDM_THEME0 + (int)g_set.theme, MF_BYCOMMAND);
+    AppendMenuW(set, MF_POPUP, (UINT_PTR)th, TR("&Darstellung", "&Appearance"));
+    AppendMenuW(bar, MF_POPUP, (UINT_PTR)set, TR("&Einstellungen", "&Settings"));
+
+    HMENU help = CreatePopupMenu();
+    AppendMenuW(help, MF_STRING, IDM_HELP, TR("&Kurzanleitung", "&Quick guide"));
+    AppendMenuW(help, MF_STRING, IDM_ABOUT, TR("&Info …", "&About …"));
+    AppendMenuW(bar, MF_POPUP, (UINT_PTR)help, TR("&Hilfe", "&Help"));
+    return bar;
+}
+
+void RebuildMenu()
+{
+    HMENU old = GetMenu(g_wnd);
+    SetMenu(g_wnd, BuildMenu());
+    if (old) DestroyMenu(old);
+    if (g_thread) EnableMenuItem(GetMenu(g_wnd), IDM_READ, MF_GRAYED);
+    DrawMenuBar(g_wnd);
+}
+
+void Help()
+{
+    MsgBox(TR("So geht’s:\n\n"
+              "1. Pegelwandler (M-Bus-Master) oder Optokopf anschließen und oben den COM-Anschluss wählen. "
+              "Zum Ausprobieren ohne Gerät gibt es den Anschluss „SIM – Simulator“.\n"
+              "2. Baudrate wählen (meist 2400) und die Adresse eintragen: 0–250 Primäradresse, 254 wenn genau ein Zähler "
+              "angeschlossen ist, oder die 8-stellige Kennnummer als Sekundäradresse.\n"
+              "3. „Lesen“ (F5) holt alle Datensätze. Unbekannte Adressen findet „Bus durchsuchen“.\n"
+              "4. Unter „Adresse und Kennung“ lassen sich Primäradresse, Kennnummer, Medium und Baudrate ändern; "
+              "„Datensatz schreiben“ setzt z. B. Zählerstände von Impulsadaptern.\n"
+              "5. Taucht der USB-Pegelwandler nicht als COM-Anschluss auf, fehlt meist der Treiber: Die Seite „Adapter und Treiber“ "
+              "installiert ihn über Windows Update.\n\n"
+              "Alle gesendeten und empfangenen Telegramme stehen unten im Protokoll.",
+              "How it works:\n\n"
+              "1. Connect a level converter (M-Bus master) or an optical head and choose the COM port above. "
+              "To try it without a device, use the port “SIM – simulator”.\n"
+              "2. Choose the baud rate (usually 2400) and enter the address: 0–250 primary address, 254 if exactly one meter "
+              "is connected, or the 8-digit ID as secondary address.\n"
+              "3. “Read” (F5) fetches all records. “Scan bus” finds unknown addresses.\n"
+              "4. “Address and ID” changes the primary address, ID, medium and baud rate; "
+              "“Write record” sets e.g. counter values of pulse adapters.\n"
+              "5. If the USB level converter does not show up as a COM port, its driver is usually missing: the page “Adapters and drivers” "
+              "installs it via Windows Update.\n\n"
+              "All sent and received telegrams are listed in the log at the bottom."),
+           MB_OK | MB_ICONINFORMATION);
+}
+
+void About()
+{
+    MsgBox(Fmt(TR("%s %s (Build %d)\n\nM-Bus-Zähler nach EN 13757 auslesen und einstellen: Datensätze im Klartext, Bus-Suche über "
+                  "Primär- und Sekundäradressen, Adresse, Kennnummer, Medium und Baudrate ändern, eigene Telegramme.\n\n"
+                  "Eigene Entwicklung (Clean-Room); Abläufe und Zeitverhalten nach einer Analyse von MBConf.\n\n"
+                  "Portabel: Die Einstellungen liegen in MBusConfBox.ini neben dem Programm. Keine Aktualisierungsprüfung; ins "
+                  "Internet geht nur die Treibersuche über Windows Update, und nur auf Knopfdruck.\n\n\u00A9 2026 justbox, MIT-Lizenz",
+                  "%s %s (build %d)\n\nRead and configure M-Bus meters according to EN 13757: records in plain text, bus scan via "
+                  "primary and secondary addresses, change address, ID, medium and baud rate, own telegrams.\n\n"
+                  "Own development (clean room); procedures and timing based on an analysis of MBConf.\n\n"
+                  "Portable: the settings are stored in MBusConfBox.ini next to the program. No update check; only the "
+                  "driver search via Windows Update goes online, and only when you click it.\n\n\u00A9 2026 justbox, MIT license"),
+               APP_NAME, APP_VERSION, APP_BUILD),
+           MB_OK | MB_ICONINFORMATION);
+}
+
+// ----------------------------------------------------------------------- Anordnung
+
+void CreateFonts()
+{
+    for (HFONT* f : { &g_fUi, &g_fBold, &g_fHead, &g_fMono })
+        if (*f) DeleteObject(*f);
+    auto mk = [](int pt10, int weight, const wchar_t* face) {
+        return CreateFontW(-MulDiv(pt10, (int)g_dpi, 720), 0, 0, 0, weight, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, face);
+    };
+    g_fUi = mk(90, FW_NORMAL, L"Segoe UI");
+    g_fBold = mk(90, FW_SEMIBOLD, L"Segoe UI");
+    g_fHead = mk(105, FW_SEMIBOLD, L"Segoe UI");
+    g_fMono = mk(90, FW_NORMAL, L"Consolas");
+    HDC dc = GetDC(g_wnd);
+    HGDIOBJ o = SelectObject(dc, g_fUi);
+    TEXTMETRICW tm;
+    GetTextMetricsW(dc, &tm);
+    SelectObject(dc, o);
+    ReleaseDC(g_wnd, dc);
+    g_rowH = tm.tmHeight + S(8);
+    if (g_navImg) ImageList_Destroy(g_navImg);
+    g_navImg = ImageList_Create(1, S(30), ILC_COLOR32, 1, 0);
+}
+
+void Place(HWND h, int x, int y, int w, int hgt) { SetWindowPos(h, nullptr, x, y, std::max(0, w), std::max(0, hgt), SWP_NOZORDER | SWP_NOACTIVATE); }
+
+void Layout()
+{
+    if (!u.status) return;
+    for (const Ctl& c : g_ctl) SendMessageW(c.h, WM_SETFONT, (WPARAM)g_fUi, FALSE);
+    for (HWND h : { u.read, u.idHead1, u.idHead2, u.idHead3, u.cmHead1, u.cmHead2, u.rcHead, u.rwHead, u.drHead }) SendMessageW(h, WM_SETFONT, (WPARAM)g_fHead, FALSE);
+    SendMessageW(u.read, WM_SETFONT, (WPARAM)g_fBold, FALSE);
+    for (HWND h : { u.log, u.rcPrev }) SendMessageW(h, WM_SETFONT, (WPARAM)g_fMono, FALSE);
+    SendMessageW(u.status, WM_SETFONT, (WPARAM)g_fUi, FALSE);
+    ListView_SetImageList(u.nav, g_navImg, LVSIL_SMALL);
+
+    RECT rc;
+    GetClientRect(g_wnd, &rc);
+    SendMessageW(u.status, WM_SIZE, 0, 0);
+    RECT sr;
+    GetWindowRect(u.status, &sr);
+    const int statusH = sr.bottom - sr.top;
+    int parts[2] = { std::max(S(200), (int)rc.right - S(280)), -1 };
+    SendMessageW(u.status, SB_SETPARTS, 2, (LPARAM)parts);
+
+    const int m = S(10), R = g_rowH, B = R + S(4), cw = rc.right, ch = rc.bottom - statusH;
+    // Kopfzeilen
+    int x = m, y = m;
+    Place(u.lblPort, x, y, S(70), R);
+    Place(u.port, x + S(72), y, S(300), S(300));
+    Place(u.refresh, x + S(376), y - S(1), S(30), B - S(2));
+    x += S(420);
+    Place(u.lblBaud, x, y, S(60), R);
+    Place(u.baud, x + S(62), y, S(80), S(300));
+    x += S(156);
+    Place(u.lblAddr, x, y, S(58), R);
+    Place(u.addr, x + S(60), y, S(190), R);
+    x += S(262);
+    Place(u.read, x, y - S(2), S(100), B);
+    Place(u.cancel, x + S(106), y - S(2), S(100), B);
+    y += R + S(8);
+    Place(u.opto, m, y, S(250), R);
+    Place(u.mdk, m + S(258), y, S(250), R);
+    x = m + S(520);
+    Place(u.lblRetries, x, y, S(110), R);
+    Place(u.retries, x + S(112), y, S(50), S(300));
+    x += S(176);
+    Place(u.lblExtra, x, y, S(110), R);
+    Place(u.extra, x + S(112), y, S(80), S(300));
+    const int top = y + R + S(12);
+
+    // Protokoll unten
+    int logH = std::max(S(110), (ch - top) * 28 / 100);
+    int logTop = ch - m - logH;
+    Place(u.lblLog, m, logTop - S(22), S(300), S(20));
+    Place(u.log, m, logTop, cw - 2 * m, logH);
+
+    // Seitenleiste und Seite
+    const int navW = S(180), areaBottom = logTop - S(28);
+    Place(u.nav, m, top, navW, areaBottom - top);
+    ListView_SetColumnWidth(u.nav, 0, navW - S(6));
+    const int px = m + navW + S(14), py = top, pw = cw - px - m, ph = areaBottom - top;
+
+    // --- Auslesen
+    Place(u.info, px, py, pw, S(54));
+    Place(u.nke, px, py + S(58), S(330), R);
+    Place(u.allTele, px + S(340), py + S(58), S(330), R);
+    Place(u.records, px, py + S(58) + R + S(6), pw, ph - (S(58) + R + S(6)) - B - S(8));
+    Place(u.copy, px, py + ph - B, S(120), B);
+    Place(u.csv, px + S(128), py + ph - B, S(190), B);
+
+    // --- Suche
+    Place(u.scPrim, px, py, S(190), R);
+    Place(u.scFrom, px + S(195), py, S(50), R);
+    Place(u.scToLbl, px + S(252), py, S(30), R);
+    Place(u.scTo, px + S(284), py, S(50), R);
+    Place(u.scRead, px + S(350), py, S(340), R);
+    Place(u.scSec, px, py + R + S(8), S(190), R);
+    Place(u.scMask, px + S(195), py + R + S(8), S(100), R);
+    Place(u.scManLbl, px + S(310), py + R + S(8), S(130), R);
+    Place(u.scMan, px + S(442), py + R + S(8), S(60), R);
+    int sy = py + 2 * (R + S(8)) + S(2);
+    Place(u.scStart, px, sy, S(150), B);
+    Place(u.scHint, px + S(160), sy, pw - S(160), B);
+    Place(u.scList, px, sy + B + S(8), pw, ph - (sy - py) - 2 * B - S(16));
+    Place(u.scUse, px, py + ph - B, S(200), B);
+
+    // --- Adresse und Kennung
+    {
+        const int lw = S(260), fx = px + lw + S(6);
+        int yy = py;
+        Place(u.idHead1, px, yy, pw, S(22));
+        yy += S(26);
+        Place(u.idPrimLbl, px, yy, lw, R);
+        Place(u.idPrim, fx, yy, S(70), R);
+        Place(u.idPrimBtn, fx + S(80), yy - S(2), S(130), B);
+        yy += R + S(22);
+        Place(u.idHead2, px, yy, pw, S(22));
+        yy += S(26);
+        Place(u.idIdLbl, px, yy, lw, R);
+        Place(u.idId, fx, yy, S(110), R);
+        yy += R + S(6);
+        Place(u.idManLbl, px, yy, lw, R);
+        Place(u.idMan, fx, yy, S(70), R);
+        yy += R + S(6);
+        Place(u.idVerLbl, px, yy, lw, R);
+        Place(u.idVer, fx, yy, S(70), R);
+        yy += R + S(6);
+        Place(u.idMedLbl, px, yy, lw, R);
+        Place(u.idMed, fx, yy, S(300), S(400));
+        yy += R + S(8);
+        Place(u.idSecBtn, fx, yy, S(130), B);
+        yy += B + S(22);
+        Place(u.idHead3, px, yy, pw, S(22));
+        yy += S(26);
+        Place(u.idBaudLbl, px, yy, lw, R);
+        Place(u.idBaud, fx, yy, S(90), S(300));
+        Place(u.idBaudBtn, fx + S(100), yy - S(2), S(130), B);
+        yy += R + S(8);
+        Place(u.idBaudNote, px, yy, pw, S(40));
+    }
+
+    // --- Befehle
+    {
+        const int bw = S(230), tx = px + bw + S(12);
+        int yy = py;
+        Place(u.cmHead1, px, yy, pw, S(22));
+        yy += S(26);
+        Place(u.cmNke, px, yy, bw, B);
+        Place(u.cmNkeTxt, tx, yy, pw - bw - S(12), B);
+        yy += B + S(8);
+        Place(u.cmResetSub, px, yy + S(1), bw, S(400));
+        Place(u.cmReset, tx, yy, S(110), B);
+        Place(u.cmResetTxt, tx + S(120), yy, pw - bw - S(132), B);
+        yy += B + S(8);
+        Place(u.cmDesel, px, yy, bw, B);
+        Place(u.cmDeselTxt, tx, yy, pw - bw - S(12), B);
+        yy += B + S(22);
+        Place(u.cmHead2, px, yy, pw, S(22));
+        yy += S(26);
+        Place(u.cmWarn, px, yy, pw, S(36));
+        yy += S(42);
+        for (auto [b, t] : { std::pair{ u.cmFreeze, u.cmFreezeTxt }, std::pair{ u.cmLong, u.cmLongTxt }, std::pair{ u.cmShort, u.cmShortTxt },
+                             std::pair{ u.cmProt, u.cmProtTxt } }) {
+            Place(b, px, yy, bw, B);
+            Place(t, tx, yy + S(5), pw - bw - S(12), B + S(16));
+            yy += B + S(12);
+        }
+    }
+
+    // --- Datensatz
+    {
+        const int lw = S(200), fx = px + lw + S(6);
+        int yy = py;
+        Place(u.rcHead, px, yy, pw, S(22));
+        yy += S(28);
+        Place(u.rcDifLbl, px, yy, lw, R);
+        Place(u.rcDif, fx, yy, S(260), S(400));
+        yy += R + S(8);
+        Place(u.rcSTLbl, px, yy, lw, R);
+        Place(u.rcStor, fx, yy, S(56), R);
+        Place(u.rcTarif, fx + S(64), yy, S(56), R);
+        Place(u.rcSub, fx + S(128), yy, S(56), R);
+        yy += R + S(8);
+        Place(u.rcVifLbl, px, yy, lw, R);
+        Place(u.rcVif, fx, yy, S(300), S(500));
+        Place(u.rcVifHex, fx + S(310), yy, S(100), R);
+        yy += R + S(8);
+        Place(u.rcValLbl, px, yy, lw, R);
+        Place(u.rcVal, fx, yy, S(180), R);
+        yy += R + S(8);
+        Place(u.rcPrevLbl, px, yy, lw, R);
+        Place(u.rcPrev, fx, yy, pw - lw - S(6), R);
+        yy += R + S(10);
+        Place(u.rcWrite, fx, yy, S(130), B);
+        yy += B + S(14);
+        Place(u.rcNote, px, yy, pw, S(60));
+    }
+
+    // --- Eigenes Telegramm
+    {
+        int yy = py;
+        Place(u.rwHead, px, yy, pw, S(22));
+        yy += S(28);
+        Place(u.rwUd, px, yy, pw, R);
+        yy += R + S(4);
+        int xx = px + S(22);
+        Place(u.rwCLbl, xx, yy, S(55), R);
+        Place(u.rwC, xx + S(57), yy, S(40), R);
+        xx += S(112);
+        Place(u.rwCiLbl, xx, yy, S(55), R);
+        Place(u.rwCi, xx + S(57), yy, S(40), R);
+        xx += S(112);
+        Place(u.rwDataLbl, xx, yy, S(85), R);
+        Place(u.rwData, xx + S(87), yy, px + pw - (xx + S(87)), R);
+        yy += R + S(14);
+        Place(u.rwFull, px, yy, pw, R);
+        yy += R + S(4);
+        Place(u.rwHex, px + S(22), yy, pw - S(22), R);
+        yy += R + S(14);
+        Place(u.rwReply, px, yy, S(300), R);
+        yy += R + S(10);
+        Place(u.rwSend, px, yy, S(130), B);
+        yy += B + S(14);
+        Place(u.rwNote, px, yy, pw, S(60));
+    }
+
+    // --- Adapter und Treiber
+    {
+        int yy = py;
+        Place(u.drHead, px, yy, pw, S(22));
+        yy += S(28);
+        Place(u.drText, px, yy, pw, S(38));
+        yy += S(44);
+        const int resH = S(66), by = py + ph - B;
+        int listH = std::max(S(60), by - S(10) - resH - S(8) - yy);
+        Place(u.drList, px, yy, pw, listH);
+        Place(u.drResult, px, yy + listH + S(8), pw, resH);
+        Place(u.drInstall, px, by, S(330), B);
+        Place(u.drScan, px + S(338), by, S(110), B);
+        Place(u.drDevmgmt, px + S(456), by, S(140), B);
+        Place(u.drVendor, px + S(604), by, S(140), B);
+    }
+    InvalidateRect(g_wnd, nullptr, TRUE);
+}
+
+// ----------------------------------------------------------------------- Fenster anlegen
+
+void CreateControls()
+{
+    // Kopf (immer sichtbar)
+    u.lblPort = Label(-1, TXT("Anschluss", "Port"));
+    u.port = Combo(-1, ID_PORT);
+    u.refresh = Button(-1, ID_REFRESH, [] { return std::wstring(L"\u21BB"); });
+    u.lblBaud = Label(-1, TXT("Baudrate", "Baud rate"));
+    u.baud = Combo(-1, ID_BAUD);
+    u.lblAddr = Label(-1, TXT("Adresse", "Address"));
+    u.addr = Edit(-1, ID_ADDR);
+    u.read = Button(-1, ID_READ, TXT("Lesen", "Read"));
+    u.cancel = Button(-1, ID_CANCEL, TXT("Abbrechen", "Cancel"));
+    u.opto = Check(-1, ID_OPTO, TXT("ZVEI-Optokopf (vorher wecken)", "ZVEI optical head (wake up first)"));
+    u.mdk = Check(-1, ID_MDK, TXT("Induktiver Kopf MDK (RTS aus)", "Inductive head MDK (RTS off)"));
+    u.lblRetries = Label(-1, TXT("Wiederholungen", "Retries"));
+    u.retries = Combo(-1, ID_RETRIES);
+    u.lblExtra = Label(-1, TXT("Zusatzwartezeit", "Extra wait"));
+    u.extra = Combo(-1, ID_EXTRA);
+    u.nav = Make(WC_LISTVIEWW, WS_TABSTOP | LVS_REPORT | LVS_NOCOLUMNHEADER | LVS_SINGLESEL | LVS_SHOWSELALWAYS | LVS_SHAREIMAGELISTS, ID_NAV, -1, nullptr, WS_EX_CLIENTEDGE);
+    ListView_SetExtendedListViewStyle(u.nav, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER);
+    AddColumn(u.nav, 0, 170);
+
+    // Auslesen
+    u.info = Label(PgRead, nullptr, 0);
+    u.nke = Check(PgRead, ID_NKE, TXT("Vorher zurücksetzen (SND_NKE)", "Reset first (SND_NKE)"));
+    u.allTele = Check(PgRead, ID_ALLTELE, TXT("Alle Telegramme lesen (mehrteilige Antworten)", "Read all telegrams (multi-part replies)"));
+    u.records = List(PgRead, ID_RECORDS, 0);
+    int w[] = { 40, 190, 120, 70, 100, 60, 45, 70, 160, 110, 160 };
+    for (int i = 0; i < 11; ++i) AddColumn(u.records, i, w[i], i == 2 ? LVCFMT_RIGHT : LVCFMT_LEFT);
+    u.copy = Button(PgRead, ID_COPY, TXT("Kopieren", "Copy"));
+    u.csv = Button(PgRead, ID_CSV, TXT("Als CSV speichern …", "Save as CSV …"));
+
+    // Bus durchsuchen
+    u.scPrim = Radio(PgScan, ID_SC_PRIM, TXT("Primäradressen von", "Primary addresses from"));
+    u.scFrom = Edit(PgScan, ID_SC_FROM, ES_NUMBER);
+    u.scToLbl = Label(PgScan, TXT("bis", "to"));
+    u.scTo = Edit(PgScan, ID_SC_TO, ES_NUMBER);
+    u.scRead = Check(PgScan, ID_SC_READ, TXT("Gefundene Geräte auslesen (Kennnummer, Medium)", "Read found devices (ID, medium)"));
+    u.scSec = Radio(PgScan, ID_SC_SEC, TXT("Sekundäradressen, Muster", "Secondary addresses, pattern"));
+    u.scMask = Edit(PgScan, ID_SC_MASK, ES_UPPERCASE);
+    u.scManLbl = Label(PgScan, TXT("Hersteller (optional)", "Manufacturer (optional)"));
+    u.scMan = Edit(PgScan, ID_SC_MAN, ES_UPPERCASE);
+    u.scStart = Button(PgScan, ID_SC_START, TXT("Suche starten", "Start scan"));
+    u.scHint = Label(PgScan, TXT("F im Muster = Platzhalter. Doppelklick auf einen Treffer übernimmt seine Adresse.",
+                                 "F in the pattern = wildcard. Double-click a result to take over its address."));
+    u.scList = List(PgScan, ID_SC_LIST, LVS_SINGLESEL);
+    int w2[] = { 60, 100, 200, 60, 200, 260 };
+    for (int i = 0; i < 6; ++i) AddColumn(u.scList, i, w2[i]);
+    u.scUse = Button(PgScan, ID_SC_USE, TXT("Als Adresse übernehmen", "Use as address"));
+
+    // Adresse und Kennung
+    u.idHead1 = Label(PgIdent, TXT("Primäradresse ändern", "Change primary address"));
+    u.idPrimLbl = Label(PgIdent, TXT("Neue Primäradresse (0–250)", "New primary address (0–250)"));
+    u.idPrim = Edit(PgIdent, ID_ID_PRIM, ES_NUMBER);
+    u.idPrimBtn = Button(PgIdent, ID_ID_PRIMBTN, TXT("Schreiben", "Write"));
+    u.idHead2 = Label(PgIdent, TXT("Kennnummer und Sekundäradresse ändern", "Change ID and secondary address"));
+    u.idIdLbl = Label(PgIdent, TXT("Neue Kennnummer (8 Ziffern)", "New ID (8 digits)"));
+    u.idId = Edit(PgIdent, ID_ID_ID, ES_NUMBER);
+    u.idManLbl = Label(PgIdent, TXT("Hersteller (leer = unverändert)", "Manufacturer (empty = unchanged)"));
+    u.idMan = Edit(PgIdent, ID_ID_MAN, ES_UPPERCASE);
+    u.idVerLbl = Label(PgIdent, TXT("Version in Hex (leer = unverändert)", "Version in hex (empty = unchanged)"));
+    u.idVer = Edit(PgIdent, ID_ID_VER, ES_UPPERCASE);
+    u.idMedLbl = Label(PgIdent, TXT("Medium", "Medium"));
+    u.idMed = Combo(PgIdent, ID_ID_MED);
+    u.idSecBtn = Button(PgIdent, ID_ID_SECBTN, TXT("Schreiben", "Write"));
+    u.idHead3 = Label(PgIdent, TXT("Baudrate des Zählers", "Baud rate of the meter"));
+    u.idBaudLbl = Label(PgIdent, TXT("Neue Baudrate", "New baud rate"));
+    u.idBaud = Combo(PgIdent, ID_ID_BAUD);
+    u.idBaudBtn = Button(PgIdent, ID_ID_BAUDBTN, TXT("Umstellen", "Change"));
+    u.idBaudNote = Label(PgIdent, TXT("Der Zähler bestätigt noch mit der alten Baudrate. Danach stellt MBusConfBox die Schnittstelle um und prüft die Verbindung.",
+                                      "The meter still acknowledges at the old baud rate. MBusConfBox then switches the port and checks the connection."), 0);
+
+    // Befehle
+    u.cmHead1 = Label(PgCmd, TXT("Standardbefehle (EN 13757)", "Standard commands (EN 13757)"));
+    u.cmNke = Button(PgCmd, ID_CM_NKE, TXT("Zurücksetzen (SND_NKE)", "Reset (SND_NKE)"));
+    u.cmNkeTxt = Label(PgCmd, TXT("Setzt die Verbindung zum Zähler zurück; er antwortet mit E5.", "Resets the link to the meter; it answers with E5."));
+    u.cmResetSub = Combo(PgCmd, ID_CM_RESETSUB);
+    u.cmReset = Button(PgCmd, ID_CM_RESET, TXT("Senden", "Send"));
+    u.cmResetTxt = Label(PgCmd, TXT("Application Reset (CI 50), wählt bei vielen Zählern den Telegramminhalt.", "Application reset (CI 50), selects the telegram content on many meters."));
+    u.cmDesel = Button(PgCmd, ID_CM_DESEL, TXT("Auswahl aufheben", "Deselect"));
+    u.cmDeselTxt = Label(PgCmd, TXT("Hebt eine Auswahl über die Sekundäradresse auf (SND_NKE an 253).", "Cancels a selection via secondary address (SND_NKE to 253)."));
+    u.cmHead2 = Label(PgCmd, TXT("Herstellerbefehle für Relay-Geräte (PadPuls, PadIn, AnDi)", "Manufacturer commands for Relay devices (PadPuls, PadIn, AnDi)"));
+    u.cmWarn = Label(PgCmd, TXT("Diese Befehle stammen aus der Analyse von MBConf und gelten nur für Relay-Geräte. Andere Zähler können sie anders deuten – vorher die Adresse prüfen.",
+                                "These commands come from the analysis of MBConf and apply to Relay devices only. Other meters may interpret them differently – check the address first."), 0);
+    u.cmFreeze = Button(PgCmd, ID_CM_FREEZE, TXT("Werte einfrieren", "Freeze values"));
+    u.cmFreezeTxt = Label(PgCmd, TXT("Speichert die aktuellen Zählerstände (CI 54).", "Stores the current counter values (CI 54)."), 0);
+    u.cmLong = Button(PgCmd, ID_CM_LONG, TXT("Langes Telegramm", "Long telegram"));
+    u.cmLongTxt = Label(PgCmd, TXT("Alle Werte senden (01 7F 00, danach Application Reset 30).", "Send all values (01 7F 00, then application reset 30)."), 0);
+    u.cmShort = Button(PgCmd, ID_CM_SHORT, TXT("Kurzes Telegramm", "Short telegram"));
+    u.cmShortTxt = Label(PgCmd, TXT("Nur die wichtigsten Werte senden (01 7F 00, danach Application Reset 20).", "Send only the main values (01 7F 00, then application reset 20)."), 0);
+    u.cmProt = Button(PgCmd, ID_CM_PROT, TXT("Schreibschutz setzen …", "Set write protection …"));
+    u.cmProtTxt = Label(PgCmd, TXT("0F 55 – danach nimmt das Gerät keine Einstellungen mehr an.", "0F 55 – afterwards the device no longer accepts settings."), 0);
+
+    // Datensatz
+    u.rcHead = Label(PgRecord, TXT("Datensatz an den Zähler schreiben (SND_UD, CI 51)", "Write a record to the meter (SND_UD, CI 51)"));
+    u.rcDifLbl = Label(PgRecord, TXT("Datenfeld", "Data field"));
+    u.rcDif = Combo(PgRecord, ID_RC_DIF);
+    u.rcSTLbl = Label(PgRecord, TXT("Speicher / Tarif / Untereinheit", "Storage / tariff / subunit"));
+    u.rcStor = Edit(PgRecord, ID_RC_STOR, ES_NUMBER);
+    u.rcTarif = Edit(PgRecord, ID_RC_TARIF, ES_NUMBER);
+    u.rcSub = Edit(PgRecord, ID_RC_SUB, ES_NUMBER);
+    u.rcVifLbl = Label(PgRecord, TXT("Größe und Auflösung", "Quantity and resolution"));
+    u.rcVif = Combo(PgRecord, ID_RC_VIF);
+    u.rcVifHex = Edit(PgRecord, ID_RC_VIFHEX, ES_UPPERCASE);
+    u.rcValLbl = Label(PgRecord, TXT("Wert (ganze Zahl)", "Value (whole number)"));
+    u.rcVal = Edit(PgRecord, ID_RC_VAL);
+    u.rcPrevLbl = Label(PgRecord, TXT("Telegrammdaten", "Telegram data"));
+    u.rcPrev = Label(PgRecord, nullptr);
+    u.rcWrite = Button(PgRecord, ID_RC_WRITE, TXT("Schreiben …", "Write …"));
+    u.rcNote = Label(PgRecord, TXT("Der Wert zählt in der gewählten Auflösung. Beispiel: 1234,567 m³ mit „Volumen 1 l“ ergibt 1234567. "
+                                   "Impulsadapter erwarten den Zählerstand meist als 8 Ziffern BCD. Vor dem Schreiben den aktuellen Datensatz "
+                                   "auf der Seite „Auslesen“ vergleichen (Spalte DIF | VIF).",
+                                   "The value counts in the chosen resolution. Example: 1234.567 m³ with “Volume 1 l” gives 1234567. "
+                                   "Pulse adapters usually expect the counter as 8-digit BCD. Before writing, compare the current record "
+                                   "on the page “Read” (column DIF | VIF)."), 0);
+
+    // Eigenes Telegramm
+    u.rwHead = Label(PgRaw, TXT("Eigenes Telegramm senden", "Send own telegram"));
+    u.rwUd = Radio(PgRaw, ID_RW_UD, TXT("An die eingestellte Adresse (Rahmen, Länge und Prüfsumme automatisch):", "To the address above (frame, length and checksum automatic):"));
+    u.rwCLbl = Label(PgRaw, TXT("C (hex)", "C (hex)"));
+    u.rwC = Edit(PgRaw, ID_RW_C, ES_UPPERCASE);
+    u.rwCiLbl = Label(PgRaw, TXT("CI (hex)", "CI (hex)"));
+    u.rwCi = Edit(PgRaw, ID_RW_CI, ES_UPPERCASE);
+    u.rwDataLbl = Label(PgRaw, TXT("Daten (hex)", "Data (hex)"));
+    u.rwData = Edit(PgRaw, ID_RW_DATA, ES_UPPERCASE);
+    u.rwFull = Radio(PgRaw, ID_RW_FULL, TXT("Bytes unverändert senden (hex):", "Send bytes unchanged (hex):"));
+    u.rwHex = Edit(PgRaw, ID_RW_HEX, ES_UPPERCASE);
+    u.rwReply = Check(PgRaw, ID_RW_REPLY, TXT("Antwort abwarten", "Wait for a reply"));
+    u.rwSend = Button(PgRaw, ID_RW_SEND, TXT("Senden", "Send"));
+    u.rwNote = Label(PgRaw, TXT("Ohne CI-Feld entsteht ein Kurztelegramm (z. B. C 5B = REQ_UD2). Antworten mit Messwerten erscheinen auf der Seite „Auslesen“. "
+                                "Ein FCB-Wechsel findet hier nicht statt.",
+                                "Without a CI field a short frame is sent (e.g. C 5B = REQ_UD2). Replies with readings appear on the page “Read”. "
+                                "There is no FCB toggling here."), 0);
+
+    // Adapter und Treiber
+    u.drHead = Label(PgDrivers, TXT("USB-Adapter und Treiber", "USB adapters and drivers"));
+    u.drText = Label(PgDrivers, TXT("Alle seriellen Anschlüsse und angesteckten USB-Seriell-Adapter. Fehlt einem Adapter der Treiber, holt MBusConfBox ihn "
+                                    "nach Rückfrage über Windows Update. Nur diese Suche geht ins Internet, und nur auf Knopfdruck.",
+                                    "All serial ports and plugged-in USB serial adapters. If an adapter has no driver, MBusConfBox fetches it via Windows Update "
+                                    "after asking you. Only this search goes online, and only when you click the button."), 0);
+    u.drList = List(PgDrivers, ID_DR_LIST, LVS_SINGLESEL);
+    int w3[] = { 70, 250, 150, 80, 210, 150 };
+    for (int i = 0; i < 6; ++i) AddColumn(u.drList, i, w3[i]);
+    u.drResult = Label(PgDrivers, nullptr, 0);
+    u.drInstall = Button(PgDrivers, ID_DR_INSTALL, InstallButtonText);
+    u.drScan = Button(PgDrivers, ID_DR_SCAN, TXT("Neu prüfen", "Check again"));
+    u.drDevmgmt = Button(PgDrivers, ID_DR_DEVMGMT, TXT("Geräte-Manager", "Device Manager"));
+    u.drVendor = Button(PgDrivers, ID_DR_VENDOR, TXT("Herstellerseite", "Manufacturer page"));
+    AddTip(u.drVendor, TXT("Öffnet die Treiberseite des Chip-Herstellers im Browser.", "Opens the chip maker’s driver page in the browser."));
+    AddTip(u.drList, TXT("Doppelklick wählt den Anschluss oben aus.", "Double-click selects the port above."));
+
+    // Protokoll, Statuszeile
+    u.lblLog = Label(-1, TXT("Protokoll", "Log"));
+    u.log = Make(WC_EDITW, WS_VSCROLL | ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL | ES_NOHIDESEL, ID_LOG, -1, nullptr, WS_EX_CLIENTEDGE);
+    SendMessageW(u.log, EM_SETLIMITTEXT, 0, 0);
+    u.status = CreateWindowExW(0, STATUSCLASSNAMEW, nullptr, WS_CHILD | WS_VISIBLE | SBARS_SIZEGRIP, 0, 0, 0, 0, g_wnd, (HMENU)(INT_PTR)ID_STATUS, g_inst, nullptr);
+
+    u.tip = CreateWindowExW(WS_EX_TOPMOST, TOOLTIPS_CLASSW, nullptr, WS_POPUP | TTS_ALWAYSTIP | TTS_NOPREFIX, 0, 0, 0, 0, g_wnd, nullptr, g_inst, nullptr);
+    SendMessageW(u.tip, TTM_SETMAXTIPWIDTH, 0, 420);
+    SendMessageW(u.tip, TTM_SETDELAYTIME, TTDT_AUTOPOP, 20000);
+    AddTip(u.addr, TXT("0–250: Primäradresse\n254: Testadresse – antwortet jeder Zähler, nur mit einem Gerät am Bus verwenden\n"
+                       "255: Rundruf ohne Antwort (nur für Befehle)\n8 Ziffern: Sekundäradresse (Kennnummer), optional mit Hersteller, Version, Medium",
+                       "0–250: primary address\n254: test address – every meter answers, use with one device on the bus only\n"
+                       "255: broadcast without reply (commands only)\n8 digits: secondary address (ID), optionally with manufacturer, version, medium"));
+    AddTip(u.opto, TXT("Optischer Auslesekopf nach ZVEI: vor dem ersten Telegramm 3,5 s lang 0x55 mit 2400 Baud 8N1 senden.",
+                       "ZVEI optical probe: send 0x55 at 2400 baud 8N1 for 3.5 s before the first telegram."));
+    AddTip(u.mdk, TXT("Für induktive Köpfe (z. B. Sensus MDK): RTS bleibt aus, DTR an.", "For inductive heads (e.g. Sensus MDK): RTS stays off, DTR on."));
+    AddTip(u.retries, TXT("So oft wird ein Telegramm ohne gültige Antwort wiederholt.", "How often a telegram without a valid reply is repeated."));
+    AddTip(u.extra, TXT("Zusätzliche Wartezeit auf die Antwort, z. B. für Funk- oder Netzwerk-Wandler.", "Extra time to wait for the reply, e.g. for radio or network converters."));
+    AddTip(u.refresh, TXT("COM-Anschlüsse neu einlesen", "Re-read COM ports"));
+}
+
+void InitValues()
+{
+    FillPorts();
+    FillCombos();
+    auto selIdx = [](const int* list, int n, int v) {
+        for (int i = 0; i < n; ++i)
+            if (list[i] == v) return i;
+        return 0;
+    };
+    SendMessageW(u.baud, CB_SETCURSEL, selIdx(kBauds, _countof(kBauds), g_set.baud), 0);
+    SendMessageW(u.idBaud, CB_SETCURSEL, selIdx(kBauds, _countof(kBauds), 9600), 0);
+    SendMessageW(u.retries, CB_SETCURSEL, g_set.retries, 0);
+    SendMessageW(u.extra, CB_SETCURSEL, selIdx(kExtra, _countof(kExtra), g_set.extra), 0);
+    SendMessageW(u.rcDif, CB_SETCURSEL, std::clamp(g_set.rcDif, 0, (int)_countof(kDif) - 1), 0);
+    SendMessageW(u.rcVif, CB_SETCURSEL, std::clamp(g_set.rcVif, 0, VifCount() - 1), 0);
+    SendMessageW(u.cmResetSub, CB_SETCURSEL, 0, 0);
+    SendMessageW(u.idMed, CB_SETCURSEL, 0, 0);
+    SetWindowTextW(u.addr, g_set.addr.c_str());
+    SetCheck(u.opto, g_set.opto);
+    SetCheck(u.mdk, g_set.mdk);
+    SetCheck(u.nke, g_set.nke);
+    SetCheck(u.allTele, g_set.allTele);
+    SetCheck(u.scPrim, g_set.scanMode == 0);
+    SetCheck(u.scSec, g_set.scanMode == 1);
+    SetWindowTextW(u.scFrom, std::to_wstring(g_set.scanFrom).c_str());
+    SetWindowTextW(u.scTo, std::to_wstring(g_set.scanTo).c_str());
+    SetCheck(u.scRead, g_set.scanRead);
+    SetWindowTextW(u.scMask, g_set.scanMask.c_str());
+    SetWindowTextW(u.scMan, g_set.scanMan.c_str());
+    SetWindowTextW(u.rcStor, g_set.rcStor.c_str());
+    SetWindowTextW(u.rcTarif, g_set.rcTarif.c_str());
+    SetWindowTextW(u.rcSub, g_set.rcSub.c_str());
+    SetWindowTextW(u.rcVifHex, g_set.rcVifHex.c_str());
+    SetWindowTextW(u.rcVal, g_set.rcVal.c_str());
+    SetCheck(u.rwUd, g_set.rawMode == 0);
+    SetCheck(u.rwFull, g_set.rawMode == 1);
+    SetWindowTextW(u.rwC, g_set.rawC.c_str());
+    SetWindowTextW(u.rwCi, g_set.rawCi.c_str());
+    SetWindowTextW(u.rwData, g_set.rawData.c_str());
+    SetWindowTextW(u.rwHex, g_set.rawHex.c_str());
+    SetCheck(u.rwReply, g_set.rawReply);
+    for (HWND h : { u.idId }) SendMessageW(h, EM_SETLIMITTEXT, 8, 0);
+    SendMessageW(u.idMan, EM_SETLIMITTEXT, 3, 0);
+    SendMessageW(u.idVer, EM_SETLIMITTEXT, 2, 0);
+    SendMessageW(u.idPrim, EM_SETLIMITTEXT, 3, 0);
+    SendMessageW(u.scMask, EM_SETLIMITTEXT, 8, 0);
+    SendMessageW(u.scMan, EM_SETLIMITTEXT, 3, 0);
+    SendMessageW(u.scFrom, EM_SETLIMITTEXT, 3, 0);
+    SendMessageW(u.scTo, EM_SETLIMITTEXT, 3, 0);
+    EnableWindow(u.cancel, FALSE);
+    UpdatePreview();
+}
+
+void CollectSettings()
+{
+    Settings& s = g_set;
+    int pi = ComboSel(u.port);
+    if (pi >= 0 && pi < (int)g_ports.size()) s.port = g_ports[pi].name;
+    int bi = ComboSel(u.baud);
+    if (bi >= 0) s.baud = kBauds[bi];
+    s.addr = Trim(GetText(u.addr));
+    s.retries = std::max(0, ComboSel(u.retries));
+    s.extra = kExtra[std::max(0, ComboSel(u.extra))];
+    s.opto = Checked(u.opto);
+    s.mdk = Checked(u.mdk);
+    s.nke = Checked(u.nke);
+    s.allTele = Checked(u.allTele);
+    s.scanMode = Checked(u.scSec) ? 1 : 0;
+    s.scanFrom = std::clamp(_wtoi(GetText(u.scFrom).c_str()), 0, 250);
+    s.scanTo = std::clamp(_wtoi(GetText(u.scTo).c_str()), 0, 250);
+    s.scanRead = Checked(u.scRead);
+    s.scanMask = GetText(u.scMask);
+    s.scanMan = GetText(u.scMan);
+    s.rcDif = std::max(0, ComboSel(u.rcDif));
+    s.rcVif = std::max(0, ComboSel(u.rcVif));
+    s.rcStor = GetText(u.rcStor);
+    s.rcTarif = GetText(u.rcTarif);
+    s.rcSub = GetText(u.rcSub);
+    s.rcVifHex = GetText(u.rcVifHex);
+    s.rcVal = GetText(u.rcVal);
+    s.rawMode = Checked(u.rwFull) ? 1 : 0;
+    s.rawC = GetText(u.rwC);
+    s.rawCi = GetText(u.rwCi);
+    s.rawData = GetText(u.rwData);
+    s.rawHex = GetText(u.rwHex);
+    s.rawReply = Checked(u.rwReply);
+}
+
+void UpdatePortStatus()
+{
+    int pi = ComboSel(u.port);
+    int bi = ComboSel(u.baud);
+    if (pi < 0 || pi >= (int)g_ports.size()) return;
+    std::wstring s = port::IsSimulator(g_ports[pi].name) ? std::wstring(TR("Simulator", "Simulator")) : g_ports[pi].name;
+    s += Fmt(L" · %d Baud 8E1", kBauds[bi < 0 ? 3 : bi]);
+    if (!port::IsSimulator(g_ports[pi].name)) {
+        bool open = g_dev && g_dev->IsOpen() && _wcsicmp(g_devName.c_str(), g_ports[pi].name.c_str()) == 0;
+        s += open ? TR(" · geöffnet", " · open") : TR(" · geschlossen", " · closed");
+    }
+    if (Checked(u.opto)) s += TR(" · Optokopf", " · optical head");
+    SetStatus(1, s);
+}
+
+// ----------------------------------------------------------------------- Befehle
+
+void OnCommand(int id, int code, HWND ctl)
+{
+    switch (id) {
+    case ID_READ:
+    case IDM_READ:
+        if (!g_thread) StartRead();
+        return;
+    case ID_CANCEL:
+    case IDCANCEL:
+        if (g_thread) {
+            g_cancel = true;
+            SetStatus(0, TR("Breche ab …", "Cancelling …"));
+        }
+        return;
+    case ID_REFRESH:
+        FillPorts();
+        UpdatePortStatus();
+        FillAdapters();
+        return;
+    case ID_DR_SCAN:
+        FillAdapters();
+        AnnounceMissingDrivers();
+        return;
+    case ID_DR_INSTALL:
+        if (int i = SelectedAdapter(); i >= 0) StartDriverJob(g_adapters[i].instanceId, false);
+        return;
+    case ID_DR_DEVMGMT:
+        ShellExecuteW(g_wnd, L"open", L"devmgmt.msc", nullptr, nullptr, SW_SHOWNORMAL);
+        return;
+    case ID_DR_VENDOR:
+        if (int i = SelectedAdapter(); i >= 0 && g_adapters[i].chip && g_adapters[i].chip->vendorUrl)
+            ShellExecuteW(g_wnd, L"open", g_adapters[i].chip->vendorUrl, nullptr, nullptr, SW_SHOWNORMAL);
+        return;
+    case ID_PORT:
+    case ID_BAUD:
+        if (code == CBN_SELCHANGE) {
+            if (id == ID_PORT) {
+                if (int pi = ComboSel(u.port); pi >= 0 && pi < (int)g_ports.size()) g_set.port = g_ports[pi].name;
+                OpenPortEarly();
+            }
+            UpdatePortStatus();
+        }
+        return;
+    case IDM_RELEASE:
+        ReleasePort();
+        UpdatePortStatus();
+        return;
+    case ID_OPTO:
+        if (code == BN_CLICKED) {
+            if (Checked(u.opto) && ComboSel(u.baud) != 3) {
+                SendMessageW(u.baud, CB_SETCURSEL, 3, 0);
+                LogUi(mbus::LogKind::Info, TR("Optokopf: Baudrate auf 2400 gestellt", "Optical head: baud rate set to 2400"));
+            }
+            UpdatePortStatus();
+        }
+        return;
+    case ID_COPY:
+    case IDM_COPY:
+        CopyRecords();
+        return;
+    case ID_CSV:
+    case IDM_CSV:
+        SaveCsv();
+        return;
+    case IDM_SAVELOG:
+        SaveLog();
+        return;
+    case IDM_CLEARLOG:
+        SetWindowTextW(u.log, L"");
+        return;
+    case IDM_EXIT:
+        PostMessageW(g_wnd, WM_CLOSE, 0, 0);
+        return;
+    case IDM_AUTOREAD:
+        g_set.autoRead = !g_set.autoRead;
+        RebuildMenu();
+        return;
+    case IDM_HELP:
+        Help();
+        return;
+    case IDM_ABOUT:
+        About();
+        return;
+    case ID_SC_PRIM:
+    case ID_SC_SEC:
+        SetCheck(u.scPrim, id == ID_SC_PRIM);
+        SetCheck(u.scSec, id == ID_SC_SEC);
+        return;
+    case ID_SC_START:
+        StartScan();
+        return;
+    case ID_SC_USE:
+        UseFound();
+        return;
+    case ID_ID_PRIMBTN:
+        WritePrimary();
+        return;
+    case ID_ID_SECBTN:
+        WriteSecondary();
+        return;
+    case ID_ID_BAUDBTN:
+        WriteBaud();
+        return;
+    case ID_CM_NKE:
+        SendNke();
+        return;
+    case ID_CM_RESET:
+        AppReset();
+        return;
+    case ID_CM_DESEL:
+        Deselect();
+        return;
+    case ID_CM_FREEZE:
+    case ID_CM_LONG:
+    case ID_CM_SHORT:
+    case ID_CM_PROT:
+        RelayCommand(id - ID_CM_FREEZE);
+        return;
+    case ID_RC_DIF:
+    case ID_RC_VIF:
+        if (code == CBN_SELCHANGE) UpdatePreview();
+        return;
+    case ID_RC_STOR:
+    case ID_RC_TARIF:
+    case ID_RC_SUB:
+    case ID_RC_VIFHEX:
+    case ID_RC_VAL:
+        if (code == EN_CHANGE) UpdatePreview();
+        return;
+    case ID_RC_WRITE:
+        WriteRecord();
+        return;
+    case ID_RW_UD:
+    case ID_RW_FULL:
+        SetCheck(u.rwUd, id == ID_RW_UD);
+        SetCheck(u.rwFull, id == ID_RW_FULL);
+        return;
+    case ID_RW_SEND:
+        SendRaw();
+        return;
+    }
+    if (id >= IDM_LANG0 && id <= IDM_LANG0 + 2) {
+        static const wchar_t* l[] = { L"auto", L"de", L"en" };
+        g_set.lang = l[id - IDM_LANG0];
+        ResolveLanguage();
+        RebuildMenu();
+        UpdateTexts();
+        UpdatePortStatus();
+        SetStatus(0, TR("Bereit", "Ready"));
+        UpdatePreview();
+        return;
+    }
+    if (id >= IDM_THEME0 && id <= IDM_THEME0 + 2) {
+        g_set.theme = (ThemeMode)(id - IDM_THEME0);
+        ThemeSetMode(g_set.theme);
+        ThemeApply(g_wnd);
+        RebuildMenu();
+        InvalidateRect(g_wnd, nullptr, TRUE);
+        return;
+    }
+    (void)ctl;
+}
+
+LRESULT OnNotify(NMHDR* nh)
+{
+    if (nh->hwndFrom == u.nav && nh->code == LVN_ITEMCHANGED) {
+        NMLISTVIEW* lv = (NMLISTVIEW*)nh;
+        if ((lv->uNewState & LVIS_SELECTED) && !(lv->uOldState & LVIS_SELECTED)) ShowPage(lv->iItem);
+    } else if (nh->hwndFrom == u.nav && (nh->code == NM_CLICK || nh->code == NM_DBLCLK)) {
+        // Klick ins Leere: Auswahl behalten
+        if (ListView_GetNextItem(u.nav, -1, LVNI_SELECTED) < 0) ListView_SetItemState(u.nav, g_page, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
+    } else if (nh->hwndFrom == u.nav && nh->code == NM_CUSTOMDRAW) {
+        // aktuelle Seite deutlich hervorheben, auch ohne Fokus und im Dunkelmodus
+        NMLVCUSTOMDRAW* cd = (NMLVCUSTOMDRAW*)nh;
+        if (cd->nmcd.dwDrawStage == CDDS_PREPAINT) return CDRF_NOTIFYITEMDRAW;
+        if (cd->nmcd.dwDrawStage == CDDS_ITEMPREPAINT && (int)cd->nmcd.dwItemSpec == g_page) {
+            cd->nmcd.uItemState &= ~(CDIS_SELECTED | CDIS_FOCUS | CDIS_HOT);
+            cd->clrTextBk = IsDark() ? RGB(52, 82, 112) : RGB(204, 228, 247);
+            cd->clrText = IsDark() ? RGB(255, 255, 255) : RGB(0, 0, 0);
+        }
+        return CDRF_DODEFAULT;
+    } else if (nh->hwndFrom == u.scList && nh->code == NM_DBLCLK) {
+        UseFound();
+    } else if (nh->hwndFrom == u.drList && nh->code == LVN_ITEMCHANGED) {
+        NMLISTVIEW* lv = (NMLISTVIEW*)nh;
+        if ((lv->uChanged & LVIF_STATE) && ((lv->uNewState ^ lv->uOldState) & LVIS_SELECTED)) ShowAdapterDetails();
+    } else if (nh->hwndFrom == u.drList && nh->code == NM_DBLCLK) {
+        UseAdapterPort();
+    } else if (nh->hwndFrom == u.tip && nh->code == TTN_GETDISPINFOW) {
+        NMTTDISPINFOW* di = (NMTTDISPINFOW*)nh;
+        static std::wstring buf;
+        auto* fn = (std::function<std::wstring()>*)GetPropW((HWND)nh->idFrom, L"MBCB.Tip");
+        buf = fn ? (*fn)() : L"";
+        di->lpszText = (LPWSTR)buf.c_str();
+    }
+    return 0;
+}
+
+LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
+{
+    LRESULT tr = 0;
+    if (ThemeWindowMessage(h, msg, wp, lp, &tr)) return tr;
+    switch (msg) {
+    case WM_CREATE:
+        g_wnd = h;
+        g_dpi = GetDpiForWindow(h);
+        CreateFonts();
+        CreateControls();
+        SetMenu(h, BuildMenu());
+        InitValues();
+        UpdateTexts();
+        ShowPage(g_page);
+        Layout();
+        UpdatePortStatus();
+        SetStatus(0, TR("Bereit", "Ready"));
+        ThemeApply(h);
+        AnnounceMissingDrivers();
+        PostMessageW(h, WM_APP_OPENPORT, 0, 0);
+        return 0;
+    case WM_DEVICECHANGE:
+        // Geraet angesteckt, entfernt oder Treiber geaendert: kurz sammeln, dann neu einlesen
+        if (wp == DBT_DEVNODES_CHANGED || wp == DBT_DEVICEARRIVAL || wp == DBT_DEVICEREMOVECOMPLETE) SetTimer(h, TIMER_DEVCHANGE, 1200, nullptr);
+        return TRUE;
+    case WM_TIMER:
+        if (wp == TIMER_DEVCHANGE) {
+            KillTimer(h, TIMER_DEVCHANGE);
+            OnDevicesChanged();
+            return 0;
+        }
+        break;
+    case WM_APP_DRVDONE:
+        OnDriverDone();
+        return 0;
+    case WM_APP_OPENPORT:
+        OpenPortEarly();
+        return 0;
+    case WM_SIZE:
+        if (wp != SIZE_MINIMIZED) Layout();
+        return 0;
+    case WM_GETMINMAXINFO: {
+        MINMAXINFO* mi = (MINMAXINFO*)lp;
+        mi->ptMinTrackSize = { S(1000), S(700) };
+        return 0;
+    }
+    case WM_CTLCOLORSTATIC:
+        if ((HWND)lp == u.log || (HWND)lp == u.rcPrev) {          // Protokoll hell wie ein Eingabefeld
+            SetBkColor((HDC)wp, GetSysColor(COLOR_WINDOW));
+            SetTextColor((HDC)wp, GetSysColor(COLOR_WINDOWTEXT));
+            return (LRESULT)GetSysColorBrush(COLOR_WINDOW);
+        }
+        break;
+    case WM_COMMAND:
+        OnCommand(LOWORD(wp), HIWORD(wp), (HWND)lp);
+        return 0;
+    case WM_NOTIFY:
+        return OnNotify((NMHDR*)lp);
+    case WM_DPICHANGED: {
+        g_dpi = HIWORD(wp);
+        RECT* r = (RECT*)lp;
+        CreateFonts();
+        SetWindowPos(h, nullptr, r->left, r->top, r->right - r->left, r->bottom - r->top, SWP_NOZORDER | SWP_NOACTIVATE);
+        Layout();
+        return 0;
+    }
+    case WM_SETTINGCHANGE:
+    case WM_SYSCOLORCHANGE:
+        if (ThemeUpdate()) ThemeApply(h);
+        InvalidateRect(h, nullptr, TRUE);
+        break;
+    case WM_APP_LOG: {
+        std::unique_ptr<LogMsg> m((LogMsg*)lp);
+        AppendLog(m->kind, m->text, m->stamp);
+        return 0;
+    }
+    case WM_APP_READ: {
+        std::unique_ptr<std::vector<mbus::Telegram>> t((std::vector<mbus::Telegram>*)lp);
+        g_tele = std::move(*t);
+        FillRecords();
+        return 0;
+    }
+    case WM_APP_FOUND: {
+        std::unique_ptr<mbus::Found> f((mbus::Found*)lp);
+        g_found.push_back(*f);
+        AddFoundRow(*f);
+        std::wstring line = Fmt(TR("Gefunden: Primäradresse %u", "Found: primary address %u"), f->primary);
+        if (f->haveSec || f->viaSecondary) line += L", " + f->sec.Text();
+        if (!f->note.empty()) line += L" – " + f->note;
+        LogUi(mbus::LogKind::Info, line);
+        return 0;
+    }
+    case WM_APP_PROGRESS: {
+        std::unique_ptr<std::wstring> s((std::wstring*)lp);
+        int pos = LOWORD(wp), max = HIWORD(wp);
+        if (g_thread && !g_cancel && !s->empty())
+            SetStatus(0, Fmt(TR("Suche: %s – %d %%, %u gefunden", "Scanning: %s – %d %%, %u found"), s->c_str(), max ? pos * 100 / max : 0,
+                             (unsigned)g_found.size()));
+        return 0;
+    }
+    case WM_APP_DONE: {
+        if (g_thread) {
+            WaitForSingleObject(g_thread, INFINITE);
+            CloseHandle(g_thread);
+            g_thread = nullptr;
+        }
+        std::unique_ptr<Job> j = std::move(g_job);
+        SetRunning(false);
+        UpdatePortStatus();
+        if (g_closing) {
+            DestroyWindow(h);
+            return 0;
+        }
+        if (!j) return 0;
+        std::wstring res = mbus::ResultText(j->result, g_de);
+        if (j->result == Result::Ok && j->title == TR("Bus durchsuchen", "Scan bus"))
+            res = Fmt(TR("fertig, %u gefunden", "finished, %u found"), (unsigned)g_found.size());
+        SetStatus(0, j->title + L": " + res);
+        LogUi(j->result == Result::Ok ? mbus::LogKind::Info : mbus::LogKind::Warn, j->title + L": " + res);
+        if (!j->openError.empty()) {
+            LogUi(mbus::LogKind::Error, j->openError);
+            if (j->quiet) return 0;
+            MsgBox(Fmt(TR("Der Anschluss %s lässt sich nicht öffnen:\n\n%s\n\nIst er von einem anderen Programm belegt?",
+                          "The port %s cannot be opened:\n\n%s\n\nIs it in use by another program?"),
+                       j->port.c_str(), j->openError.c_str()),
+                   MB_OK | MB_ICONERROR);
+            return 0;
+        }
+        if (j->result == Result::Ok) {
+            if (j->onOk) j->onOk();
+            if (j->readAfter && g_set.autoRead) StartRead();
+        }
+        return 0;
+    }
+    case WM_CLOSE:
+        if (g_thread) {
+            g_closing = true;
+            g_cancel = true;
+            return 0;
+        }
+        DestroyWindow(h);
+        return 0;
+    case WM_DESTROY: {
+        WINDOWPLACEMENT wpl{ sizeof wpl };
+        if (GetWindowPlacement(h, &wpl)) {
+            RECT r = wpl.rcNormalPosition;
+            g_set.x = r.left;
+            g_set.y = r.top;
+            g_set.w = r.right - r.left;
+            g_set.h = r.bottom - r.top;
+            g_set.maximized = wpl.showCmd == SW_SHOWMAXIMIZED;
+        }
+        CollectSettings();
+        SaveSettings();
+        if (g_dev) g_dev->Close();
+        if (g_drvThread) (void)g_drvJob.release();      // Suche/Installation laeuft noch: Auftrag nicht freigeben
+        for (const Ctl& c : g_ctl)
+            if (auto* fn = (std::function<std::wstring()>*)RemovePropW(c.h, L"MBCB.Tip")) delete fn;
+        PostQuitMessage(0);
+        return 0;
+    }
+    }
+    return DefWindowProcW(h, msg, wp, lp);
+}
+
+} // namespace
+
+int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show)
+{
+    g_inst = inst;
+    SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOOPENFILEERRORBOX);
+    {
+        // "--install-driver": nur Treiber ueber Windows Update installieren (mit Administratorrechten gestartet)
+        int argc = 0;
+        wchar_t** argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+        if (argv && drivers::IsInstallCommand(argc, argv)) {
+            int rc = drivers::RunInstallCommand(argc, argv);
+            LocalFree(argv);
+            return rc;
+        }
+        if (argv) LocalFree(argv);
+    }
+    INITCOMMONCONTROLSEX icc{ sizeof icc, ICC_STANDARD_CLASSES | ICC_BAR_CLASSES | ICC_LISTVIEW_CLASSES | ICC_TAB_CLASSES };
+    InitCommonControlsEx(&icc);
+
+    LoadSettings();
+    ResolveLanguage();
+    wchar_t env[16];
+    if (GetEnvironmentVariableW(L"MBCB_THEME", env, _countof(env))) g_set.theme = ParseThemeMode(env);     // nur fuer Tests
+    if (GetEnvironmentVariableW(L"MBCB_PAGE", env, _countof(env))) g_set.page = std::clamp(_wtoi(env), 0, PgCount - 1);
+    g_page = g_set.page;
+    ThemeInit(g_set.theme);
+
+    WNDCLASSEXW wc{ sizeof wc };
+    wc.lpfnWndProc = WndProc;
+    wc.hInstance = inst;
+    wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    wc.hbrBackground = (HBRUSH)(COLOR_BTNFACE + 1);
+    wc.hIcon = LoadIconW(inst, MAKEINTRESOURCEW(1));
+    wc.hIconSm = (HICON)LoadImageW(inst, MAKEINTRESOURCEW(1), IMAGE_ICON, GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), 0);
+    wc.lpszClassName = L"MBusConfBoxMainWnd";
+    RegisterClassExW(&wc);
+
+    int x = CW_USEDEFAULT, y = CW_USEDEFAULT, w = CW_USEDEFAULT, hgt = CW_USEDEFAULT;
+    if (g_set.x != INT_MIN && g_set.w > 200 && g_set.h > 200) {
+        POINT pt{ g_set.x + 40, g_set.y + 20 };
+        if (MonitorFromPoint(pt, MONITOR_DEFAULTTONULL)) {
+            x = g_set.x;
+            y = g_set.y;
+            w = g_set.w;
+            hgt = g_set.h;
+        }
+    }
+    HWND wnd = CreateWindowExW(0, wc.lpszClassName, APP_NAME, WS_OVERLAPPEDWINDOW, x, y, w, hgt, nullptr, nullptr, inst, nullptr);
+    if (!wnd) return 1;
+    if (w == CW_USEDEFAULT) {
+        UINT dpi = GetDpiForWindow(wnd);
+        SetWindowPos(wnd, nullptr, 0, 0, MulDiv(1180, dpi, 96), MulDiv(800, dpi, 96), SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+
+    ACCEL acc[] = { { FVIRTKEY, VK_F5, IDM_READ }, { FVIRTKEY | FCONTROL, 'S', IDM_CSV } };
+    HACCEL accel = CreateAcceleratorTableW(acc, _countof(acc));
+    ShowWindow(wnd, g_set.maximized ? SW_SHOWMAXIMIZED : show);
+    UpdateWindow(wnd);
+    SetFocus(u.addr);
+
+    MSG m;
+    while (GetMessageW(&m, nullptr, 0, 0) > 0) {
+        if (TranslateAcceleratorW(wnd, accel, &m)) continue;
+        if (m.message == WM_KEYDOWN && m.wParam == VK_RETURN && m.hwnd == u.addr) {
+            OnCommand(ID_READ, 0, nullptr);
+            continue;
+        }
+        if (IsDialogMessageW(wnd, &m)) continue;
+        TranslateMessage(&m);
+        DispatchMessageW(&m);
+    }
+    return 0;
+}
