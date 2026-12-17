@@ -5,7 +5,7 @@ Kleines, portables Windows-Programm zum **Auslesen und Einstellen von M-Bus-Zäh
 **Download:** portable Fassung unter [Releases](https://github.com/MatzeRunner8/MBusConfBox/releases).
 English: [README.md](README.md)
 
-Version 1.4.0 (Build 6)
+Version 1.4.1 (Build 7)
 
 ## Was es kann
 
@@ -57,7 +57,7 @@ Was keine Software kann: Busspannung oder Strom messen. Auch mithören bei einer
 
 ## Portabel
 
-Keine Installation. Die Einstellungen liegen in `MBusConfBox.ini`, die Zählerliste in `MBusConfBox-meters.csv` und der Verlauf in `MBusConfBox-history.csv`, alle neben der EXE. Keine Aktualisierungsprüfung, keine Telemetrie. Ins Internet geht nur die Treibersuche über Windows Update, und nur auf Knopfdruck.
+Läuft unter Windows 7 SP1, 8.1, 10 und 11 (64 Bit); die dunkle Darstellung braucht Windows 10 ab Version 1809. Keine Installation. Die Einstellungen liegen in `MBusConfBox.ini`, die Zählerliste in `MBusConfBox-meters.csv` und der Verlauf in `MBusConfBox-history.csv`, alle neben der EXE. Keine Aktualisierungsprüfung, keine Telemetrie. Ins Internet geht nur die Treibersuche über Windows Update, und nur auf Knopfdruck.
 
 ## Herkunft
 
@@ -67,7 +67,7 @@ Eigene Entwicklung (Clean-Room). Ablauf und Zeitverhalten (Antwortzeit, Wiederho
 
 ## Bauen
 
-Visual Studio 2026 (Build Tools) mit C++-Werkzeugen, dann `build.bat`. Ergebnis: `build\bin\MBusConfBox.exe`, dazu das Prüfprogramm `build\test\mbuscli.exe` (`mbuscli selftest`).
+Visual Studio 2026 (Build Tools) mit C++-Werkzeugen, dann `build.bat`. Ergebnis: `build\bin\MBusConfBox.exe`, dazu das Prüfprogramm `build\test\mbuscli.exe` (`mbuscli selftest`). Nach dem Linken prüft `tools\check_imports.ps1`, dass die EXE nur Windows-Funktionen benutzt, die es schon unter Windows 7 gibt (Liste: `tools\win7-imports.txt`).
 
 ## Lizenz
 

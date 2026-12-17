@@ -2738,7 +2738,7 @@ HMENU BuildMenu()
     HMENU th = CreatePopupMenu();
     AppendMenuW(th, MF_STRING, IDM_THEME0, TR("Wie &Windows", "Like &Windows"));
     AppendMenuW(th, MF_STRING, IDM_THEME0 + 1, TR("&Hell", "&Light"));
-    AppendMenuW(th, MF_STRING, IDM_THEME0 + 2, TR("&Dunkel", "&Dark"));
+    AppendMenuW(th, MF_STRING | (DarkModeSupported() ? 0 : MF_GRAYED), IDM_THEME0 + 2, TR("&Dunkel", "&Dark"));   // erst ab Windows 10 (1809)
     CheckMenuRadioItem(th, IDM_THEME0, IDM_THEME0 + 2, IDM_THEME0 + (int)g_set.theme, MF_BYCOMMAND);
     AppendMenuW(set, MF_POPUP, (UINT_PTR)th, TR("&Darstellung", "&Appearance"));
     AppendMenuW(bar, MF_POPUP, (UINT_PTR)set, TR("&Einstellungen", "&Settings"));
@@ -4303,7 +4303,7 @@ LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
     switch (msg) {
     case WM_CREATE:
         g_wnd = h;
-        g_dpi = GetDpiForWindow(h);
+        g_dpi = DpiForWindow(h);
         CreateFonts();
         CreateControls();
         SetMenu(h, BuildMenu());
@@ -4568,7 +4568,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show)
     HWND wnd = CreateWindowExW(0, wc.lpszClassName, APP_NAME, WS_OVERLAPPEDWINDOW, x, y, w, hgt, nullptr, nullptr, inst, nullptr);
     if (!wnd) return 1;
     if (w == CW_USEDEFAULT) {
-        UINT dpi = GetDpiForWindow(wnd);
+        UINT dpi = DpiForWindow(wnd);
         SetWindowPos(wnd, nullptr, 0, 0, MulDiv(1180, dpi, 96), MulDiv(800, dpi, 96), SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
     }
 

@@ -22,6 +22,8 @@ if exist src\main.cpp (
    cl %CFLAGS% /Fobuild\obj\gui\ /Fdbuild\obj\gui\ /Fe"build\bin\MBusConfBox.exe" src\main.cpp src\theme.cpp %CORE% build\obj\gui\app.res ^
       /link /SUBSYSTEM:WINDOWS /MACHINE:X64 /MANIFEST:NO /DEBUG /PDBALTPATH:%%_PDB%% /OPT:REF /OPT:ICF /PDB:build\obj\gui\MBusConfBox.pdb user32.lib gdi32.lib comctl32.lib ^
       shell32.lib comdlg32.lib advapi32.lib ole32.lib oleaut32.lib uxtheme.lib dwmapi.lib shlwapi.lib setupapi.lib cfgmgr32.lib || exit /b 1
+   rem Laeuft die EXE noch unter Windows 7? Jede importierte Windows-Funktion muss in tools\win7-imports.txt stehen.
+   powershell -NoProfile -ExecutionPolicy Bypass -File tools\check_imports.ps1 -Exe build\bin\MBusConfBox.exe -List tools\win7-imports.txt || exit /b 1
 )
 
 echo BUILD OK: %~dp0build\bin

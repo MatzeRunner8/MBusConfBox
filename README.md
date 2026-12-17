@@ -5,7 +5,7 @@ Small portable Windows tool to **read and configure M-Bus meters** (EN 13757-2/-
 **Download:** portable version under [Releases](https://github.com/MatzeRunner8/MBusConfBox/releases).
 Deutsch: [README.de.md](README.de.md)
 
-Version 1.4.0 (build 6)
+Version 1.4.1 (build 7)
 
 ## Features
 
@@ -57,7 +57,7 @@ What software cannot do: measure bus voltage or current. The Micro-Master cannot
 
 ## Portable
 
-No installation. Settings are stored in `MBusConfBox.ini`, the meter list in `MBusConfBox-meters.csv` and the history in `MBusConfBox-history.csv`, all next to the EXE. No update check, no telemetry. Only the driver search via Windows Update goes online, and only when you click it.
+Runs on Windows 7 SP1, 8.1, 10 and 11 (64-bit); dark mode needs Windows 10 version 1809 or later. No installation. Settings are stored in `MBusConfBox.ini`, the meter list in `MBusConfBox-meters.csv` and the history in `MBusConfBox-history.csv`, all next to the EXE. No update check, no telemetry. Only the driver search via Windows Update goes online, and only when you click it.
 
 ## Origin
 
@@ -67,7 +67,7 @@ Own development (clean room). Procedure and timing (reply timeout, retries, FCB,
 
 ## Build
 
-Visual Studio 2026 (Build Tools) with C++ tools, then `build.bat`. Output: `build\bin\MBusConfBox.exe` plus the test tool `build\test\mbuscli.exe` (`mbuscli selftest`).
+Visual Studio 2026 (Build Tools) with C++ tools, then `build.bat`. Output: `build\bin\MBusConfBox.exe` plus the test tool `build\test\mbuscli.exe` (`mbuscli selftest`). After linking, `tools\check_imports.ps1` checks that the EXE only uses Windows functions that Windows 7 already has (list: `tools\win7-imports.txt`).
 
 ## License
 

@@ -67,7 +67,7 @@ bool HighContrast()
 
 bool Resolve()
 {
-    if (HighContrast()) return false;
+    if (!DarkModeSupported() || HighContrast()) return false;
     if (g_mode == ThemeMode::Dark) return true;
     if (g_mode == ThemeMode::Light) return false;
     return WindowsPrefersDark();
@@ -82,7 +82,7 @@ void ApplyAppMode()
     if (g_menuTheme) { CloseThemeData(g_menuTheme); g_menuTheme = nullptr; }
 }
 
-int Scale(HWND h, int px) { return MulDiv(px, (int)GetDpiForWindow(h), 96); }
+int Scale(HWND h, int px) { return MulDiv(px, (int)DpiForWindow(h), 96); }
 
 bool ClassIs(HWND h, const wchar_t* name)
 {
@@ -410,10 +410,10 @@ INT_PTR CALLBACK MsgProc(HWND dlg, UINT msg, WPARAM wp, LPARAM lp)
         SetWindowLongPtrW(dlg, DWLP_USER, lp);
         SetWindowTextW(dlg, c->caption.c_str());
         HWND owner = GetWindow(dlg, GW_OWNER);
-        UINT dpi = owner ? GetDpiForWindow(owner) : GetDpiForSystem();
+        UINT dpi = owner ? DpiForWindow(owner) : DpiForSystem();
         auto S = [dpi](int v) { return MulDiv(v, (int)dpi, 96); };
         NONCLIENTMETRICSW ncm{ sizeof ncm };
-        SystemParametersInfoForDpi(SPI_GETNONCLIENTMETRICS, sizeof ncm, &ncm, 0, dpi);
+        NonClientMetrics(ncm, dpi);
         c->font = CreateFontIndirectW(&ncm.lfMessageFont);
         LPCWSTR ic = nullptr;
         switch (c->flags & MB_ICONMASK) {
@@ -471,7 +471,7 @@ INT_PTR CALLBACK MsgProc(HWND dlg, UINT msg, WPARAM wp, LPARAM lp)
         SendMessageW(dlg, DM_SETDEFID, btns[def].id, 0);
 
         RECT wr{ 0, 0, cw, ch };
-        AdjustWindowRectExForDpi(&wr, (DWORD)GetWindowLongW(dlg, GWL_STYLE), FALSE, (DWORD)GetWindowLongW(dlg, GWL_EXSTYLE), dpi);
+        AdjustWindowRectDpi(wr, (DWORD)GetWindowLongW(dlg, GWL_STYLE), (DWORD)GetWindowLongW(dlg, GWL_EXSTYLE), dpi);
         int w = wr.right - wr.left, h = wr.bottom - wr.top;
         RECT ref;
         HMONITOR mon;
@@ -545,6 +545,100 @@ INT_PTR CALLBACK MsgProc(HWND dlg, UINT msg, WPARAM wp, LPARAM lp)
 }
 
 } // namespace
+
+// ----------------------------------------------------------------------- Bildschirmskalierung (ab Windows 7)
+
+namespace {
+
+struct DpiApi {
+    UINT(WINAPI* forWindow)(HWND) = nullptr;                              // Windows 10 1607
+    UINT(WINAPI* forSystem)() = nullptr;                                  // Windows 10 1607
+    BOOL(WINAPI* spiForDpi)(UINT, UINT, PVOID, UINT, UINT) = nullptr;     // Windows 10 1607
+    BOOL(WINAPI* adjustForDpi)(LPRECT, DWORD, BOOL, DWORD, UINT) = nullptr;  // Windows 10 1607
+    HRESULT(WINAPI* forMonitor)(HMONITOR, int, UINT*, UINT*) = nullptr;   // shcore, Windows 8.1
+};
+
+template <class F> void Load(F& f, HMODULE m, const char* name)
+{
+    f = m ? reinterpret_cast<F>(reinterpret_cast<void*>(GetProcAddress(m, name))) : nullptr;
+}
+
+const DpiApi& Dpi()
+{
+    static const DpiApi api = [] {
+        DpiApi a;
+        wchar_t v[8] = {};
+        if (GetEnvironmentVariableW(L"MBCB_LEGACY_DPI", v, 8) > 0 && v[0] == L'1') return a;   // Test: wie Windows 7
+        HMODULE user = GetModuleHandleW(L"user32.dll");
+        Load(a.forWindow, user, "GetDpiForWindow");
+        Load(a.forSystem, user, "GetDpiForSystem");
+        Load(a.spiForDpi, user, "SystemParametersInfoForDpi");
+        Load(a.adjustForDpi, user, "AdjustWindowRectExForDpi");
+        if (!a.forWindow) {
+            // Windows 8.1: DPI je Bildschirm ueber shcore.dll (vollstaendiger Pfad, damit keine fremde DLL geladen wird)
+            wchar_t path[MAX_PATH];
+            UINT n = GetSystemDirectoryW(path, MAX_PATH);
+            if (n > 0 && n < MAX_PATH - 12) {
+                wcscat_s(path, L"\\shcore.dll");
+                if (GetFileAttributesW(path) != INVALID_FILE_ATTRIBUTES) Load(a.forMonitor, LoadLibraryW(path), "GetDpiForMonitor");
+            }
+        }
+        return a;
+    }();
+    return api;
+}
+
+} // namespace
+
+UINT DpiForSystem()
+{
+    if (Dpi().forSystem) return Dpi().forSystem();
+    static const UINT dpi = [] {
+        HDC dc = GetDC(nullptr);
+        int d = dc ? GetDeviceCaps(dc, LOGPIXELSY) : 96;
+        if (dc) ReleaseDC(nullptr, dc);
+        return (UINT)(d > 0 ? d : 96);
+    }();
+    return dpi;
+}
+
+UINT DpiForWindow(HWND h)
+{
+    if (Dpi().forWindow) {
+        UINT d = Dpi().forWindow(h);
+        if (d) return d;
+    }
+    if (Dpi().forMonitor) {
+        UINT x = 0, y = 0;
+        if (SUCCEEDED(Dpi().forMonitor(MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST), 0 /* MDT_EFFECTIVE_DPI */, &x, &y)) && x) return x;
+    }
+    return DpiForSystem();
+}
+
+bool NonClientMetrics(NONCLIENTMETRICSW& ncm, UINT dpi)
+{
+    ncm.cbSize = sizeof ncm;
+    if (Dpi().spiForDpi) return Dpi().spiForDpi(SPI_GETNONCLIENTMETRICS, sizeof ncm, &ncm, 0, dpi) != FALSE;
+    if (!SystemParametersInfoW(SPI_GETNONCLIENTMETRICS, sizeof ncm, &ncm, 0)) return false;
+    UINT sys = DpiForSystem();
+    if (dpi && dpi != sys) {
+        for (LOGFONTW* f : { &ncm.lfCaptionFont, &ncm.lfSmCaptionFont, &ncm.lfMenuFont, &ncm.lfStatusFont, &ncm.lfMessageFont })
+            f->lfHeight = MulDiv(f->lfHeight, (int)dpi, (int)sys);
+    }
+    return true;
+}
+
+void AdjustWindowRectDpi(RECT& r, DWORD style, DWORD exStyle, UINT dpi)
+{
+    if (Dpi().adjustForDpi) Dpi().adjustForDpi(&r, style, FALSE, exStyle, dpi);
+    else AdjustWindowRectEx(&r, style, FALSE, exStyle);
+}
+
+bool DarkModeSupported()
+{
+    static const bool ok = WindowsBuild() >= 17763;      // Windows 10 1809
+    return ok;
+}
 
 // ======================================================================= oeffentlich
 

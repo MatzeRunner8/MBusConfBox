@@ -38,6 +38,16 @@ bool ThemeDialogMessage(HWND dlg, UINT msg, WPARAM wp, LPARAM lp, INT_PTR* resul
 // Zuerst in der Prozedur des Hauptfensters aufrufen; true = Nachricht erledigt.
 bool ThemeWindowMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, LRESULT* result);
 
+// Bildschirmskalierung. GetDpiForWindow & Co. gibt es erst ab Windows 10 (1607); vorher gilt die
+// System-DPI (Windows 8.1: die DPI des Bildschirms ueber shcore). Testschalter: MBCB_LEGACY_DPI=1
+// verhaelt sich wie Windows 7.
+UINT DpiForWindow(HWND h);
+UINT DpiForSystem();
+bool NonClientMetrics(NONCLIENTMETRICSW& ncm, UINT dpi);
+void AdjustWindowRectDpi(RECT& r, DWORD style, DWORD exStyle, UINT dpi);
+// Dunkle Darstellung gibt es erst ab Windows 10 (1809); vorher bleibt es immer hell.
+bool DarkModeSupported();
+
 // Meldungsfenster im dunklen Design (MB_OK, MB_OKCANCEL, MB_YESNO; Symbole; MB_DEFBUTTON2).
 int DarkMessageBox(HWND parent, const std::wstring& text, const wchar_t* caption, UINT flags,
                    const wchar_t* yes, const wchar_t* no, const wchar_t* ok, const wchar_t* cancel);
