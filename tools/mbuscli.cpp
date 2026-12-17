@@ -17,6 +17,7 @@
 #include <string>
 #include <vector>
 #include "../src/master.h"
+#include "../src/meters.h"
 #include "../src/drivers.h"
 
 using namespace mbus;
@@ -291,6 +292,105 @@ int SelfTest()
         std::vector<Telegram> ts;
         Check(s.m->ReadAll(Prim(2), true, true, ts) == Result::Ok, L"Mit 9600 Baud antwortet Zähler 2");
         Check(s.m->ChangeBaud(Prim(2), 2400) == Result::Ok, L"Zähler 2 zurück auf 2400 Baud");
+    }
+
+    // ---- Baudrate suchen
+    {
+        Session s(L"SIM", 2400);
+        Check(s.m->ChangeBaud(Prim(2), 9600) == Result::Ok, L"Zähler 2 für die Suche auf 9600 Baud");
+    }
+    {
+        Session s(L"SIM", 2400, 1);
+        int b = 0;
+        Check(FindBaud(*s.m, Prim(2), b, nullptr) == Result::Ok && b == 9600 && s.m->Baud() == 9600, L"Baudrate-Suche Primäradresse 2: 9600");
+        s.m->SetBaud(2400);
+        b = 0;
+        Check(FindBaud(*s.m, Sec(L"20304050"), b, nullptr) == Result::Ok && b == 9600, L"Baudrate-Suche über die Sekundäradresse: 9600");
+        s.m->SetBaud(2400);
+        b = 0;
+        int steps = 0;
+        Result r = FindBaud(*s.m, Prim(99), b, [&](int, int, const std::wstring&) { ++steps; });
+        Check(r == Result::NoReply && b == 0 && s.m->Baud() == 2400 && steps == 9, L"Adresse 99: keine Baudrate, die alte gilt wieder");
+        Check(FindBaud(*s.m, Prim(255), b, nullptr) == Result::Invalid, L"Rundruf 255 wird nicht gesucht");
+
+        meters::Meter mt;
+        mt.address = L"2";
+        mt.baud = 2400;
+        std::vector<Telegram> ts;
+        int nb = 0;
+        std::wstring err;
+        r = meters::ReadMeter(*s.m, mt, true, true, false, ts, nb, err);
+        Check(r == Result::NoReply && nb == 0, L"Zählerliste ohne Baudrate-Suche: keine Antwort mit 2400 Baud");
+        r = meters::ReadMeter(*s.m, mt, true, true, true, ts, nb, err);
+        Check(r == Result::Ok && nb == 9600 && !ts.empty() && ts[0].h.idText == L"20304050", L"Zählerliste findet die neue Baudrate selbst und liest");
+        mt.address = L"1234FFFF";
+        Check(meters::ReadMeter(*s.m, mt, true, true, true, ts, nb, err) == Result::Invalid && !err.empty(), L"Platzhalter in der Liste abgelehnt");
+        s.m->SetBaud(9600);
+        Check(s.m->ChangeBaud(Prim(2), 2400) == Result::Ok, L"Zähler 2 wieder auf 2400 Baud");
+    }
+
+    // ---- Zählerliste: Hauptwert und Stichtag
+    {
+        Session s(L"SIM", 2400);
+        std::vector<Telegram> ts;
+        s.m->ReadAll(Prim(1), true, true, ts);
+        meters::Summary su = meters::Summarize(ts);
+        Check(su.header && su.id == L"10203040" && su.man == L"JBX" && su.medium == 4, L"Kennung der Ablesung");
+        Check(su.quantity == L"Energie" && su.value == L"12345" && su.unit == L"kWh", L"Wärmezähler: Hauptwert Energie " + su.value + L" " + su.unit);
+        Check(su.dueValue == L"11000" && su.dueDate == L"31.12.2025", L"Wärmezähler: Stichtag " + su.dueValue + L" am " + su.dueDate);
+        Check(!su.meterTime.empty(), L"Uhrzeit des Zählers: " + su.meterTime);
+        ts.clear();
+        s.m->ReadAll(Prim(2), true, true, ts);
+        su = meters::Summarize(ts);
+        Check(su.quantity == L"Volumen" && su.value == L"456,789" && su.unit == L"m³" && su.dueValue == L"411,110",
+              L"Wasserzähler: Volumen " + su.value + L" m³, Stichtag " + su.dueValue);
+        ts.clear();
+        s.m->ReadAll(Prim(4), true, true, ts);
+        su = meters::Summarize(ts);
+        Check(su.quantity == L"Energie" && su.value == L"12345,678" && su.dueValue.empty() && su.medium == 2,
+              L"Stromzähler über zwei Telegramme: " + su.value + L" " + su.unit);
+    }
+
+    // ---- Zählerliste: Datei
+    {
+        wchar_t tmp[MAX_PATH];
+        GetTempPathW(MAX_PATH, tmp);
+        const std::wstring path = std::wstring(tmp) + L"mbcb-selftest-meters.csv";
+        std::vector<meters::Meter> a(2);
+        a[0].name = L"Wärme; \"EG\"";
+        a[0].location = L"Keller";
+        a[0].address = L"1";
+        a[0].id = L"10203040";
+        a[0].man = L"JBX";
+        a[0].medium = L"04";
+        a[1].name = L"Wasser";
+        a[1].address = L"00012345 JBX 02 07";
+        a[1].baud = 9600;
+        Check(meters::Save(path, a, true), L"Zählerliste speichern");
+        std::vector<meters::Meter> b;
+        std::wstring err;
+        bool ok = meters::Load(path, b, err, true);
+        Check(ok && b.size() == 2 && b[0].name == a[0].name && b[0].location == L"Keller" && b[0].medium == L"04" && b[1].address == a[1].address &&
+                  b[1].baud == 9600,
+              L"Zählerliste lesen (Umlaute, Semikolon, Anführungszeichen)");
+        // So speichert Excel: ANSI, führende Nullen weg, Kleinbuchstaben bleiben
+        const std::string ansi = "Name;Ort;Adresse;Baudrate;Kennnummer;Hersteller;Medium\r\nK\xFC" "che;;12345;2400;12345;jbx;7\r\n";
+        HANDLE h = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        DWORD w = 0;
+        WriteFile(h, ansi.data(), (DWORD)ansi.size(), &w, nullptr);
+        CloseHandle(h);
+        ok = meters::Load(path, b, err, true);
+        Check(ok && b.size() == 1 && b[0].name == L"Küche" && b[0].address == L"00012345" && b[0].id == L"00012345" && b[0].man == L"JBX" &&
+                  b[0].medium == L"07",
+              L"Von Excel gespeicherte Liste (ANSI, Nullen ergänzt)");
+        DeleteFileW(path.c_str());
+        Check(!meters::Load(path, b, err, true) && err.empty() && b.empty(), L"Fehlende Liste ist kein Fehler");
+        Check(!meters::CheckAddress(L"1234FFFF", err, true) && !meters::CheckAddress(L"255", err, true) && meters::CheckAddress(L"254", err, true) &&
+                  meters::CheckAddress(L"10203040 JBX 01 04", err, true),
+              L"Adressprüfung für die Liste");
+        auto rows = meters::CsvParse(L"a;\"b;c\";\"d\"\"e\"\r\n\r\nf;;\n", L';');
+        Check(rows.size() == 2 && rows[0].size() == 3 && rows[0][1] == L"b;c" && rows[0][2] == L"d\"e" && rows[1].size() == 3 && rows[1][1].empty(),
+              L"CSV zerlegen");
     }
     {
         SetEnvironmentVariableW(L"MBCB_SIM_ECHO", L"1");

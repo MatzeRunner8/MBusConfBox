@@ -451,15 +451,24 @@ Result Master::ChangeBaud(const Target& t, int newBaud)
     r = SendAck(Addr(t), ci, {}, -1);
     if (r != Result::Ok) return r;
     Sleep(150);
-    std::wstring err;
-    if (!port_.Configure(newBaud, port::Parity::Even, err)) {
-        Log(LogKind::Error, err);
-        return Result::PortError;
-    }
-    opt_.baud = newBaud;
+    if (!SetBaud(newBaud)) return Result::PortError;
     Log(LogKind::Info, Fmt(TR("Schnittstelle auf %d Baud umgestellt – prüfe die Verbindung …", "Port switched to %d baud – checking the connection …"), newBaud));
     if (Addr(t) == ADDR_BROADCAST) return Result::Ok;
     return t.secondary ? Select(t.sec) : SndNke(t.primary);
+}
+
+bool Master::SetBaud(int baud)
+{
+    if (baud == opt_.baud && port_.Baud() == baud) return true;
+    std::wstring err;
+    if (!port_.Configure(baud, port::Parity::Even, err)) {
+        Log(LogKind::Error, err);
+        return false;
+    }
+    opt_.baud = baud;
+    if (!port_.FastTimeout()) Sleep(50);           // Leitung nach dem Umschalten ruhig werden lassen
+    port_.Purge();
+    return true;
 }
 
 Result Master::Raw(const Bytes& tx, bool expectReply, Frame& rx)
@@ -590,6 +599,51 @@ Result ScanSecondary(Master& m, const std::wstring& mask, const SecondaryAddress
         if (progress) progress(10, 10, L"");
     }
     return r;
+}
+
+// ================================================================== Baudrate suchen
+
+const int kBaudSearchOrder[8] = { 2400, 9600, 300, 1200, 4800, 19200, 38400, 600 };
+
+Result FindBaud(Master& m, const Target& t, int& found, const ProgressFn& progress, int skip)
+{
+    const bool isDe = m.De();
+    found = 0;
+    if (!t.secondary && t.primary == ADDR_BROADCAST) return Result::Invalid;     // Rundruf: niemand antwortet
+    const int before = m.Baud();
+    const int total = skip ? 7 : 8;
+    int pos = 0, garbled = 0;
+    for (int b : kBaudSearchOrder) {
+        if (b == skip) continue;
+        if (m.Cancelled()) return Result::Cancelled;
+        if (progress) progress(pos, total, Fmt(TD("%d Baud", "%d baud"), b));
+        ++pos;
+        if (!m.SetBaud(b)) return Result::PortError;
+        m.Log(LogKind::Info, Fmt(TD("Baudrate-Suche: %d Baud", "Baud rate search: %d baud"), b));
+        // Ein Zaehler mit anderer Baudrate sieht nur Stoerzeichen und schweigt. Eine gestoerte Antwort heisst
+        // also: hier hat jemand verstanden (vermutlich mehrere Geraete an derselben Adresse).
+        Result r = t.secondary ? m.Select(t.sec, 1) : m.SndNke(t.primary, 1);
+        if (r == Result::Cancelled || r == Result::PortError) return r;
+        if (r == Result::Ok) {
+            found = b;
+            break;
+        }
+        if ((r == Result::Collision || r == Result::Invalid) && !garbled) garbled = b;
+    }
+    if (!found && garbled) {
+        found = garbled;
+        if (!m.SetBaud(garbled)) return Result::PortError;
+        m.Log(LogKind::Warn, Fmt(TD("Nur gestörte Antworten – vermutlich %d Baud (mehrere Geräte an dieser Adresse?)",
+                                    "Only garbled replies – probably %d baud (several devices at this address?)"), garbled));
+    }
+    if (progress) progress(total, total, L"");
+    if (!found) {
+        m.SetBaud(before);
+        m.Log(LogKind::Warn, TD("Mit keiner Baudrate eine Antwort", "No reply at any baud rate"));
+        return Result::NoReply;
+    }
+    m.Log(LogKind::Info, Fmt(TD("Der Zähler antwortet mit %d Baud", "The meter answers at %d baud"), found));
+    return Result::Ok;
 }
 
 } // namespace mbus

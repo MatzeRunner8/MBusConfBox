@@ -16,6 +16,7 @@
 #include <vector>
 #include "drivers.h"
 #include "master.h"
+#include "meters.h"
 #include "port.h"
 #include "theme.h"
 #include "version.h"
@@ -26,24 +27,27 @@ using mbus::Result;
 
 namespace {
 
-enum Page { PgRead, PgScan, PgIdent, PgCmd, PgRecord, PgRaw, PgDrivers, PgCount };
+enum Page { PgRead, PgScan, PgMeters, PgIdent, PgCmd, PgRecord, PgRaw, PgDrivers, PgCount };
 
 enum : int {
     ID_PORT = 100, ID_REFRESH, ID_BAUD, ID_ADDR, ID_READ, ID_CANCEL, ID_OPTO, ID_MDK, ID_RETRIES, ID_EXTRA, ID_NAV, ID_LOG, ID_STATUS,
     ID_NKE = 200, ID_ALLTELE, ID_RECORDS, ID_COPY, ID_CSV,
-    ID_SC_PRIM = 300, ID_SC_FROM, ID_SC_TO, ID_SC_READ, ID_SC_SEC, ID_SC_MASK, ID_SC_MAN, ID_SC_START, ID_SC_LIST, ID_SC_USE,
+    ID_SC_PRIM = 300, ID_SC_FROM, ID_SC_TO, ID_SC_READ, ID_SC_SEC, ID_SC_MASK, ID_SC_MAN, ID_SC_START, ID_SC_LIST, ID_SC_USE, ID_SC_BAUD, ID_SC_TOLIST,
     ID_ID_PRIM = 400, ID_ID_PRIMBTN, ID_ID_ID, ID_ID_MAN, ID_ID_VER, ID_ID_MED, ID_ID_SECBTN, ID_ID_BAUD, ID_ID_BAUDBTN,
     ID_CM_NKE = 500, ID_CM_RESETSUB, ID_CM_RESET, ID_CM_DESEL, ID_CM_FREEZE, ID_CM_LONG, ID_CM_SHORT, ID_CM_PROT,
     ID_RC_DIF = 600, ID_RC_STOR, ID_RC_TARIF, ID_RC_SUB, ID_RC_VIF, ID_RC_VIFHEX, ID_RC_VAL, ID_RC_WRITE,
     ID_RW_UD = 700, ID_RW_C, ID_RW_CI, ID_RW_DATA, ID_RW_FULL, ID_RW_HEX, ID_RW_REPLY, ID_RW_SEND,
     ID_DR_LIST = 800, ID_DR_SCAN, ID_DR_INSTALL, ID_DR_DEVMGMT, ID_DR_VENDOR,
+    ID_MT_LIST = 1000, ID_MT_NAME, ID_MT_LOC, ID_MT_ADDR, ID_MT_BAUD, ID_MT_ADD, ID_MT_CHANGE, ID_MT_REMOVE, ID_MT_UP, ID_MT_DOWN, ID_MT_FROMTOP,
+    ID_MT_READALL, ID_MT_READSEL, ID_MT_CSV, ID_MT_ALLREC, ID_MT_AUTOBAUD,
 };
 enum { TIMER_DEVCHANGE = 1 };
 enum {
     IDM_COPY = 900, IDM_CSV, IDM_SAVELOG, IDM_CLEARLOG, IDM_EXIT, IDM_AUTOREAD, IDM_HELP, IDM_ABOUT, IDM_READ, IDM_RELEASE,
     IDM_LANG0 = 920, IDM_THEME0 = 930
 };
-enum { WM_APP_LOG = WM_APP + 1, WM_APP_READ, WM_APP_FOUND, WM_APP_PROGRESS, WM_APP_DONE, WM_APP_OPENPORT, WM_APP_DRVDONE };
+enum { WM_APP_LOG = WM_APP + 1, WM_APP_READ, WM_APP_FOUND, WM_APP_PROGRESS, WM_APP_DONE, WM_APP_OPENPORT, WM_APP_DRVDONE, WM_APP_METER };
+enum { ProgScan, ProgMeters, ProgBaud };         // Art der Fortschrittsmeldung in der Statuszeile
 
 const int kBauds[] = { 300, 600, 1200, 2400, 4800, 9600, 19200, 38400 };
 const int kExtra[] = { 0, 100, 200, 500, 1000, 2000, 5000 };
@@ -60,6 +64,7 @@ struct Settings {
     int rawMode = 0;
     std::wstring rawC = L"53", rawCi = L"51", rawData, rawHex;
     bool rawReply = true;
+    bool mtAllRec = false, mtAutoBaud = true;
     ThemeMode theme = ThemeMode::System;
     int x = INT_MIN, y = INT_MIN, w = 0, h = 0;
     bool maximized = false;
@@ -75,7 +80,9 @@ struct Ui {
     HWND lblPort, port, refresh, lblBaud, baud, lblAddr, addr, read, cancel, opto, mdk, lblRetries, retries, lblExtra, extra;
     HWND nav, lblLog, log, status, tip;
     HWND info, nke, allTele, records, copy, csv;
-    HWND scPrim, scFrom, scToLbl, scTo, scRead, scSec, scMask, scManLbl, scMan, scStart, scHint, scList, scUse;
+    HWND scPrim, scFrom, scToLbl, scTo, scRead, scSec, scMask, scManLbl, scMan, scBaud, scStart, scHint, scList, scUse, scToList;
+    HWND mtHead, mtText, mtNameLbl, mtName, mtLocLbl, mtLoc, mtAddrLbl, mtAddr, mtBaudLbl, mtBaud, mtAdd, mtChange, mtRemove, mtUp, mtDown, mtFromTop,
+        mtList, mtAutoBaud, mtReadAll, mtReadSel, mtCsv, mtAllRec;
     HWND idHead1, idPrimLbl, idPrim, idPrimBtn, idHead2, idIdLbl, idId, idManLbl, idMan, idVerLbl, idVer, idMedLbl, idMed, idSecBtn, idHead3,
         idBaudLbl, idBaud, idBaudBtn, idBaudNote;
     HWND cmHead1, cmNke, cmNkeTxt, cmResetSub, cmReset, cmResetTxt, cmDesel, cmDeselTxt, cmHead2, cmWarn, cmFreeze, cmFreezeTxt, cmLong, cmLongTxt,
@@ -95,6 +102,22 @@ struct Job {
     bool readAfter = false;
     Result result = Result::Ok;
     std::wstring openError;
+};
+
+// Zaehlerliste: Eintrag der Datei plus Ergebnis der letzten Ablesung in dieser Sitzung
+struct MeterRow {
+    meters::Meter m;
+    bool pending = false, read = false;
+    Result result = Result::Ok;
+    std::wstring when, error;
+    meters::Summary sum;
+    std::vector<mbus::Telegram> tele;
+};
+struct MeterDone {                              // vom Ablese-Thread an die Oberflaeche
+    int key = 0, newBaud = 0;
+    Result result = Result::Ok;
+    std::wstring when, error;
+    std::vector<mbus::Telegram> tele;
 };
 
 HINSTANCE g_inst;
@@ -121,6 +144,10 @@ HANDLE g_thread = nullptr;
 std::atomic<bool> g_cancel{ false };
 bool g_closing = false;
 int g_rowH = 23;
+std::vector<MeterRow> g_meters;
+int g_meterKey = 0;
+int g_progressKind = ProgScan;
+int g_mtOk = 0, g_mtFail = 0;                   // Ergebnis der laufenden Ablesung
 
 #define TR(d, e) (g_de ? L##d : L##e)
 #define TXT(d, e) [] { return std::wstring(TR(d, e)); }
@@ -196,7 +223,7 @@ void LoadSettings()
     s.allTele = IniBool(L"ReadAllTelegrams", true);
     s.autoRead = IniBool(L"ReadAfterWrite", true);
     s.page = std::clamp(IniInt(L"Page", 0), 0, PgCount - 1);
-    s.scanMode = IniInt(L"ScanMode", 0) ? 1 : 0;
+    s.scanMode = std::clamp(IniInt(L"ScanMode", 0), 0, 2);
     s.scanFrom = std::clamp(IniInt(L"ScanFrom", 0), 0, 250);
     s.scanTo = std::clamp(IniInt(L"ScanTo", 250), 0, 250);
     s.scanRead = IniBool(L"ScanReadInfo", true);
@@ -215,6 +242,8 @@ void LoadSettings()
     s.rawData = IniStr(L"RawData", L"");
     s.rawHex = IniStr(L"RawHex", L"");
     s.rawReply = IniBool(L"RawWaitReply", true);
+    s.mtAllRec = IniBool(L"MeterCsvAllRecords", false);
+    s.mtAutoBaud = IniBool(L"MeterAutoBaud", true);
     s.lang = IniStr(L"Language", L"auto");
     s.theme = ParseThemeMode(IniStr(L"Theme", L"system"));
     s.x = IniInt(L"X", INT_MIN);
@@ -257,6 +286,8 @@ void SaveSettings()
     IniSet(L"RawData", s.rawData);
     IniSet(L"RawHex", s.rawHex);
     IniSet(L"RawWaitReply", s.rawReply);
+    IniSet(L"MeterCsvAllRecords", s.mtAllRec);
+    IniSet(L"MeterAutoBaud", s.mtAutoBaud);
     IniSet(L"Language", s.lang);
     IniSet(L"Theme", ThemeModeName(s.theme));
     if (s.x != INT_MIN) {
@@ -457,6 +488,7 @@ void FillCombos()
     };
     refill(u.baud, _countof(kBauds), [](int i) { return std::to_wstring(kBauds[i]); });
     refill(u.idBaud, _countof(kBauds), [](int i) { return std::to_wstring(kBauds[i]); });
+    refill(u.mtBaud, _countof(kBauds), [](int i) { return std::to_wstring(kBauds[i]); });
     refill(u.retries, 6, [](int i) { return std::to_wstring(i); });
     refill(u.extra, _countof(kExtra), [](int i) { return Fmt(L"%d ms", kExtra[i]); });
     refill(u.rcDif, _countof(kDif), [](int i) { return std::wstring(g_de ? kDif[i].de : kDif[i].en); });
@@ -481,10 +513,10 @@ void FillPorts()
     int sel = ComboSel(u.port);
     if (sel >= 0 && sel < (int)g_ports.size()) cur = g_ports[sel].name;
     g_ports = port::Enumerate();
-    // zuerst der zuletzt gewaehlte Anschluss (kommt z. B. nach dem Wiedereinstecken zurueck)
+    g_ports.push_back({ L"SIM", TR("SIM – Simulator (ohne Zähler ausprobieren)", "SIM – simulator (try without a meter)") });
+    // zuerst der zuletzt gewaehlte Anschluss (kommt z. B. nach dem Wiedereinstecken zurueck; auch der Simulator)
     for (const auto& pi : g_ports)
         if (!g_set.port.empty() && _wcsicmp(pi.name.c_str(), g_set.port.c_str()) == 0) cur = g_set.port;
-    g_ports.push_back({ L"SIM", TR("SIM – Simulator (ohne Zähler ausprobieren)", "SIM – simulator (try without a meter)") });
     SendMessageW(u.port, CB_RESETCONTENT, 0, 0);
     int pick = 0;
     for (int i = 0; i < (int)g_ports.size(); ++i) {
@@ -577,7 +609,7 @@ void FillNav()
 {
     ListView_DeleteAllItems(u.nav);
     const wchar_t* names[PgCount] = {
-        TR("Auslesen", "Read"), TR("Bus durchsuchen", "Scan bus"), TR("Adresse und Kennung", "Address and ID"),
+        TR("Auslesen", "Read"), TR("Bus durchsuchen", "Scan bus"), TR("Zählerliste", "Meter list"), TR("Adresse und Kennung", "Address and ID"),
         TR("Befehle", "Commands"), TR("Datensatz schreiben", "Write record"), TR("Eigenes Telegramm", "Own telegram"),
         TR("Adapter und Treiber", "Adapters and drivers"),
     };
@@ -669,11 +701,16 @@ void AddFoundRow(const mbus::Found& f)
 }
 
 void FillAdapters();
+void FillMeters();
 
 void UpdateTexts()
 {
     for (const Ctl& c : g_ctl)
         if (c.text) SetWindowTextW(c.h, c.text().c_str());
+    SetColumns(u.mtList, { L"Name", TR("Ort", "Location"), TR("Adresse", "Address"), L"Baud", TR("Kennnummer", "ID"), TR("Hersteller", "Manufacturer"),
+                           L"Medium", TR("Größe", "Quantity"), TR("Zählerstand", "Reading"), TR("Einheit", "Unit"), TR("Stichtagswert", "Due-date value"),
+                           TR("Stichtag", "Due date"), TR("Gelesen", "Read at"), L"Status" });
+    FillMeters();
     SetColumns(u.records, { L"Nr", TR("Größe", "Quantity"), TR("Wert", "Value"), TR("Einheit", "Unit"), TR("Funktion", "Function"),
                             TR("Speicher", "Storage"), TR("Tarif", "Tariff"), TR("Untereinh.", "Subunit"), TR("Zusatz", "Extension"),
                             L"DIF | VIF", TR("Daten (hex)", "Data (hex)") });
@@ -1288,10 +1325,50 @@ void StartScan()
     g_found.clear();
     ListView_DeleteAllItems(u.scList);
     bool readInfo = Checked(u.scRead);
+    g_progressKind = ProgScan;
     StartJob(TR("Bus durchsuchen", "Scan bus"), [=](mbus::Master& m) {
         if (sec) return mbus::ScanSecondary(m, mask, filter, PostFound, PostProgress);
         return mbus::ScanPrimary(m, (int)from, (int)to, readInfo, PostFound, PostProgress);
     });
+}
+
+int BaudIndex(int baud)
+{
+    for (int i = 0; i < (int)_countof(kBauds); ++i)
+        if (kBauds[i] == baud) return i;
+    return 3;
+}
+
+// Baudrate des Zaehlers an der Adresse oben suchen und oben einstellen
+void StartBaudSearch()
+{
+    mbus::Target t;
+    if (!CollectTarget(t, true)) return;
+    auto found = std::make_shared<int>(0);
+    const std::wstring addr = t.Text();
+    g_progressKind = ProgBaud;
+    StartJob(TR("Baudrate suchen", "Search baud rate"), [t, found](mbus::Master& m) {
+        return mbus::FindBaud(m, t, *found, PostProgress);
+    }, [found, addr] {
+        SendMessageW(u.baud, CB_SETCURSEL, BaudIndex(*found), 0);
+        UpdatePortStatus();
+        SetStatus(0, Fmt(TR("Baudrate gefunden: %d Baud", "Baud rate found: %d baud"), *found));
+        MsgBox(Fmt(TR("Der Zähler an Adresse %s antwortet mit %d Baud.\n\nDie Baudrate oben steht jetzt auf %d Baud.",
+                      "The meter at address %s answers at %d baud.\n\nThe baud rate above is now set to %d baud."),
+                   addr.c_str(), *found, *found),
+               MB_OK | MB_ICONINFORMATION);
+    });
+}
+
+// Adresse eines Treffers: Primaeradresse, wenn sie eindeutig ist, sonst die Sekundaeradresse
+std::wstring FoundAddress(const mbus::Found& f)
+{
+    if (!f.viaSecondary && f.note.empty()) return std::to_wstring(f.primary);
+    std::wstring a = mbus::BcdId(f.sec.id);
+    a += f.sec.man != 0xFFFF ? L" " + mbus::ManufacturerString(f.sec.man) : L" *";
+    a += f.sec.version != 0xFF ? Fmt(L" %02X", f.sec.version) : L" *";
+    a += f.sec.medium != 0xFF ? Fmt(L" %02X", f.sec.medium) : L" *";
+    return a;
 }
 
 void UseFound()
@@ -1301,16 +1378,7 @@ void UseFound()
         MsgBox(TR("Bitte zuerst einen Treffer in der Liste wählen.", "Please select a result in the list first."), MB_OK | MB_ICONINFORMATION);
         return;
     }
-    const mbus::Found& f = g_found[i];
-    std::wstring a;
-    if (!f.viaSecondary && f.note.empty()) a = std::to_wstring(f.primary);
-    else {
-        a = mbus::BcdId(f.sec.id);
-        if (f.sec.man != 0xFFFF) a += L" " + mbus::ManufacturerString(f.sec.man);
-        else a += L" *";
-        a += f.sec.version != 0xFF ? Fmt(L" %02X", f.sec.version) : L" *";
-        a += f.sec.medium != 0xFF ? Fmt(L" %02X", f.sec.medium) : L" *";
-    }
+    const std::wstring a = FoundAddress(g_found[i]);
     SetWindowTextW(u.addr, a.c_str());
     SetStatus(0, TR("Adresse übernommen: ", "Address taken over: ") + a);
 }
@@ -1591,6 +1659,520 @@ void SaveLog()
     if (!SaveUtf8(path, GetText(u.log))) MsgBox(TR("Die Datei ließ sich nicht schreiben.", "The file could not be written."), MB_OK | MB_ICONERROR);
 }
 
+// ----------------------------------------------------------------------- Zaehlerliste
+
+const int kMeterCols = 14;
+
+std::wstring MetersPath()
+{
+    wchar_t env[1024];
+    if (GetEnvironmentVariableW(L"MBCB_METERS", env, _countof(env))) return env;      // nur fuer Tests
+    wchar_t p[1024];
+    GetModuleFileNameW(nullptr, p, _countof(p));
+    PathRemoveFileSpecW(p);
+    return std::wstring(p) + L"\\MBusConfBox-meters.csv";
+}
+
+void LoadMeters()
+{
+    g_meters.clear();
+    std::vector<meters::Meter> v;
+    std::wstring err;
+    if (!meters::Load(MetersPath(), v, err, g_de)) {
+        if (!err.empty()) LogUi(mbus::LogKind::Error, err);
+        return;
+    }
+    for (meters::Meter& m : v) {
+        MeterRow r;
+        r.m = std::move(m);
+        r.m.key = ++g_meterKey;
+        g_meters.push_back(std::move(r));
+    }
+}
+
+bool SaveMeters()
+{
+    std::vector<meters::Meter> v;
+    for (const MeterRow& r : g_meters) v.push_back(r.m);
+    if (meters::Save(MetersPath(), v, g_de)) return true;
+    std::wstring s = TR("Die Zählerliste ließ sich nicht speichern: ", "The meter list could not be saved: ") + MetersPath();
+    LogUi(mbus::LogKind::Error, s);
+    SetStatus(0, s);
+    return false;
+}
+
+int MeterIndex(int key)
+{
+    for (int i = 0; i < (int)g_meters.size(); ++i)
+        if (g_meters[i].m.key == key) return i;
+    return -1;
+}
+
+std::wstring MeterLabel(const meters::Meter& m) { return m.name.empty() ? m.address : m.name + L" (" + m.address + L")"; }
+
+std::wstring MeterMediumName(const meters::Meter& m)
+{
+    if (m.medium.empty()) return L"";
+    return mbus::MediumName((uint8_t)wcstoul(m.medium.c_str(), nullptr, 16), g_de);
+}
+
+std::wstring MeterStatus(const MeterRow& r)
+{
+    if (r.pending) return TR("wartet …", "waiting …");
+    if (!r.read) return L"";
+    std::wstring s;
+    if (r.result != Result::Ok) s = mbus::ResultText(r.result, g_de);
+    else if (r.sum.header) s = mbus::StatusText(r.sum.status, g_de);
+    else s = TR("gelesen (ohne Kennnummer)", "read (without ID)");
+    if (!r.error.empty()) s += L" – " + r.error;
+    if (r.result == Result::Ok && !r.sum.note.empty()) s += L" – " + r.sum.note;
+    return s;
+}
+
+std::wstring MeterCell(const MeterRow& r, int col)
+{
+    const meters::Meter& m = r.m;
+    const bool ok = r.read && r.result == Result::Ok;
+    switch (col) {
+    case 0: return m.name;
+    case 1: return m.location;
+    case 2: return m.address;
+    case 3: return std::to_wstring(m.baud);
+    case 4: return m.id;
+    case 5: return m.man;
+    case 6: return m.medium.empty() ? L"" : m.medium + L" – " + MeterMediumName(m);
+    case 7: return ok ? r.sum.quantity : L"";
+    case 8: return ok ? r.sum.value : L"";
+    case 9: return ok ? r.sum.unit : L"";
+    case 10: return ok ? r.sum.dueValue : L"";
+    case 11: return ok ? r.sum.dueDate : L"";
+    case 12: return r.read ? r.when : L"";
+    default: return MeterStatus(r);
+    }
+}
+
+std::vector<int> SelectedMeters()
+{
+    std::vector<int> v;
+    for (int i = ListView_GetNextItem(u.mtList, -1, LVNI_SELECTED); i >= 0; i = ListView_GetNextItem(u.mtList, i, LVNI_SELECTED))
+        if (i < (int)g_meters.size()) v.push_back(i);
+    return v;
+}
+
+void SelectMeter(int i)
+{
+    ListView_SetItemState(u.mtList, -1, 0, LVIS_SELECTED);
+    if (i < 0 || i >= (int)g_meters.size()) return;
+    ListView_SetItemState(u.mtList, i, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
+    ListView_EnsureVisible(u.mtList, i, FALSE);
+}
+
+void UpdateMeterRow(int i)
+{
+    if (i < 0 || i >= ListView_GetItemCount(u.mtList)) return;
+    for (int c = 0; c < kMeterCols; ++c) ListView_SetItemText(u.mtList, i, c, (LPWSTR)MeterCell(g_meters[i], c).c_str());
+}
+
+void FillMeters()
+{
+    if (!u.mtList) return;
+    std::vector<int> keys;
+    for (int i : SelectedMeters()) keys.push_back(g_meters[i].m.key);
+    SendMessageW(u.mtList, WM_SETREDRAW, FALSE, 0);
+    ListView_DeleteAllItems(u.mtList);
+    for (int i = 0; i < (int)g_meters.size(); ++i) {
+        for (int c = 0; c < kMeterCols; ++c) SetCell(u.mtList, i, c, MeterCell(g_meters[i], c));
+        if (std::find(keys.begin(), keys.end(), g_meters[i].m.key) != keys.end())
+            ListView_SetItemState(u.mtList, i, LVIS_SELECTED, LVIS_SELECTED);
+    }
+    SendMessageW(u.mtList, WM_SETREDRAW, TRUE, 0);
+    InvalidateRect(u.mtList, nullptr, TRUE);
+}
+
+// Auswahl in der Liste -> Eingabefelder
+void ShowMeterFields()
+{
+    std::vector<int> sel = SelectedMeters();
+    if (sel.empty()) return;
+    const meters::Meter& m = g_meters[sel[0]].m;
+    SetWindowTextW(u.mtName, m.name.c_str());
+    SetWindowTextW(u.mtLoc, m.location.c_str());
+    SetWindowTextW(u.mtAddr, m.address.c_str());
+    SendMessageW(u.mtBaud, CB_SETCURSEL, BaudIndex(m.baud), 0);
+}
+
+bool CollectMeterFields(meters::Meter& m)
+{
+    m.name = Trim(GetText(u.mtName));
+    m.location = Trim(GetText(u.mtLoc));
+    m.address = Trim(GetText(u.mtAddr));
+    int bi = ComboSel(u.mtBaud);
+    m.baud = kBauds[bi < 0 ? 3 : bi];
+    std::wstring err;
+    if (m.address.empty()) err = TR("Bitte die Adresse des Zählers eintragen: Primäradresse (0–250) oder die 8-stellige Kennnummer.",
+                                    "Please enter the meter’s address: primary address (0–250) or the 8-digit ID.");
+    else meters::CheckAddress(m.address, err, g_de);
+    if (err.empty()) return true;
+    MsgBox(err, MB_OK | MB_ICONWARNING);
+    SetFocus(u.mtAddr);
+    return false;
+}
+
+// Steht dieselbe Adresse schon in der Liste? (skip = eigener Eintrag)
+int FindMeterByAddress(const std::wstring& addr, int skip)
+{
+    mbus::Target a;
+    std::wstring e;
+    if (!mbus::ParseTarget(addr, a, e, g_de)) return -1;
+    for (int i = 0; i < (int)g_meters.size(); ++i) {
+        mbus::Target b;
+        if (i == skip || !mbus::ParseTarget(g_meters[i].m.address, b, e, g_de) || a.secondary != b.secondary) continue;
+        if (!a.secondary ? a.primary == b.primary
+                         : memcmp(a.sec.id, b.sec.id, 4) == 0 && (a.sec.man == 0xFFFF || b.sec.man == 0xFFFF || a.sec.man == b.sec.man))
+            return i;
+    }
+    return -1;
+}
+
+bool ConfirmDuplicate(int other, const std::wstring& addr)
+{
+    if (other < 0) return true;
+    return MsgBox(Fmt(TR("Die Adresse %s steht schon in der Liste („%s“).\n\nTrotzdem eintragen?",
+                         "The address %s is already in the list (“%s”).\n\nAdd it anyway?"),
+                      addr.c_str(), MeterLabel(g_meters[other].m).c_str()),
+                  MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) == IDYES;
+}
+
+void AddMeter()
+{
+    MeterRow r;
+    if (!CollectMeterFields(r.m) || !ConfirmDuplicate(FindMeterByAddress(r.m.address, -1), r.m.address)) return;
+    r.m.key = ++g_meterKey;
+    g_meters.push_back(std::move(r));
+    SaveMeters();
+    FillMeters();
+    SelectMeter((int)g_meters.size() - 1);
+    SetStatus(0, TR("Zähler eingetragen: ", "Meter added: ") + MeterLabel(g_meters.back().m));
+}
+
+void ChangeMeter()
+{
+    std::vector<int> sel = SelectedMeters();
+    if (sel.size() != 1) {
+        MsgBox(TR("Bitte genau einen Zähler in der Liste wählen.", "Please select exactly one meter in the list."), MB_OK | MB_ICONINFORMATION);
+        return;
+    }
+    meters::Meter m;
+    if (!CollectMeterFields(m) || !ConfirmDuplicate(FindMeterByAddress(m.address, sel[0]), m.address)) return;
+    MeterRow& r = g_meters[sel[0]];
+    m.key = r.m.key;
+    if (m.address == r.m.address) {
+        m.id = r.m.id;
+        m.man = r.m.man;
+        m.medium = r.m.medium;
+    } else {                                     // anderer Zaehler: alte Ablesung gilt nicht mehr
+        r.read = false;
+        r.tele.clear();
+        r.sum = {};
+        r.error.clear();
+    }
+    r.m = m;
+    SaveMeters();
+    FillMeters();
+    SelectMeter(sel[0]);
+    SetStatus(0, TR("Zähler geändert: ", "Meter changed: ") + MeterLabel(r.m));
+}
+
+void RemoveMeters()
+{
+    if (g_thread) return;
+    std::vector<int> sel = SelectedMeters();
+    if (sel.empty()) {
+        MsgBox(TR("Bitte zuerst Zähler in der Liste markieren.", "Please select meters in the list first."), MB_OK | MB_ICONINFORMATION);
+        return;
+    }
+    std::wstring q = sel.size() == 1 ? Fmt(TR("„%s“ aus der Zählerliste entfernen?", "Remove “%s” from the meter list?"), MeterLabel(g_meters[sel[0]].m).c_str())
+                                     : Fmt(TR("%u Zähler aus der Liste entfernen?", "Remove %u meters from the list?"), (unsigned)sel.size());
+    if (MsgBox(q, MB_YESNO | MB_ICONQUESTION) != IDYES) return;
+    for (auto it = sel.rbegin(); it != sel.rend(); ++it) g_meters.erase(g_meters.begin() + *it);
+    SaveMeters();
+    FillMeters();
+    SelectMeter(std::min(sel[0], (int)g_meters.size() - 1));
+}
+
+void MoveMeter(int dir)
+{
+    std::vector<int> sel = SelectedMeters();
+    if (sel.size() != 1) return;
+    const int i = sel[0], j = i + dir;
+    if (j < 0 || j >= (int)g_meters.size()) return;
+    std::swap(g_meters[i], g_meters[j]);
+    SaveMeters();
+    FillMeters();
+    SelectMeter(j);
+}
+
+void MeterFromTop()
+{
+    SetWindowTextW(u.mtAddr, Trim(GetText(u.addr)).c_str());
+    SendMessageW(u.mtBaud, CB_SETCURSEL, std::max(0, ComboSel(u.baud)), 0);
+    SetFocus(u.mtName);
+}
+
+// Doppelklick: Adresse und Baudrate nach oben, gelesene Datensaetze auf der Seite "Auslesen"
+void UseMeter()
+{
+    std::vector<int> sel = SelectedMeters();
+    if (sel.empty()) return;
+    const MeterRow& r = g_meters[sel[0]];
+    SetWindowTextW(u.addr, r.m.address.c_str());
+    SendMessageW(u.baud, CB_SETCURSEL, BaudIndex(r.m.baud), 0);
+    UpdatePortStatus();
+    if (r.read && r.result == Result::Ok && !r.tele.empty()) {
+        g_tele = r.tele;
+        FillRecords();
+        ShowPage(PgRead);
+        SetStatus(0, Fmt(TR("Datensätze von %s, gelesen %s", "Records of %s, read %s"), MeterLabel(r.m).c_str(), r.when.c_str()));
+    } else {
+        SetStatus(0, Fmt(TR("Adresse übernommen: %s, %d Baud", "Address taken over: %s, %d baud"), r.m.address.c_str(), r.m.baud));
+    }
+}
+
+// Treffer der Bus-Suche uebernehmen: markierte, ohne Markierung alle
+void FoundToMeters()
+{
+    if (g_found.empty()) {
+        MsgBox(TR("Noch keine Treffer – zuerst die Suche starten.", "No results yet – start the scan first."), MB_OK | MB_ICONINFORMATION);
+        return;
+    }
+    std::vector<int> idx;
+    for (int i = ListView_GetNextItem(u.scList, -1, LVNI_SELECTED); i >= 0; i = ListView_GetNextItem(u.scList, i, LVNI_SELECTED))
+        if (i < (int)g_found.size()) idx.push_back(i);
+    if (idx.empty())
+        for (int i = 0; i < (int)g_found.size(); ++i) idx.push_back(i);
+    const int bi = ComboSel(u.baud), baud = kBauds[bi < 0 ? 3 : bi];
+    int added = 0, skipped = 0;
+    for (int i : idx) {
+        const mbus::Found& f = g_found[i];
+        MeterRow r;
+        r.m.address = FoundAddress(f);
+        r.m.baud = baud;
+        if (f.haveSec || f.viaSecondary) {
+            r.m.id = mbus::BcdId(f.sec.id);
+            if (f.sec.man != 0xFFFF) r.m.man = mbus::ManufacturerString(f.sec.man);
+            if (f.sec.medium != 0xFF) r.m.medium = Fmt(L"%02X", f.sec.medium);
+        }
+        std::wstring err;
+        bool skip = !meters::CheckAddress(r.m.address, err, g_de) || FindMeterByAddress(r.m.address, -1) >= 0;
+        if (!skip && !r.m.id.empty())
+            for (const MeterRow& x : g_meters)
+                if (x.m.id == r.m.id && (x.m.man.empty() || r.m.man.empty() || x.m.man == r.m.man)) skip = true;
+        if (skip) {
+            ++skipped;
+            continue;
+        }
+        r.m.name = r.m.medium.empty() ? std::wstring(TR("Zähler", "Meter")) : MeterMediumName(r.m);
+        r.m.key = ++g_meterKey;
+        g_meters.push_back(std::move(r));
+        ++added;
+    }
+    if (added) SaveMeters();
+    FillMeters();
+    std::wstring s = Fmt(TR("%d Zähler in die Zählerliste übernommen", "%d meter(s) added to the meter list"), added);
+    if (skipped) s += Fmt(TR(", %d schon vorhanden oder ohne eindeutige Adresse", ", %d already listed or without a unique address"), skipped);
+    LogUi(mbus::LogKind::Info, s);
+    if (added) {
+        ShowPage(PgMeters);
+        SelectMeter((int)g_meters.size() - 1);
+    }
+    SetStatus(0, s);
+}
+
+std::wstring NowText()
+{
+    SYSTEMTIME t;
+    GetLocalTime(&t);
+    return g_de ? Fmt(L"%02d.%02d.%04d %02d:%02d:%02d", t.wDay, t.wMonth, t.wYear, t.wHour, t.wMinute, t.wSecond)
+                : Fmt(L"%04d-%02d-%02d %02d:%02d:%02d", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond);
+}
+
+void StartReadMeters(bool selectedOnly)
+{
+    if (g_thread) return;
+    if (g_meters.empty()) {
+        MsgBox(TR("Die Zählerliste ist leer. Zähler unter „Bus durchsuchen“ mit „In Zählerliste übernehmen“ oder hier oben mit „Eintragen“ hinzufügen.",
+                  "The meter list is empty. Add meters on “Scan bus” with “Add to meter list” or here with “Add”."),
+               MB_OK | MB_ICONINFORMATION);
+        return;
+    }
+    std::vector<int> idx;
+    if (selectedOnly) idx = SelectedMeters();
+    else
+        for (int i = 0; i < (int)g_meters.size(); ++i) idx.push_back(i);
+    if (idx.empty()) {
+        MsgBox(TR("Bitte zuerst Zähler in der Liste markieren.", "Please select meters in the list first."), MB_OK | MB_ICONINFORMATION);
+        return;
+    }
+    std::vector<meters::Meter> todo;
+    for (int i : idx) todo.push_back(g_meters[i].m);
+    const bool nke = Checked(u.nke), all = Checked(u.allTele), autoBaud = Checked(u.mtAutoBaud);
+    g_progressKind = ProgMeters;
+    g_mtOk = g_mtFail = 0;
+    StartJob(TR("Zählerliste auslesen", "Read meter list"), [todo, nke, all, autoBaud](mbus::Master& m) {
+        const int n = (int)todo.size();
+        for (int i = 0; i < n; ++i) {
+            if (m.Cancelled()) return Result::Cancelled;
+            const meters::Meter& mt = todo[i];
+            PostProgress(i, n, MeterLabel(mt));
+            m.Log(mbus::LogKind::Info, Fmt(TR("Zähler %d von %d: %s, %d Baud", "Meter %d of %d: %s, %d baud"), i + 1, n, MeterLabel(mt).c_str(), mt.baud));
+            auto d = std::make_unique<MeterDone>();
+            d->key = mt.key;
+            d->result = meters::ReadMeter(m, mt, nke, all, autoBaud, d->tele, d->newBaud, d->error);
+            d->when = NowText();
+            const Result r = d->result;
+            PostMessageW(g_wnd, WM_APP_METER, 0, (LPARAM)d.release());
+            if (r == Result::Cancelled || r == Result::PortError) return r;
+        }
+        return Result::Ok;
+    }, [] {
+        std::wstring s = Fmt(TR("Ablesung fertig: %d gelesen", "Reading finished: %d read"), g_mtOk);
+        if (g_mtFail) s += Fmt(TR(", %d ohne Antwort oder mit Fehler", ", %d without reply or with errors"), g_mtFail);
+        SetStatus(0, s);
+        LogUi(g_mtFail ? mbus::LogKind::Warn : mbus::LogKind::Info, s);
+    });
+    if (!g_thread) return;
+    for (int i : idx) {
+        g_meters[i].pending = true;
+        UpdateMeterRow(i);
+    }
+}
+
+void OnMeterDone(MeterDone& d)
+{
+    (d.result == Result::Ok ? g_mtOk : g_mtFail)++;
+    const int i = MeterIndex(d.key);
+    if (i < 0) return;
+    MeterRow& r = g_meters[i];
+    r.pending = false;
+    r.read = true;
+    r.result = d.result;
+    r.error = d.error;
+    r.when = d.when;
+    r.tele = std::move(d.tele);
+    r.sum = meters::Summarize(r.tele);
+    bool changed = false;
+    if (d.result == Result::Ok && d.newBaud && d.newBaud != r.m.baud) {
+        LogUi(mbus::LogKind::Warn, Fmt(TR("%s antwortet mit %d statt %d Baud – in der Zählerliste geändert", "%s answers at %d instead of %d baud – changed in the meter list"),
+                                       MeterLabel(r.m).c_str(), d.newBaud, r.m.baud));
+        r.m.baud = d.newBaud;
+        changed = true;
+    }
+    if (d.result == Result::Ok && r.sum.header) {
+        const std::wstring med = Fmt(L"%02X", r.sum.medium);
+        if (r.m.id != r.sum.id || (!r.sum.man.empty() && r.m.man != r.sum.man) || r.m.medium != med) {
+            r.m.id = r.sum.id;
+            if (!r.sum.man.empty()) r.m.man = r.sum.man;
+            r.m.medium = med;
+            changed = true;
+        }
+    }
+    if (changed) SaveMeters();
+    UpdateMeterRow(i);
+    if (d.result == Result::Ok)
+        LogUi(mbus::LogKind::Info, MeterLabel(r.m) + L": " + (r.sum.quantity.empty() ? std::wstring(TR("kein Zählerstand erkannt", "no meter reading found"))
+                                                                                      : r.sum.quantity + L" " + r.sum.value + L" " + r.sum.unit));
+    else
+        LogUi(mbus::LogKind::Warn, MeterLabel(r.m) + L": " + MeterStatus(r));
+}
+
+void ClearMeterPending()
+{
+    for (int i = 0; i < (int)g_meters.size(); ++i)
+        if (g_meters[i].pending) {
+            g_meters[i].pending = false;
+            UpdateMeterRow(i);
+        }
+}
+
+// Ablesung als Tabelle: eine Zeile je Zaehler
+std::wstring MetersTable(wchar_t sep)
+{
+    auto line = [sep](std::initializer_list<std::wstring> cols) {
+        std::wstring s;
+        bool first = true;
+        for (const std::wstring& c : cols) {
+            if (!first) s += sep;
+            s += meters::CsvQuote(c, sep);
+            first = false;
+        }
+        return s + L"\r\n";
+    };
+    std::wstring out = line({ L"Name", TR("Ort", "Location"), TR("Adresse", "Address"), TR("Baudrate", "Baud rate"), TR("Kennnummer", "ID"),
+                              TR("Hersteller", "Manufacturer"), L"Medium", TR("Größe", "Quantity"), TR("Zählerstand", "Reading"), TR("Einheit", "Unit"),
+                              TR("Stichtagswert", "Due-date value"), TR("Stichtag", "Due date"), TR("Zählerzeit", "Meter time"), TR("Gelesen", "Read at"),
+                              L"Status" });
+    for (const MeterRow& r : g_meters) {
+        const bool ok = r.read && r.result == Result::Ok;
+        const meters::Meter& m = r.m;
+        out += line({ m.name, m.location, m.address, std::to_wstring(m.baud), m.id, m.man, MeterMediumName(m), ok ? r.sum.quantity : L"",
+                      ok ? r.sum.value : L"", ok ? r.sum.unit : L"", ok ? r.sum.dueValue : L"", ok ? r.sum.dueDate : L"", ok ? r.sum.meterTime : L"",
+                      r.read ? r.when : L"", MeterStatus(r) });
+    }
+    return out;
+}
+
+// Ablesung mit allen Datensaetzen: eine Zeile je Wert
+std::wstring MetersRecordsTable(wchar_t sep)
+{
+    auto line = [sep](std::initializer_list<std::wstring> cols) {
+        std::wstring s;
+        bool first = true;
+        for (const std::wstring& c : cols) {
+            if (!first) s += sep;
+            s += meters::CsvQuote(c, sep);
+            first = false;
+        }
+        return s + L"\r\n";
+    };
+    std::wstring out = line({ L"Name", TR("Ort", "Location"), TR("Adresse", "Address"), TR("Kennnummer", "ID"), TR("Gelesen", "Read at"), L"Status",
+                              L"Nr", TR("Telegramm", "Telegram"), TR("Größe", "Quantity"), TR("Wert", "Value"), TR("Einheit", "Unit"),
+                              TR("Funktion", "Function"), TR("Speicher", "Storage"), TR("Tarif", "Tariff"), TR("Untereinheit", "Subunit"),
+                              TR("Zusatz", "Extension") });
+    for (const MeterRow& r : g_meters) {
+        const meters::Meter& m = r.m;
+        const std::wstring when = r.read ? r.when : L"", status = MeterStatus(r);
+        int n = 0;
+        if (r.read && r.result == Result::Ok)
+            for (size_t ti = 0; ti < r.tele.size(); ++ti)
+                for (const mbus::Record& rec : r.tele[ti].records)
+                    out += line({ m.name, m.location, m.address, m.id, when, status, std::to_wstring(++n), std::to_wstring(ti + 1), rec.name, rec.value,
+                                  rec.unit, mbus::FunctionName(rec.function, g_de), std::to_wstring(rec.storage), std::to_wstring(rec.tariff),
+                                  std::to_wstring(rec.subunit), rec.note });
+        if (!n) out += line({ m.name, m.location, m.address, m.id, when, status });
+    }
+    return out;
+}
+
+void SaveMetersCsv()
+{
+    if (g_meters.empty()) {
+        MsgBox(TR("Die Zählerliste ist leer.", "The meter list is empty."), MB_OK | MB_ICONINFORMATION);
+        return;
+    }
+    bool anyRead = std::any_of(g_meters.begin(), g_meters.end(), [](const MeterRow& r) { return r.read; });
+    if (!anyRead && MsgBox(TR("Es gibt noch keine Ablesung. Nur die Liste ohne Zählerstände speichern?",
+                              "There is no reading yet. Save just the list without meter readings?"),
+                           MB_YESNO | MB_ICONQUESTION) != IDYES)
+        return;
+    SYSTEMTIME st;
+    GetLocalTime(&st);
+    std::wstring path = Fmt(TR("Ablesung_%04d-%02d-%02d_%02d%02d.csv", "Reading_%04d-%02d-%02d_%02d%02d.csv"), st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute);
+    if (!AskSavePath(path, TR("CSV-Datei (*.csv)\0*.csv\0Alle Dateien\0*.*\0", "CSV file (*.csv)\0*.csv\0All files\0*.*\0"), L"csv")) return;
+    const std::wstring text = Checked(u.mtAllRec) ? MetersRecordsTable(L';') : MetersTable(L';');
+    if (!SaveUtf8(path, text)) MsgBox(TR("Die Datei ließ sich nicht schreiben.", "The file could not be written."), MB_OK | MB_ICONERROR);
+    else SetStatus(0, TR("Gespeichert: ", "Saved: ") + path);
+}
+
 // ----------------------------------------------------------------------- Menue, Hilfe
 
 HMENU BuildMenu()
@@ -1650,10 +2232,12 @@ void Help()
               "Zum Ausprobieren ohne Gerät gibt es den Anschluss „SIM – Simulator“.\n"
               "2. Baudrate wählen (meist 2400) und die Adresse eintragen: 0–250 Primäradresse, 254 wenn genau ein Zähler "
               "angeschlossen ist, oder die 8-stellige Kennnummer als Sekundäradresse.\n"
-              "3. „Lesen“ (F5) holt alle Datensätze. Unbekannte Adressen findet „Bus durchsuchen“.\n"
-              "4. Unter „Adresse und Kennung“ lassen sich Primäradresse, Kennnummer, Medium und Baudrate ändern; "
+              "3. „Lesen“ (F5) holt alle Datensätze. Unbekannte Adressen und Baudraten findet „Bus durchsuchen“.\n"
+              "4. Die „Zählerliste“ sammelt die Zähler eines Gebäudes (aus der Bus-Suche übernehmen oder eintragen). "
+              "„Alle auslesen“ liest sie nacheinander, „Als CSV speichern“ legt die Ablesung für Excel ab.\n"
+              "5. Unter „Adresse und Kennung“ lassen sich Primäradresse, Kennnummer, Medium und Baudrate ändern; "
               "„Datensatz schreiben“ setzt z. B. Zählerstände von Impulsadaptern.\n"
-              "5. Taucht der USB-Pegelwandler nicht als COM-Anschluss auf, fehlt meist der Treiber: Die Seite „Adapter und Treiber“ "
+              "6. Taucht der USB-Pegelwandler nicht als COM-Anschluss auf, fehlt meist der Treiber: Die Seite „Adapter und Treiber“ "
               "installiert ihn über Windows Update.\n\n"
               "Alle gesendeten und empfangenen Telegramme stehen unten im Protokoll.",
               "How it works:\n\n"
@@ -1661,10 +2245,12 @@ void Help()
               "To try it without a device, use the port “SIM – simulator”.\n"
               "2. Choose the baud rate (usually 2400) and enter the address: 0–250 primary address, 254 if exactly one meter "
               "is connected, or the 8-digit ID as secondary address.\n"
-              "3. “Read” (F5) fetches all records. “Scan bus” finds unknown addresses.\n"
-              "4. “Address and ID” changes the primary address, ID, medium and baud rate; "
+              "3. “Read” (F5) fetches all records. “Scan bus” finds unknown addresses and baud rates.\n"
+              "4. The “Meter list” collects the meters of a building (taken over from the bus scan or entered by hand). "
+              "“Read all” reads them one after the other, “Save as CSV” stores the readings for Excel.\n"
+              "5. “Address and ID” changes the primary address, ID, medium and baud rate; "
               "“Write record” sets e.g. counter values of pulse adapters.\n"
-              "5. If the USB level converter does not show up as a COM port, its driver is usually missing: the page “Adapters and drivers” "
+              "6. If the USB level converter does not show up as a COM port, its driver is usually missing: the page “Adapters and drivers” "
               "installs it via Windows Update.\n\n"
               "All sent and received telegrams are listed in the log at the bottom."),
            MB_OK | MB_ICONINFORMATION);
@@ -1673,14 +2259,18 @@ void Help()
 void About()
 {
     MsgBox(Fmt(TR("%s %s (Build %d)\n\nM-Bus-Zähler nach EN 13757 auslesen und einstellen: Datensätze im Klartext, Bus-Suche über "
-                  "Primär- und Sekundäradressen, Adresse, Kennnummer, Medium und Baudrate ändern, eigene Telegramme.\n\n"
+                  "Primär- und Sekundäradressen und Baudrate, Zählerliste mit Stichtagsablesung als CSV, Adresse, Kennnummer, Medium "
+                  "und Baudrate ändern, eigene Telegramme.\n\n"
                   "Eigene Entwicklung (Clean-Room); Abläufe und Zeitverhalten nach einer Analyse von MBConf.\n\n"
-                  "Portabel: Die Einstellungen liegen in MBusConfBox.ini neben dem Programm. Keine Aktualisierungsprüfung; ins "
+                  "Portabel: Einstellungen (MBusConfBox.ini) und Zählerliste (MBusConfBox-meters.csv) liegen neben dem Programm. "
+                  "Keine Aktualisierungsprüfung; ins "
                   "Internet geht nur die Treibersuche über Windows Update, und nur auf Knopfdruck.\n\n\u00A9 2026 justbox, MIT-Lizenz",
                   "%s %s (build %d)\n\nRead and configure M-Bus meters according to EN 13757: records in plain text, bus scan via "
-                  "primary and secondary addresses, change address, ID, medium and baud rate, own telegrams.\n\n"
+                  "primary and secondary addresses and baud rate, meter list with due-date reading as CSV, change address, ID, "
+                  "medium and baud rate, own telegrams.\n\n"
                   "Own development (clean room); procedures and timing based on an analysis of MBConf.\n\n"
-                  "Portable: the settings are stored in MBusConfBox.ini next to the program. No update check; only the "
+                  "Portable: settings (MBusConfBox.ini) and meter list (MBusConfBox-meters.csv) are stored next to the program. "
+                  "No update check; only the "
                   "driver search via Windows Update goes online, and only when you click it.\n\n\u00A9 2026 justbox, MIT license"),
                APP_NAME, APP_VERSION, APP_BUILD),
            MB_OK | MB_ICONINFORMATION);
@@ -1716,7 +2306,8 @@ void Layout()
 {
     if (!u.status) return;
     for (const Ctl& c : g_ctl) SendMessageW(c.h, WM_SETFONT, (WPARAM)g_fUi, FALSE);
-    for (HWND h : { u.read, u.idHead1, u.idHead2, u.idHead3, u.cmHead1, u.cmHead2, u.rcHead, u.rwHead, u.drHead }) SendMessageW(h, WM_SETFONT, (WPARAM)g_fHead, FALSE);
+    for (HWND h : { u.read, u.idHead1, u.idHead2, u.idHead3, u.cmHead1, u.cmHead2, u.rcHead, u.rwHead, u.drHead, u.mtHead })
+        SendMessageW(h, WM_SETFONT, (WPARAM)g_fHead, FALSE);
     SendMessageW(u.read, WM_SETFONT, (WPARAM)g_fBold, FALSE);
     for (HWND h : { u.log, u.rcPrev }) SendMessageW(h, WM_SETFONT, (WPARAM)g_fMono, FALSE);
     SendMessageW(u.status, WM_SETFONT, (WPARAM)g_fUi, FALSE);
@@ -1787,11 +2378,45 @@ void Layout()
     Place(u.scMask, px + S(195), py + R + S(8), S(100), R);
     Place(u.scManLbl, px + S(310), py + R + S(8), S(130), R);
     Place(u.scMan, px + S(442), py + R + S(8), S(60), R);
-    int sy = py + 2 * (R + S(8)) + S(2);
+    Place(u.scBaud, px, py + 2 * (R + S(8)), pw, R);
+    int sy = py + 3 * (R + S(8)) + S(2);
     Place(u.scStart, px, sy, S(150), B);
     Place(u.scHint, px + S(160), sy, pw - S(160), B);
     Place(u.scList, px, sy + B + S(8), pw, ph - (sy - py) - 2 * B - S(16));
     Place(u.scUse, px, py + ph - B, S(200), B);
+    Place(u.scToList, px + S(208), py + ph - B, S(220), B);
+
+    // --- Zaehlerliste
+    {
+        int yy = py;
+        Place(u.mtHead, px, yy, pw, S(22));
+        yy += S(26);
+        Place(u.mtText, px, yy, pw, S(36));
+        yy += S(42);
+        Place(u.mtNameLbl, px, yy, S(42), R);
+        Place(u.mtName, px + S(44), yy, S(150), R);
+        Place(u.mtLocLbl, px + S(204), yy, S(56), R);
+        Place(u.mtLoc, px + S(262), yy, S(130), R);
+        Place(u.mtAddrLbl, px + S(402), yy, S(56), R);
+        Place(u.mtAddr, px + S(460), yy, S(150), R);
+        Place(u.mtBaudLbl, px + S(620), yy, S(38), R);
+        Place(u.mtBaud, px + S(660), yy, S(80), S(300));
+        yy += R + S(8);
+        Place(u.mtAdd, px, yy, S(110), B);
+        Place(u.mtChange, px + S(118), yy, S(100), B);
+        Place(u.mtRemove, px + S(226), yy, S(100), B);
+        Place(u.mtUp, px + S(334), yy, S(34), B);
+        Place(u.mtDown, px + S(372), yy, S(34), B);
+        Place(u.mtFromTop, px + S(414), yy, S(160), B);
+        yy += B + S(8);
+        const int by = py + ph - B, cy = by - S(6) - R;
+        Place(u.mtList, px, yy, pw, std::max(S(60), cy - S(6) - yy));
+        Place(u.mtAutoBaud, px, cy, pw, R);
+        Place(u.mtReadAll, px, by, S(120), B);
+        Place(u.mtReadSel, px + S(128), by, S(150), B);
+        Place(u.mtCsv, px + S(300), by, S(170), B);
+        Place(u.mtAllRec, px + S(480), by, pw - S(480), B);
+    }
 
     // --- Adresse und Kennung
     {
@@ -1976,13 +2601,56 @@ void CreateControls()
     u.scMask = Edit(PgScan, ID_SC_MASK, ES_UPPERCASE);
     u.scManLbl = Label(PgScan, TXT("Hersteller (optional)", "Manufacturer (optional)"));
     u.scMan = Edit(PgScan, ID_SC_MAN, ES_UPPERCASE);
+    u.scBaud = Radio(PgScan, ID_SC_BAUD, TXT("Baudrate des Zählers an der Adresse oben suchen (300 bis 38400 Baud)",
+                                             "Search the baud rate of the meter at the address above (300 to 38400 baud)"));
     u.scStart = Button(PgScan, ID_SC_START, TXT("Suche starten", "Start scan"));
     u.scHint = Label(PgScan, TXT("F im Muster = Platzhalter. Doppelklick auf einen Treffer übernimmt seine Adresse.",
                                  "F in the pattern = wildcard. Double-click a result to take over its address."));
-    u.scList = List(PgScan, ID_SC_LIST, LVS_SINGLESEL);
+    u.scList = List(PgScan, ID_SC_LIST, 0);
     int w2[] = { 60, 100, 200, 60, 200, 260 };
     for (int i = 0; i < 6; ++i) AddColumn(u.scList, i, w2[i]);
     u.scUse = Button(PgScan, ID_SC_USE, TXT("Als Adresse übernehmen", "Use as address"));
+    u.scToList = Button(PgScan, ID_SC_TOLIST, TXT("In Zählerliste übernehmen", "Add to meter list"));
+    AddTip(u.scToList, TXT("Übernimmt die markierten Treffer – ohne Markierung alle – mit der Baudrate oben in die Zählerliste.",
+                           "Adds the selected results – all if none is selected – with the baud rate above to the meter list."));
+
+    // Zaehlerliste
+    u.mtHead = Label(PgMeters, TXT("Zählerliste für die Stichtagsablesung", "Meter list for due-date readings"));
+    u.mtText = Label(PgMeters, TXT("„Alle auslesen“ liest die Zähler nacheinander; das Ergebnis lässt sich als CSV für Excel speichern. Die Liste liegt in "
+                                   "MBusConfBox-meters.csv neben dem Programm. Doppelklick zeigt die gelesenen Datensätze.",
+                                   "“Read all” reads the meters one after the other; the result can be saved as CSV for Excel. The list is stored in "
+                                   "MBusConfBox-meters.csv next to the program. Double-click shows the records read."), 0);
+    u.mtNameLbl = Label(PgMeters, TXT("Name", "Name"));
+    u.mtName = Edit(PgMeters, ID_MT_NAME);
+    u.mtLocLbl = Label(PgMeters, TXT("Ort", "Location"));
+    u.mtLoc = Edit(PgMeters, ID_MT_LOC);
+    u.mtAddrLbl = Label(PgMeters, TXT("Adresse", "Address"));
+    u.mtAddr = Edit(PgMeters, ID_MT_ADDR);
+    u.mtBaudLbl = Label(PgMeters, TXT("Baud", "Baud"));
+    u.mtBaud = Combo(PgMeters, ID_MT_BAUD);
+    u.mtAdd = Button(PgMeters, ID_MT_ADD, TXT("Eintragen", "Add"));
+    u.mtChange = Button(PgMeters, ID_MT_CHANGE, TXT("Ändern", "Change"));
+    u.mtRemove = Button(PgMeters, ID_MT_REMOVE, TXT("Entfernen", "Remove"));
+    u.mtUp = Button(PgMeters, ID_MT_UP, [] { return std::wstring(L"▲"); });
+    u.mtDown = Button(PgMeters, ID_MT_DOWN, [] { return std::wstring(L"▼"); });
+    u.mtFromTop = Button(PgMeters, ID_MT_FROMTOP, TXT("Adresse von oben", "Address from above"));
+    u.mtList = List(PgMeters, ID_MT_LIST, 0);
+    int w4[] = { 150, 110, 110, 50, 80, 60, 130, 80, 100, 50, 100, 80, 130, 180 };
+    for (int i = 0; i < kMeterCols; ++i) AddColumn(u.mtList, i, w4[i], (i == 8 || i == 10) ? LVCFMT_RIGHT : LVCFMT_LEFT);
+    u.mtAutoBaud = Check(PgMeters, ID_MT_AUTOBAUD, TXT("Antwortet ein Zähler nicht, die anderen Baudraten probieren (und in der Liste ändern)",
+                                                       "If a meter does not answer, try the other baud rates (and change them in the list)"));
+    u.mtReadAll = Button(PgMeters, ID_MT_READALL, TXT("Alle auslesen", "Read all"));
+    u.mtReadSel = Button(PgMeters, ID_MT_READSEL, TXT("Markierte auslesen", "Read selected"));
+    u.mtCsv = Button(PgMeters, ID_MT_CSV, TXT("Als CSV speichern …", "Save as CSV …"));
+    u.mtAllRec = Check(PgMeters, ID_MT_ALLREC, TXT("Alle Datensätze (eine Zeile je Wert)", "All records (one row per value)"));
+    AddTip(u.mtAddr, TXT("Primäradresse (0–250) oder Kennnummer (8 Ziffern), optional mit Hersteller, Version und Medium",
+                         "Primary address (0–250) or ID (8 digits), optionally with manufacturer, version and medium"));
+    AddTip(u.mtList, TXT("Doppelklick übernimmt Adresse und Baudrate nach oben und zeigt die gelesenen Datensätze. Entf entfernt.",
+                         "Double-click takes over address and baud rate and shows the records read. Del removes."));
+    AddTip(u.mtUp, TXT("Nach oben schieben", "Move up"));
+    AddTip(u.mtDown, TXT("Nach unten schieben", "Move down"));
+    AddTip(u.mtCsv, TXT("Eine Zeile je Zähler: Zählerstand, Stichtagswert, Zeit und Status. Trennzeichen Semikolon, UTF-8.",
+                        "One row per meter: reading, due-date value, time and status. Separator semicolon, UTF-8."));
 
     // Adresse und Kennung
     u.idHead1 = Label(PgIdent, TXT("Primäradresse ändern", "Change primary address"));
@@ -2130,6 +2798,11 @@ void InitValues()
     SetCheck(u.allTele, g_set.allTele);
     SetCheck(u.scPrim, g_set.scanMode == 0);
     SetCheck(u.scSec, g_set.scanMode == 1);
+    SetCheck(u.scBaud, g_set.scanMode == 2);
+    SendMessageW(u.mtBaud, CB_SETCURSEL, BaudIndex(g_set.baud), 0);
+    SetCheck(u.mtAutoBaud, g_set.mtAutoBaud);
+    SetCheck(u.mtAllRec, g_set.mtAllRec);
+    LoadMeters();
     SetWindowTextW(u.scFrom, std::to_wstring(g_set.scanFrom).c_str());
     SetWindowTextW(u.scTo, std::to_wstring(g_set.scanTo).c_str());
     SetCheck(u.scRead, g_set.scanRead);
@@ -2173,7 +2846,9 @@ void CollectSettings()
     s.mdk = Checked(u.mdk);
     s.nke = Checked(u.nke);
     s.allTele = Checked(u.allTele);
-    s.scanMode = Checked(u.scSec) ? 1 : 0;
+    s.scanMode = Checked(u.scSec) ? 1 : Checked(u.scBaud) ? 2 : 0;
+    s.mtAutoBaud = Checked(u.mtAutoBaud);
+    s.mtAllRec = Checked(u.mtAllRec);
     s.scanFrom = std::clamp(_wtoi(GetText(u.scFrom).c_str()), 0, 250);
     s.scanTo = std::clamp(_wtoi(GetText(u.scTo).c_str()), 0, 250);
     s.scanRead = Checked(u.scRead);
@@ -2296,14 +2971,43 @@ void OnCommand(int id, int code, HWND ctl)
         return;
     case ID_SC_PRIM:
     case ID_SC_SEC:
+    case ID_SC_BAUD:
         SetCheck(u.scPrim, id == ID_SC_PRIM);
         SetCheck(u.scSec, id == ID_SC_SEC);
+        SetCheck(u.scBaud, id == ID_SC_BAUD);
         return;
     case ID_SC_START:
-        StartScan();
+        if (Checked(u.scBaud)) StartBaudSearch();
+        else StartScan();
         return;
     case ID_SC_USE:
         UseFound();
+        return;
+    case ID_SC_TOLIST:
+        FoundToMeters();
+        return;
+    case ID_MT_ADD:
+        AddMeter();
+        return;
+    case ID_MT_CHANGE:
+        ChangeMeter();
+        return;
+    case ID_MT_REMOVE:
+        RemoveMeters();
+        return;
+    case ID_MT_UP:
+    case ID_MT_DOWN:
+        MoveMeter(id == ID_MT_UP ? -1 : 1);
+        return;
+    case ID_MT_FROMTOP:
+        MeterFromTop();
+        return;
+    case ID_MT_READALL:
+    case ID_MT_READSEL:
+        StartReadMeters(id == ID_MT_READSEL);
+        return;
+    case ID_MT_CSV:
+        SaveMetersCsv();
         return;
     case ID_ID_PRIMBTN:
         WritePrimary();
@@ -2394,6 +3098,13 @@ LRESULT OnNotify(NMHDR* nh)
         return CDRF_DODEFAULT;
     } else if (nh->hwndFrom == u.scList && nh->code == NM_DBLCLK) {
         UseFound();
+    } else if (nh->hwndFrom == u.mtList && nh->code == LVN_ITEMCHANGED) {
+        NMLISTVIEW* lv = (NMLISTVIEW*)nh;
+        if ((lv->uChanged & LVIF_STATE) && (lv->uNewState & LVIS_SELECTED) && !(lv->uOldState & LVIS_SELECTED)) ShowMeterFields();
+    } else if (nh->hwndFrom == u.mtList && nh->code == NM_DBLCLK) {
+        UseMeter();
+    } else if (nh->hwndFrom == u.mtList && nh->code == LVN_KEYDOWN) {
+        if (((NMLVKEYDOWN*)nh)->wVKey == VK_DELETE) RemoveMeters();
     } else if (nh->hwndFrom == u.drList && nh->code == LVN_ITEMCHANGED) {
         NMLISTVIEW* lv = (NMLISTVIEW*)nh;
         if ((lv->uChanged & LVIF_STATE) && ((lv->uNewState ^ lv->uOldState) & LVIS_SELECTED)) ShowAdapterDetails();
@@ -2504,9 +3215,20 @@ LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
     case WM_APP_PROGRESS: {
         std::unique_ptr<std::wstring> s((std::wstring*)lp);
         int pos = LOWORD(wp), max = HIWORD(wp);
-        if (g_thread && !g_cancel && !s->empty())
-            SetStatus(0, Fmt(TR("Suche: %s – %d %%, %u gefunden", "Scanning: %s – %d %%, %u found"), s->c_str(), max ? pos * 100 / max : 0,
-                             (unsigned)g_found.size()));
+        if (g_thread && !g_cancel && !s->empty()) {
+            if (g_progressKind == ProgMeters)
+                SetStatus(0, Fmt(TR("Ablesung: Zähler %d von %d – %s", "Reading: meter %d of %d – %s"), pos + 1, max, s->c_str()));
+            else if (g_progressKind == ProgBaud)
+                SetStatus(0, Fmt(TR("Baudrate suchen: %s …", "Searching baud rate: %s …"), s->c_str()));
+            else
+                SetStatus(0, Fmt(TR("Suche: %s – %d %%, %u gefunden", "Scanning: %s – %d %%, %u found"), s->c_str(), max ? pos * 100 / max : 0,
+                                 (unsigned)g_found.size()));
+        }
+        return 0;
+    }
+    case WM_APP_METER: {
+        std::unique_ptr<MeterDone> d((MeterDone*)lp);
+        OnMeterDone(*d);
         return 0;
     }
     case WM_APP_DONE: {
@@ -2518,6 +3240,7 @@ LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
         std::unique_ptr<Job> j = std::move(g_job);
         SetRunning(false);
         UpdatePortStatus();
+        ClearMeterPending();
         if (g_closing) {
             DestroyWindow(h);
             return 0;
@@ -2526,6 +3249,8 @@ LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
         std::wstring res = mbus::ResultText(j->result, g_de);
         if (j->result == Result::Ok && j->title == TR("Bus durchsuchen", "Scan bus"))
             res = Fmt(TR("fertig, %u gefunden", "finished, %u found"), (unsigned)g_found.size());
+        if (j->result == Result::NoReply && j->title == TR("Baudrate suchen", "Search baud rate"))
+            res = TR("keine Antwort mit 300 bis 38400 Baud", "no reply at 300 to 38400 baud");
         SetStatus(0, j->title + L": " + res);
         LogUi(j->result == Result::Ok ? mbus::LogKind::Info : mbus::LogKind::Warn, j->title + L": " + res);
         if (!j->openError.empty()) {
@@ -2640,6 +3365,11 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show)
         if (TranslateAcceleratorW(wnd, accel, &m)) continue;
         if (m.message == WM_KEYDOWN && m.wParam == VK_RETURN && m.hwnd == u.addr) {
             OnCommand(ID_READ, 0, nullptr);
+            continue;
+        }
+        if (m.message == WM_KEYDOWN && m.wParam == VK_RETURN && (m.hwnd == u.mtList || m.hwnd == u.scList)) {     // Enter = Doppelklick
+            if (m.hwnd == u.mtList) UseMeter();
+            else UseFound();
             continue;
         }
         if (IsDialogMessageW(wnd, &m)) continue;

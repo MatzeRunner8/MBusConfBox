@@ -3,3 +3,4 @@ build/
 dist/
 # Laufzeitdaten der portablen Fassung
 *.ini
+MBusConfBox-meters.csv

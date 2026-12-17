@@ -57,6 +57,8 @@ public:
     Result ReadAll(const Target& t, bool nkeFirst, bool allTelegrams, std::vector<Telegram>& out);
     // Baudrate des Zaehlers aendern und danach selbst umschalten
     Result ChangeBaud(const Target& t, int newBaud);
+    // Nur die eigene Schnittstelle umstellen (der Zaehler bleibt unveraendert)
+    bool SetBaud(int baud);
     // Rohe Bytes senden und eine beliebige Antwort abwarten
     Result Raw(const Bytes& tx, bool expectReply, Frame& rx);
 
@@ -96,5 +98,12 @@ using ProgressFn = std::function<void(int pos, int max, const std::wstring& text
 Result ScanPrimary(Master& m, int from, int to, bool readInfo, const FoundFn& found, const ProgressFn& progress);
 // Platzhaltersuche ueber die Kennnummer (mask z. B. "FFFFFFFF"), filter liefert Hersteller/Version/Medium
 Result ScanSecondary(Master& m, const std::wstring& mask, const SecondaryAddress& filter, const FoundFn& found, const ProgressFn& progress);
+
+// Reihenfolge der Baudraten-Suche: die ueblichen zuerst
+extern const int kBaudSearchOrder[8];
+// Baudrate suchen, mit der der Zaehler an t antwortet (primaer: SND_NKE, sekundaer: Auswahl). Ok = gefunden,
+// die Schnittstelle steht dann auf found. NoReply = keine Antwort, die alte Baudrate gilt wieder.
+// skip: diese Baudrate nicht noch einmal probieren (0 = alle).
+Result FindBaud(Master& m, const Target& t, int& found, const ProgressFn& progress, int skip = 0);
 
 } // namespace mbus

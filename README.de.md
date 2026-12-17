@@ -5,12 +5,13 @@ Kleines, portables Windows-Programm zum **Auslesen und Einstellen von M-Bus-Zäh
 **Download:** portable Fassung unter [Releases](https://github.com/MatzeRunner8/MBusConfBox/releases).
 English: [README.md](README.md)
 
-Version 1.1.0 (Build 3)
+Version 1.2.0 (Build 4)
 
 ## Was es kann
 
 - **Auslesen** – alle Datensätze im Klartext: Größe, Wert, Einheit, Funktion, Speicher, Tarif, Untereinheit, dazu die Rohbytes. Mehrteilige Antworten werden vollständig geholt. Kopieren oder als CSV speichern.
-- **Bus durchsuchen** – Primäradressen 0–250 oder Sekundäradressen mit Platzhaltersuche (z. B. `FFFFFFFF`, `1234FFFF`), wahlweise nur ein Hersteller. Doppelklick übernimmt die Adresse.
+- **Bus durchsuchen** – Primäradressen 0–250 oder Sekundäradressen mit Platzhaltersuche (z. B. `FFFFFFFF`, `1234FFFF`), wahlweise nur ein Hersteller. Doppelklick übernimmt die Adresse, „In Zählerliste übernehmen“ die Treffer. Findet außerdem die **Baudrate** eines Zählers (300 bis 38400 Baud).
+- **Zählerliste** – die eigenen Zähler mit Name, Ort, Adresse und Baudrate, gespeichert in `MBusConfBox-meters.csv` neben der EXE (auch in Excel bearbeitbar). „Alle auslesen“ liest sie nacheinander in eine Tabelle: Zählerstand, Stichtagswert und Stichtag, Zählerzeit und Status je Zähler. Antwortet ein Zähler nicht, probiert das Programm die anderen Baudraten und korrigiert die Liste. Die Ablesung lässt sich als CSV für Excel speichern, eine Zeile je Zähler oder je Wert.
 - **Adresse und Kennung** – Primäradresse, Kennnummer, Hersteller, Version, Medium und Baudrate des Zählers ändern.
 - **Befehle** – SND_NKE, Application Reset mit Subcode, Auswahl aufheben; Herstellerbefehle für Relay-Impulsadapter (Werte einfrieren, langes/kurzes Telegramm, Schreibschutz).
 - **Datensatz schreiben** – z. B. Zählerstände von Impulsadaptern setzen (BCD oder Ganzzahl, Speicher/Tarif/Untereinheit, Einheit und Auflösung) mit Vorschau der Telegrammbytes.
@@ -39,13 +40,13 @@ Der Micro-Master braucht den Treiber „Silicon Labs CP210x“. Fehlt er, taucht
 
 ## Portabel
 
-Keine Installation. Die Einstellungen liegen in `MBusConfBox.ini` neben der EXE. Keine Aktualisierungsprüfung, keine Telemetrie. Ins Internet geht nur die Treibersuche über Windows Update, und nur auf Knopfdruck.
+Keine Installation. Die Einstellungen liegen in `MBusConfBox.ini`, die Zählerliste in `MBusConfBox-meters.csv`, beide neben der EXE. Keine Aktualisierungsprüfung, keine Telemetrie. Ins Internet geht nur die Treibersuche über Windows Update, und nur auf Knopfdruck.
 
 ## Herkunft
 
 Eigene Entwicklung (Clean-Room). Ablauf und Zeitverhalten (Antwortzeit, Wiederholungen, FCB, Optokopf-Wecken) sowie die Relay-Herstellerbefehle wurden aus einer Analyse des Programms MBConf abgeleitet; es wurde kein fremder Code übernommen.
 
-**Nicht getestet mit echten Zählern** – geprüft ist das Programm bisher nur gegen den eingebauten Simulator (58 automatische Prüfungen). Vor dem Schreiben an wichtigen Zählern erst lesen und die Werte vergleichen.
+**Nicht getestet mit echten Zählern** – geprüft ist das Programm bisher nur gegen den eingebauten Simulator (79 automatische Prüfungen). Vor dem Schreiben an wichtigen Zählern erst lesen und die Werte vergleichen.
 
 ## Bauen
 
