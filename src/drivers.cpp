@@ -7,10 +7,13 @@
 #include <cfgmgr32.h>
 #include <shellapi.h>
 #include <wuapi.h>
+#include <wbemidl.h>
 #include <wrl/client.h>
 #include <algorithm>
 #include <cwchar>
 #include <cwctype>
+
+#pragma comment(lib, "wbemuuid.lib")
 
 using Microsoft::WRL::ComPtr;
 
@@ -362,14 +365,13 @@ std::vector<std::pair<std::wstring, std::wstring>> ListOffered(HRESULT* phr)
     return out;
 }
 
-// Rueckgabe des Installationsprozesses: 0 = installiert, 5 = installiert und Neustart noetig,
-// 1 = nichts gefunden, 2 = Lizenzannahme noetig, 3 = Fehler, ab 0x80000000 = Fehler-HRESULT
-WuResult InstallElevated(HWND owner, const std::vector<std::wstring>& ids)
+namespace {
+
+// Startet diese EXE mit Administratorrechten und wartet auf das Ende. false: nicht gestartet (err gesetzt).
+bool RunElevated(HWND owner, const std::wstring& params, DWORD& exitCode, DWORD& err)
 {
-    WuResult r;
     wchar_t exe[MAX_PATH];
     GetModuleFileNameW(nullptr, exe, MAX_PATH);
-    std::wstring params = L"--install-driver \"" + Join(ids) + L"\"";
     SHELLEXECUTEINFOW sei{ sizeof sei };
     sei.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC;
     sei.hwnd = owner;
@@ -378,15 +380,29 @@ WuResult InstallElevated(HWND owner, const std::vector<std::wstring>& ids)
     sei.lpParameters = params.c_str();
     sei.nShow = SW_HIDE;
     if (!ShellExecuteExW(&sei) || !sei.hProcess) {
-        DWORD e = GetLastError();
-        r.code = e == ERROR_CANCELLED ? WuResult::Cancelled : WuResult::Failed;
-        r.hr = HRESULT_FROM_WIN32(e);
-        return r;
+        err = GetLastError();
+        return false;
     }
     WaitForSingleObject(sei.hProcess, INFINITE);
-    DWORD ec = 3;
-    GetExitCodeProcess(sei.hProcess, &ec);
+    exitCode = 3;
+    GetExitCodeProcess(sei.hProcess, &exitCode);
     CloseHandle(sei.hProcess);
+    return true;
+}
+
+} // namespace
+
+// Rueckgabe des Installationsprozesses: 0 = installiert, 5 = installiert und Neustart noetig,
+// 1 = nichts gefunden, 2 = Lizenzannahme noetig, 3 = Fehler, ab 0x80000000 = Fehler-HRESULT
+WuResult InstallElevated(HWND owner, const std::vector<std::wstring>& ids)
+{
+    WuResult r;
+    DWORD ec = 3, err = 0;
+    if (!RunElevated(owner, L"--install-driver \"" + Join(ids) + L"\"", ec, err)) {
+        r.code = err == ERROR_CANCELLED ? WuResult::Cancelled : WuResult::Failed;
+        r.hr = HRESULT_FROM_WIN32(err);
+        return r;
+    }
     switch (ec) {
     case 0: r.code = WuResult::Ok; break;
     case 5: r.code = WuResult::Ok; r.reboot = true; break;
@@ -423,6 +439,146 @@ int RunInstallCommand(int argc, wchar_t** argv)
     case WuResult::Eula: return 2;
     default: return FAILED(r.hr) ? (int)r.hr : 3;
     }
+}
+
+// ----------------------------------------------------------------------- Energiesparen
+
+namespace {
+
+HRESULT ConnectWmi(ComPtr<IWbemServices>& svc)
+{
+    ComPtr<IWbemLocator> loc;
+    HRESULT hr = CoCreateInstance(CLSID_WbemLocator, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&loc));
+    if (FAILED(hr)) return hr;
+    Bstr ns(L"ROOT\\WMI");
+    hr = loc->ConnectServer(ns.b, nullptr, nullptr, nullptr, 0, nullptr, nullptr, &svc);
+    if (FAILED(hr)) return hr;
+    return CoSetProxyBlanket(svc.Get(), RPC_C_AUTHN_DEFAULT, RPC_C_AUTHZ_NONE, nullptr, RPC_C_AUTHN_LEVEL_CALL, RPC_C_IMP_LEVEL_IMPERSONATE,
+                             nullptr, EOAC_NONE);
+}
+
+// WMI-Instanzname "USB\VID_10C4&PID_EA60\6838_0" gehoert zur Geraeteinstanz "USB\VID_10C4&PID_EA60\6838"
+bool SameDevice(const std::wstring& wmiName, const std::wstring& instanceId)
+{
+    if (instanceId.empty() || wmiName.size() <= instanceId.size() + 1) return false;
+    if (_wcsnicmp(wmiName.c_str(), instanceId.c_str(), instanceId.size()) != 0 || wmiName[instanceId.size()] != L'_') return false;
+    for (size_t i = instanceId.size() + 1; i < wmiName.size(); ++i)
+        if (!iswdigit(wmiName[i])) return false;
+    return true;
+}
+
+// Alle Schalter: Instanzname, Wert, WMI-Objekt
+struct PowerEntry {
+    std::wstring name;
+    bool enable = true;
+    ComPtr<IWbemClassObject> obj;
+};
+
+HRESULT QueryPower(IWbemServices* svc, std::vector<PowerEntry>& out)
+{
+    ComPtr<IEnumWbemClassObject> en;
+    Bstr lang(L"WQL"), q(L"SELECT * FROM MSPower_DeviceEnable");
+    HRESULT hr = svc->ExecQuery(lang.b, q.b, WBEM_FLAG_FORWARD_ONLY | WBEM_FLAG_RETURN_IMMEDIATELY, nullptr, &en);
+    if (FAILED(hr)) return hr;
+    CoSetProxyBlanket(en.Get(), RPC_C_AUTHN_DEFAULT, RPC_C_AUTHZ_NONE, nullptr, RPC_C_AUTHN_LEVEL_CALL, RPC_C_IMP_LEVEL_IMPERSONATE, nullptr, EOAC_NONE);
+    for (;;) {
+        ComPtr<IWbemClassObject> o;
+        ULONG got = 0;
+        hr = en->Next(10000, 1, &o, &got);
+        if (FAILED(hr)) return hr;
+        if (got == 0) break;
+        PowerEntry e;
+        VARIANT v;
+        VariantInit(&v);
+        if (SUCCEEDED(o->Get(L"InstanceName", 0, &v, nullptr, nullptr)) && v.vt == VT_BSTR) e.name = v.bstrVal;
+        VariantClear(&v);
+        if (SUCCEEDED(o->Get(L"Enable", 0, &v, nullptr, nullptr)) && v.vt == VT_BOOL) e.enable = v.boolVal != VARIANT_FALSE;
+        VariantClear(&v);
+        e.obj = o;
+        out.push_back(std::move(e));
+    }
+    return S_OK;
+}
+
+} // namespace
+
+HRESULT ReadPower(std::vector<Adapter>& adapters)
+{
+    ComPtr<IWbemServices> svc;
+    std::vector<PowerEntry> all;
+    HRESULT hr = ConnectWmi(svc);
+    if (SUCCEEDED(hr)) hr = QueryPower(svc.Get(), all);
+    for (Adapter& a : adapters) {
+        a.power = Adapter::Power::Unknown;
+        if (!a.IsUsb() || a.hasProblem) continue;
+        for (const PowerEntry& e : all)
+            if (SameDevice(e.name, a.instanceId)) {
+                a.power = e.enable ? Adapter::Power::On : Adapter::Power::Off;
+                break;
+            }
+    }
+    return hr;
+}
+
+HRESULT SetPower(const std::wstring& instanceId, bool allow)
+{
+    ComPtr<IWbemServices> svc;
+    std::vector<PowerEntry> all;
+    HRESULT hr = ConnectWmi(svc);
+    if (SUCCEEDED(hr)) hr = QueryPower(svc.Get(), all);
+    if (FAILED(hr)) return hr;
+    bool found = false;
+    for (PowerEntry& e : all) {
+        if (!SameDevice(e.name, instanceId)) continue;
+        found = true;
+        if (e.enable == allow) continue;
+        VARIANT v;
+        VariantInit(&v);
+        v.vt = VT_BOOL;
+        v.boolVal = allow ? VARIANT_TRUE : VARIANT_FALSE;
+        hr = e.obj->Put(L"Enable", 0, &v, 0);
+        if (SUCCEEDED(hr)) hr = svc->PutInstance(e.obj.Get(), WBEM_FLAG_UPDATE_ONLY, nullptr, nullptr);
+        if (FAILED(hr)) return hr;
+    }
+    if (!found) return S_FALSE;
+    // nachlesen: hat Windows den Wert uebernommen?
+    std::vector<PowerEntry> check;
+    if (SUCCEEDED(QueryPower(svc.Get(), check)))
+        for (const PowerEntry& e : check)
+            if (SameDevice(e.name, instanceId) && e.enable != allow) return E_FAIL;
+    return S_OK;
+}
+
+// Rueckgabe des Prozesses: 0 = gesetzt, 1 = Schalter fehlt, 3 = Fehler, ab 0x80000000 = Fehler-HRESULT
+PowerResult SetPowerElevated(HWND owner, const std::wstring& instanceId, bool allow)
+{
+    PowerResult r;
+    DWORD ec = 3, err = 0;
+    if (!RunElevated(owner, L"--adapter-power \"" + instanceId + L"\" " + (allow ? L"on" : L"off"), ec, err)) {
+        r.code = err == ERROR_CANCELLED ? PowerResult::Cancelled : PowerResult::Failed;
+        r.hr = HRESULT_FROM_WIN32(err);
+        return r;
+    }
+    if (ec == 0) r.code = PowerResult::Ok;
+    else if (ec == 1) r.code = PowerResult::NotSupported;
+    else r.hr = (ec & 0x80000000) ? (HRESULT)ec : E_FAIL;
+    return r;
+}
+
+bool IsPowerCommand(int argc, wchar_t** argv)
+{
+    return argc >= 4 && wcscmp(argv[1], L"--adapter-power") == 0 && (wcscmp(argv[3], L"on") == 0 || wcscmp(argv[3], L"off") == 0);
+}
+
+int RunPowerCommand(int argc, wchar_t** argv)
+{
+    if (!IsPowerCommand(argc, argv)) return 3;
+    if (FAILED(CoInitializeEx(nullptr, COINIT_MULTITHREADED))) return 3;
+    HRESULT hr = SetPower(argv[2], wcscmp(argv[3], L"on") == 0);
+    CoUninitialize();
+    if (hr == S_OK) return 0;
+    if (hr == S_FALSE) return 1;
+    return FAILED(hr) ? (int)hr : 3;
 }
 
 } // namespace drivers

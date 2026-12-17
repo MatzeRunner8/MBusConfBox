@@ -3,6 +3,8 @@
 //
 // Die Liste ist eine CSV-Datei (UTF-8, Semikolon), die sich auch in Excel bearbeiten laesst:
 // Name; Ort; Adresse; Baudrate; Kennnummer; Hersteller; Medium (hex). Die erste Zeile enthaelt die Spaltenkoepfe.
+#include <windows.h>
+#include <cstdint>
 #include <string>
 #include <vector>
 #include "master.h"
@@ -29,6 +31,22 @@ std::wstring CsvQuote(const std::wstring& s, wchar_t sep);
 std::vector<std::vector<std::wstring>> CsvParse(const std::wstring& text, wchar_t sep);
 bool ReadUtf8File(const std::wstring& path, std::wstring& text);
 bool WriteUtf8File(const std::wstring& path, const std::wstring& text);   // mit BOM, ersetzt die Datei erst am Ende
+
+// ---- Verlaufsdatei fuer das zyklische Auslesen
+// Erste Zeile einer Textdatei (ohne BOM und Zeilenende). exists = false: Datei fehlt oder ist leer.
+// false: Datei vorhanden, aber nicht lesbar.
+bool ReadFirstLine(const std::wstring& path, std::wstring& line, bool& exists);
+
+// Zeilen (mit Zeilenende) an die CSV-Datei anhaengen. Eine neue oder leere Datei bekommt BOM und headers[0];
+// eine vorhandene muss mit einem der headers beginnen (z. B. deutsche oder englische Kopfzeile).
+enum class Append { Ok, HeaderMismatch, Failed };
+Append AppendCsv(const std::wstring& path, const std::vector<std::wstring>& headers, const std::wstring& rows, DWORD* winErr = nullptr);
+
+// Zeitraster: naechster Zeitpunkt nach 'after', der ein Vielfaches von 'minutes' ist (gezaehlt ab Mitternacht
+// Ortszeit, wenn 'after' eine Ortszeit in FILETIME-Einheiten ist), z. B. 14:15, 14:30 bei 15 Minuten
+uint64_t NextSlot(uint64_t after, int minutes);
+uint64_t LocalNow();                          // Ortszeit in FILETIME-Einheiten (100 ns)
+std::wstring SlotText(uint64_t t, bool de);   // "14:30" bzw. "17.12. 14:30", wenn nicht heute
 
 // Art eines Datensatzes (nach VIF)
 enum class Quantity { Other, Energy, Volume, Mass, Hca, Date, DateTime };

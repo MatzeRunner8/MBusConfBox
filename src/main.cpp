@@ -37,11 +37,12 @@ enum : int {
     ID_CM_NKE = 500, ID_CM_RESETSUB, ID_CM_RESET, ID_CM_DESEL, ID_CM_FREEZE, ID_CM_LONG, ID_CM_SHORT, ID_CM_PROT,
     ID_RC_DIF = 600, ID_RC_STOR, ID_RC_TARIF, ID_RC_SUB, ID_RC_VIF, ID_RC_VIFHEX, ID_RC_VAL, ID_RC_WRITE,
     ID_RW_UD = 700, ID_RW_C, ID_RW_CI, ID_RW_DATA, ID_RW_FULL, ID_RW_HEX, ID_RW_REPLY, ID_RW_SEND,
-    ID_DR_LIST = 800, ID_DR_SCAN, ID_DR_INSTALL, ID_DR_DEVMGMT, ID_DR_VENDOR,
+    ID_DR_LIST = 800, ID_DR_SCAN, ID_DR_INSTALL, ID_DR_DEVMGMT, ID_DR_VENDOR, ID_DR_POWER,
     ID_MT_LIST = 1000, ID_MT_NAME, ID_MT_LOC, ID_MT_ADDR, ID_MT_BAUD, ID_MT_ADD, ID_MT_CHANGE, ID_MT_REMOVE, ID_MT_UP, ID_MT_DOWN, ID_MT_FROMTOP,
     ID_MT_READALL, ID_MT_READSEL, ID_MT_CSV, ID_MT_ALLREC, ID_MT_AUTOBAUD,
+    ID_MT_CYCSTART = 1020, ID_MT_CYCMIN, ID_MT_CYCSEL, ID_MT_HIST, ID_MT_HISTBROWSE, ID_MT_HISTOPEN,
 };
-enum { TIMER_DEVCHANGE = 1 };
+enum { TIMER_DEVCHANGE = 1, TIMER_CYCLE };
 enum {
     IDM_COPY = 900, IDM_CSV, IDM_SAVELOG, IDM_CLEARLOG, IDM_EXIT, IDM_AUTOREAD, IDM_HELP, IDM_ABOUT, IDM_READ, IDM_RELEASE,
     IDM_LANG0 = 920, IDM_THEME0 = 930
@@ -51,6 +52,7 @@ enum { ProgScan, ProgMeters, ProgBaud };         // Art der Fortschrittsmeldung 
 
 const int kBauds[] = { 300, 600, 1200, 2400, 4800, 9600, 19200, 38400 };
 const int kExtra[] = { 0, 100, 200, 500, 1000, 2000, 5000 };
+const int kCycleMin[] = { 1, 2, 5, 10, 15, 30, 60, 120, 360, 720, 1440 };   // Abstaende fuer das zyklische Auslesen (teilen 24 h)
 
 struct Settings {
     std::wstring port, addr = L"254", lang = L"auto";
@@ -65,6 +67,9 @@ struct Settings {
     std::wstring rawC = L"53", rawCi = L"51", rawData, rawHex;
     bool rawReply = true;
     bool mtAllRec = false, mtAutoBaud = true;
+    int cycMin = 15;
+    bool cycSel = false;
+    std::wstring histPath;
     ThemeMode theme = ThemeMode::System;
     int x = INT_MIN, y = INT_MIN, w = 0, h = 0;
     bool maximized = false;
@@ -82,14 +87,15 @@ struct Ui {
     HWND info, nke, allTele, records, copy, csv;
     HWND scPrim, scFrom, scToLbl, scTo, scRead, scSec, scMask, scManLbl, scMan, scBaud, scStart, scHint, scList, scUse, scToList;
     HWND mtHead, mtText, mtNameLbl, mtName, mtLocLbl, mtLoc, mtAddrLbl, mtAddr, mtBaudLbl, mtBaud, mtAdd, mtChange, mtRemove, mtUp, mtDown, mtFromTop,
-        mtList, mtAutoBaud, mtReadAll, mtReadSel, mtCsv, mtAllRec;
+        mtList, mtAutoBaud, mtReadAll, mtReadSel, mtCsv, mtAllRec, mtCycLbl, mtCycStart, mtCycEvery, mtCycMin, mtCycSel, mtCycInfo, mtHistLbl, mtHist,
+        mtHistBrowse, mtHistOpen;
     HWND idHead1, idPrimLbl, idPrim, idPrimBtn, idHead2, idIdLbl, idId, idManLbl, idMan, idVerLbl, idVer, idMedLbl, idMed, idSecBtn, idHead3,
         idBaudLbl, idBaud, idBaudBtn, idBaudNote;
     HWND cmHead1, cmNke, cmNkeTxt, cmResetSub, cmReset, cmResetTxt, cmDesel, cmDeselTxt, cmHead2, cmWarn, cmFreeze, cmFreezeTxt, cmLong, cmLongTxt,
         cmShort, cmShortTxt, cmProt, cmProtTxt;
     HWND rcHead, rcDifLbl, rcDif, rcSTLbl, rcStor, rcTarif, rcSub, rcVifLbl, rcVif, rcVifHex, rcValLbl, rcVal, rcPrevLbl, rcPrev, rcWrite, rcNote;
     HWND rwHead, rwUd, rwCLbl, rwC, rwCiLbl, rwCi, rwDataLbl, rwData, rwFull, rwHex, rwReply, rwSend, rwNote;
-    HWND drHead, drText, drList, drScan, drInstall, drDevmgmt, drVendor, drResult;
+    HWND drHead, drText, drList, drScan, drInstall, drDevmgmt, drVendor, drResult, drPower;
 } u;
 
 struct Job {
@@ -99,6 +105,7 @@ struct Job {
     mbus::Options opt;
     std::function<Result(mbus::Master&)> work;
     std::function<void()> onOk;                 // im Oberflaechen-Thread nach Erfolg
+    std::function<void(Result)> onDone;         // im Oberflaechen-Thread nach jedem Ende (auch Fehler, Abbruch)
     bool readAfter = false;
     Result result = Result::Ok;
     std::wstring openError;
@@ -148,6 +155,23 @@ std::vector<MeterRow> g_meters;
 int g_meterKey = 0;
 int g_progressKind = ProgScan;
 int g_mtOk = 0, g_mtFail = 0;                   // Ergebnis der laufenden Ablesung
+
+// Zyklisches Auslesen (Dauerbetrieb): liest die Zaehler in festen Abstaenden und haengt die Werte an die Verlaufsdatei
+struct Cycle {
+    bool on = false;                            // eingeschaltet
+    bool running = false;                       // ein Durchlauf liest gerade
+    bool allRec = false;                        // Format der Verlaufsdatei: eine Zeile je Wert
+    int minutes = 15;
+    std::wstring path;
+    std::vector<int> keys;                      // Zaehler (Schluessel) des Dauerbetriebs
+    std::vector<int> done;                      // im laufenden Durchlauf gelesen
+    uint64_t next = 0, started = 0, since = 0;  // Ortszeit in 100 ns
+    int runs = 0, rows = 0;
+    std::wstring pending;                       // noch nicht geschriebene Zeilen (Datei gesperrt)
+    int pendingRows = 0;
+    bool lockWarned = false;
+    std::wstring info;                          // zuletzt angezeigter Zustand
+} g_cyc;
 
 #define TR(d, e) (g_de ? L##d : L##e)
 #define TXT(d, e) [] { return std::wstring(TR(d, e)); }
@@ -244,6 +268,10 @@ void LoadSettings()
     s.rawReply = IniBool(L"RawWaitReply", true);
     s.mtAllRec = IniBool(L"MeterCsvAllRecords", false);
     s.mtAutoBaud = IniBool(L"MeterAutoBaud", true);
+    s.cycMin = IniInt(L"CycleMinutes", 15);
+    if (std::find(std::begin(kCycleMin), std::end(kCycleMin), s.cycMin) == std::end(kCycleMin)) s.cycMin = 15;
+    s.cycSel = IniBool(L"CycleSelectedOnly", false);
+    s.histPath = IniStr(L"HistoryFile", L"");
     s.lang = IniStr(L"Language", L"auto");
     s.theme = ParseThemeMode(IniStr(L"Theme", L"system"));
     s.x = IniInt(L"X", INT_MIN);
@@ -288,6 +316,9 @@ void SaveSettings()
     IniSet(L"RawWaitReply", s.rawReply);
     IniSet(L"MeterCsvAllRecords", s.mtAllRec);
     IniSet(L"MeterAutoBaud", s.mtAutoBaud);
+    IniSet(L"CycleMinutes", s.cycMin);
+    IniSet(L"CycleSelectedOnly", s.cycSel);
+    IniSet(L"HistoryFile", s.histPath);
     IniSet(L"Language", s.lang);
     IniSet(L"Theme", ThemeModeName(s.theme));
     if (s.x != INT_MIN) {
@@ -489,6 +520,11 @@ void FillCombos()
     refill(u.baud, _countof(kBauds), [](int i) { return std::to_wstring(kBauds[i]); });
     refill(u.idBaud, _countof(kBauds), [](int i) { return std::to_wstring(kBauds[i]); });
     refill(u.mtBaud, _countof(kBauds), [](int i) { return std::to_wstring(kBauds[i]); });
+    refill(u.mtCycMin, _countof(kCycleMin), [](int i) {
+        const int m = kCycleMin[i];
+        if (m < 60) return m == 1 ? std::wstring(TR("1 Minute", "1 minute")) : Fmt(TR("%d Minuten", "%d minutes"), m);
+        return m == 60 ? std::wstring(TR("1 Stunde", "1 hour")) : Fmt(TR("%d Stunden", "%d hours"), m / 60);
+    });
     refill(u.retries, 6, [](int i) { return std::to_wstring(i); });
     refill(u.extra, _countof(kExtra), [](int i) { return Fmt(L"%d ms", kExtra[i]); });
     refill(u.rcDif, _countof(kDif), [](int i) { return std::wstring(g_de ? kDif[i].de : kDif[i].en); });
@@ -702,6 +738,7 @@ void AddFoundRow(const mbus::Found& f)
 
 void FillAdapters();
 void FillMeters();
+void UpdateCycleUi();
 
 void UpdateTexts()
 {
@@ -717,7 +754,7 @@ void UpdateTexts()
     SetColumns(u.scList, { TR("Primär", "Primary"), TR("Kennnummer", "ID"), TR("Hersteller", "Manufacturer"), L"Version", L"Medium",
                            TR("Hinweis", "Note") });
     SetColumns(u.drList, { TR("Anschluss", "Port"), TR("Gerät", "Device"), TR("Baustein", "Chip"), L"USB-ID", TR("Treiber", "Driver"),
-                           TR("Zustand", "State") });
+                           TR("Zustand", "State"), TR("Energiesparen", "Power saving") });
     FillCombos();
     FillNav();
     // Simulator-Eintrag der Portliste uebersetzen
@@ -728,6 +765,8 @@ void UpdateTexts()
     ListView_DeleteAllItems(u.scList);
     for (const auto& f : g_found) AddFoundRow(f);
     SendMessageW(u.scList, WM_SETREDRAW, TRUE, 0);
+    g_cyc.info.clear();
+    UpdateCycleUi();
 }
 
 // ----------------------------------------------------------------------- Datensatz bauen
@@ -837,7 +876,7 @@ void SetRunning(bool on)
         wchar_t cls[32];
         GetClassNameW(c.h, cls, 32);
         if (_wcsicmp(cls, WC_BUTTONW) == 0 && (GetWindowLongW(c.h, GWL_STYLE) & BS_TYPEMASK) == BS_PUSHBUTTON) {
-            if (c.h == u.copy || c.h == u.csv || c.h == u.scUse) continue;
+            if (c.h == u.copy || c.h == u.csv || c.h == u.scUse || c.h == u.mtCycStart || c.h == u.mtHistOpen) continue;
             EnableWindow(c.h, !on);
         }
     }
@@ -846,6 +885,7 @@ void SetRunning(bool on)
     EnableWindow(u.cancel, on);
     HMENU m = GetMenu(g_wnd);
     EnableMenuItem(m, IDM_READ, on ? MF_GRAYED : MF_ENABLED);
+    UpdateCycleUi();
 }
 
 DWORD WINAPI JobProc(void* p)
@@ -977,9 +1017,11 @@ void UpdatePortStatus();
 
 struct DrvJob {
     bool install = false;
+    bool power = false, allow = false;          // Energiesparen setzen statt Treiber suchen/installieren
     std::wstring instanceId, name;
     std::vector<std::wstring> ids;
     drivers::WuResult res;
+    drivers::PowerResult pres;
 };
 std::unique_ptr<DrvJob> g_drvJob;
 
@@ -1027,6 +1069,22 @@ std::wstring InstallButtonText()
     return TR("Treiber über Windows Update installieren …", "Install driver via Windows Update …");
 }
 
+std::wstring AdapterPower(const drivers::Adapter& a)
+{
+    switch (a.power) {
+    case drivers::Adapter::Power::On: return TR("an", "on");
+    case drivers::Adapter::Power::Off: return TR("aus", "off");
+    default: return L"–";
+    }
+}
+
+std::wstring PowerButtonText()
+{
+    int i = SelectedAdapter();
+    if (i >= 0 && g_adapters[i].power == drivers::Adapter::Power::Off) return TR("Energiesparen wieder erlauben …", "Allow power saving again …");
+    return TR("Energiesparen ausschalten …", "Turn off power saving …");
+}
+
 void UpdateDriverButtons()
 {
     int i = SelectedAdapter();
@@ -1034,7 +1092,9 @@ void UpdateDriverButtons()
     EnableWindow(u.drScan, !busy);
     EnableWindow(u.drInstall, !busy && i >= 0 && !g_adapters[i].MatchIds().empty());
     EnableWindow(u.drVendor, i >= 0 && g_adapters[i].chip && g_adapters[i].chip->vendorUrl);
+    EnableWindow(u.drPower, !busy && i >= 0 && g_adapters[i].power != drivers::Adapter::Power::Unknown);
     SetWindowTextW(u.drInstall, InstallButtonText().c_str());
+    SetWindowTextW(u.drPower, PowerButtonText().c_str());
 }
 
 void ShowAdapterDetails()
@@ -1051,6 +1111,14 @@ void ShowAdapterDetails()
         s = a.name + (a.port.empty() ? std::wstring() : L" – " + a.port) + L"\n";
         if (a.IsUsb()) s += Fmt(TR("Baustein: %s (USB %s)\n", "Chip: %s (USB %s)\n"), AdapterChip(a).c_str(), a.UsbId().c_str());
         s += Fmt(TR("Treiber: %s – %s", "Driver: %s – %s"), AdapterDriver(a).c_str(), AdapterState(a).c_str());
+        if (a.power == drivers::Adapter::Power::On)
+            s += TR("\nEnergiesparen an: Windows schaltet den Adapter nach kurzer Ruhe ab (beim Micro-Master fällt dann die Busspannung weg).",
+                    "\nPower saving on: Windows switches the adapter off after a short idle time (the Micro-Master then loses the bus voltage).");
+        else if (a.power == drivers::Adapter::Power::Off)
+            s += TR("\nEnergiesparen aus: Windows lässt den Adapter eingeschaltet, auch wenn kein Programm ihn benutzt.",
+                    "\nPower saving off: Windows keeps the adapter switched on, even if no program uses it.");
+        else if (a.IsUsb() && !a.hasProblem)
+            s += TR("\nEnergiesparen: Der Treiber bietet dafür keinen Schalter an.", "\nPower saving: the driver offers no switch for it.");
         auto it = g_drvNote.find(a.instanceId);
         if (it != g_drvNote.end())
             s += L"\n" + it->second;
@@ -1068,6 +1136,7 @@ void FillAdapters()
     std::wstring sel;
     if (int i = SelectedAdapter(); i >= 0) sel = g_adapters[i].instanceId;
     g_adapters = drivers::Scan();
+    drivers::ReadPower(g_adapters);                 // WMI, wenige Millisekunden
     std::wstring curPort;
     if (int pi = ComboSel(u.port); pi >= 0 && pi < (int)g_ports.size()) curPort = g_ports[pi].name;
     int pick = -1, noDrv = -1, onPort = -1;
@@ -1081,6 +1150,7 @@ void FillAdapters()
         SetCell(u.drList, r, 3, a.UsbId());
         SetCell(u.drList, r, 4, AdapterDriver(a));
         SetCell(u.drList, r, 5, AdapterState(a));
+        SetCell(u.drList, r, 6, AdapterPower(a));
         if (!sel.empty() && _wcsicmp(a.instanceId.c_str(), sel.c_str()) == 0) pick = r;
         if (noDrv < 0 && a.NeedsDriver()) noDrv = r;
         if (onPort < 0 && !a.port.empty() && _wcsicmp(a.port.c_str(), curPort.c_str()) == 0) onPort = r;
@@ -1131,7 +1201,10 @@ void OnDevicesChanged()
 DWORD WINAPI DrvProc(void* p)
 {
     DrvJob* j = (DrvJob*)p;
-    if (j->install) {
+    if (j->power) {
+        CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);   // fuer ShellExecuteEx
+        j->pres = drivers::SetPowerElevated(g_wnd, j->instanceId, j->allow);
+    } else if (j->install) {
         CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);   // fuer ShellExecuteEx
         j->res = drivers::InstallElevated(g_wnd, j->ids);
     } else {
@@ -1178,6 +1251,76 @@ void StartDriverJob(const std::wstring& instanceId, bool install)
     UpdateDriverButtons();
 }
 
+// Energiesparen des Adapters dauerhaft aus- oder wieder einschalten (mit Rueckfrage und Administratorrechten)
+void StartPowerJob()
+{
+    int i = SelectedAdapter();
+    if (g_drvThread || i < 0 || g_adapters[i].power == drivers::Adapter::Power::Unknown) return;
+    const drivers::Adapter& a = g_adapters[i];
+    const bool allow = a.power == drivers::Adapter::Power::Off;
+    std::wstring q = allow
+        ? Fmt(TR("Energiesparen für „%s“ wieder erlauben?\n\nWindows schaltet den Adapter dann nach kurzer Ruhe wieder ab; beim Relay Micro-Master fällt "
+                 "dabei die Busspannung weg. Solange MBusConfBox läuft, hält es den Anschluss trotzdem offen.\n\nWindows fragt nach Administratorrechten.",
+                 "Allow power saving for “%s” again?\n\nWindows then switches the adapter off again after a short idle time; the Relay Micro-Master "
+                 "loses the bus voltage. While MBusConfBox runs, it keeps the port open anyway.\n\nWindows asks for administrator rights."),
+              a.name.c_str())
+        : Fmt(TR("Windows schaltet „%s“ nach kurzer Ruhe ab, um Strom zu sparen. Beim Relay Micro-Master fällt dann die Busspannung weg, "
+                 "und die Zähler sind erst nach einigen Sekunden wieder erreichbar.\n\n"
+                 "Energiesparen für diesen Adapter dauerhaft ausschalten? Das gilt auch, wenn MBusConfBox nicht läuft, und entspricht dem Haken "
+                 "„Computer kann das Gerät ausschalten, um Energie zu sparen“ im Geräte-Manager. Der Adapter nimmt dann dauernd Strom aus dem "
+                 "USB-Anschluss (am Notebook etwas mehr Akkuverbrauch). Hier lässt es sich jederzeit zurücknehmen.\n\nWindows fragt nach Administratorrechten.",
+                 "Windows switches “%s” off after a short idle time to save power. The Relay Micro-Master then loses the bus voltage, "
+                 "and the meters can only be reached again after a few seconds.\n\n"
+                 "Turn off power saving for this adapter permanently? This also applies when MBusConfBox is not running and matches the box "
+                 "“Allow the computer to turn off this device to save power” in Device Manager. The adapter then draws power from the USB port "
+                 "all the time (a little more battery use on a laptop). You can undo it here at any time.\n\nWindows asks for administrator rights."),
+              a.name.c_str());
+    if (MsgBox(q, MB_YESNO | MB_ICONQUESTION) != IDYES) return;
+    auto j = std::make_unique<DrvJob>();
+    j->power = true;
+    j->allow = allow;
+    j->instanceId = a.instanceId;
+    j->name = a.name;
+    LogUi(mbus::LogKind::Info, Fmt(allow ? TR("Erlaube Energiesparen für „%s“ (Windows fragt nach Administratorrechten) …",
+                                              "Allowing power saving for “%s” (Windows asks for administrator rights) …")
+                                         : TR("Schalte das Energiesparen für „%s“ aus (Windows fragt nach Administratorrechten) …",
+                                              "Turning off power saving for “%s” (Windows asks for administrator rights) …"),
+                                   a.name.c_str()));
+    g_drvJob = std::move(j);
+    g_drvThread = CreateThread(nullptr, 0, DrvProc, g_drvJob.get(), 0, nullptr);
+    if (!g_drvThread) g_drvJob.reset();
+    UpdateDriverButtons();
+}
+
+void OnPowerDone(const DrvJob& j)
+{
+    const drivers::PowerResult& r = j.pres;
+    std::wstring note;
+    mbus::LogKind kind = mbus::LogKind::Info;
+    switch (r.code) {
+    case drivers::PowerResult::Ok:
+        note = j.allow ? TR("Energiesparen wieder erlaubt.", "Power saving allowed again.")
+                       : TR("Energiesparen ausgeschaltet – Windows schaltet den Adapter nicht mehr ab.", "Power saving turned off – Windows no longer switches the adapter off.");
+        break;
+    case drivers::PowerResult::Cancelled:
+        kind = mbus::LogKind::Warn;
+        note = TR("Abgebrochen – ohne Administratorrechte lässt sich der Schalter nicht ändern.", "Cancelled – the switch cannot be changed without administrator rights.");
+        break;
+    case drivers::PowerResult::NotSupported:
+        kind = mbus::LogKind::Warn;
+        note = TR("Der Treiber dieses Adapters bietet den Schalter nicht an.", "The driver of this adapter offers no switch for it.");
+        break;
+    default:
+        kind = mbus::LogKind::Error;
+        note = Fmt(TR("Ändern fehlgeschlagen (Fehler 0x%08lX).", "Change failed (error 0x%08lX)."), (unsigned long)r.hr);
+        break;
+    }
+    LogUi(kind, j.name + L": " + note);
+    SetStatus(0, note);
+    g_drvNote[j.instanceId] = Fmt(TR("Energiesparen (%s): %s", "Power saving (%s): %s"), Stamp().c_str(), note.c_str());
+    FillAdapters();
+}
+
 void OnDriverDone()
 {
     if (!g_drvThread) return;
@@ -1186,6 +1329,10 @@ void OnDriverDone()
     g_drvThread = nullptr;
     std::unique_ptr<DrvJob> j = std::move(g_drvJob);
     if (!j) return;
+    if (j->power) {
+        OnPowerDone(*j);
+        return;
+    }
     const drivers::WuResult& r = j->res;
     const drivers::Adapter* a = FindAdapter(j->instanceId);
     bool missing = a && a->NeedsDriver();
@@ -1621,7 +1768,7 @@ bool SaveUtf8(const std::wstring& path, const std::wstring& text)
     return ok;
 }
 
-bool AskSavePath(std::wstring& path, const wchar_t* filter, const wchar_t* ext)
+bool AskSavePath(std::wstring& path, const wchar_t* filter, const wchar_t* ext, bool overwritePrompt = true)
 {
     wchar_t buf[MAX_PATH];
     wcsncpy_s(buf, path.c_str(), _TRUNCATE);
@@ -1631,7 +1778,7 @@ bool AskSavePath(std::wstring& path, const wchar_t* filter, const wchar_t* ext)
     of.lpstrFile = buf;
     of.nMaxFile = MAX_PATH;
     of.lpstrDefExt = ext;
-    of.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+    of.Flags = (overwritePrompt ? OFN_OVERWRITEPROMPT : 0) | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
     if (!GetSaveFileNameW(&of)) return false;
     path = buf;
     return true;
@@ -1671,6 +1818,13 @@ std::wstring MetersPath()
     GetModuleFileNameW(nullptr, p, _countof(p));
     PathRemoveFileSpecW(p);
     return std::wstring(p) + L"\\MBusConfBox-meters.csv";
+}
+
+// Standard-Verlaufsdatei: neben der Zaehlerliste
+std::wstring HistoryPathDefault()
+{
+    std::wstring p = MetersPath();
+    return p.substr(0, p.find_last_of(L"\\/") + 1) + L"MBusConfBox-history.csv";
 }
 
 void LoadMeters()
@@ -1996,6 +2150,8 @@ std::wstring NowText()
                 : Fmt(L"%04d-%02d-%02d %02d:%02d:%02d", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond);
 }
 
+bool StartReadMeterList(const std::vector<int>& idx, const std::wstring& title, bool quiet);
+
 void StartReadMeters(bool selectedOnly)
 {
     if (g_thread) return;
@@ -2013,12 +2169,19 @@ void StartReadMeters(bool selectedOnly)
         MsgBox(TR("Bitte zuerst Zähler in der Liste markieren.", "Please select meters in the list first."), MB_OK | MB_ICONINFORMATION);
         return;
     }
+    StartReadMeterList(idx, TR("Zählerliste auslesen", "Read meter list"), false);
+}
+
+// Die Zaehler idx (Positionen in g_meters) nacheinander lesen; quiet: Fehler nur protokollieren (Dauerbetrieb)
+bool StartReadMeterList(const std::vector<int>& idx, const std::wstring& title, bool quiet)
+{
+    if (g_thread || idx.empty()) return false;
     std::vector<meters::Meter> todo;
     for (int i : idx) todo.push_back(g_meters[i].m);
     const bool nke = Checked(u.nke), all = Checked(u.allTele), autoBaud = Checked(u.mtAutoBaud);
     g_progressKind = ProgMeters;
     g_mtOk = g_mtFail = 0;
-    StartJob(TR("Zählerliste auslesen", "Read meter list"), [todo, nke, all, autoBaud](mbus::Master& m) {
+    StartJob(title, [todo, nke, all, autoBaud](mbus::Master& m) {
         const int n = (int)todo.size();
         for (int i = 0; i < n; ++i) {
             if (m.Cancelled()) return Result::Cancelled;
@@ -2039,17 +2202,19 @@ void StartReadMeters(bool selectedOnly)
         if (g_mtFail) s += Fmt(TR(", %d ohne Antwort oder mit Fehler", ", %d without reply or with errors"), g_mtFail);
         SetStatus(0, s);
         LogUi(g_mtFail ? mbus::LogKind::Warn : mbus::LogKind::Info, s);
-    });
-    if (!g_thread) return;
+    }, false, quiet);
+    if (!g_thread) return false;
     for (int i : idx) {
         g_meters[i].pending = true;
         UpdateMeterRow(i);
     }
+    return true;
 }
 
 void OnMeterDone(MeterDone& d)
 {
     (d.result == Result::Ok ? g_mtOk : g_mtFail)++;
+    if (g_cyc.running) g_cyc.done.push_back(d.key);
     const int i = MeterIndex(d.key);
     if (i < 0) return;
     MeterRow& r = g_meters[i];
@@ -2094,62 +2259,73 @@ void ClearMeterPending()
         }
 }
 
-// Ablesung als Tabelle: eine Zeile je Zaehler
-std::wstring MetersTable(wchar_t sep)
+// Eine CSV-Zeile (mit Zeilenende)
+std::wstring CsvLine(wchar_t sep, std::initializer_list<std::wstring> cols)
 {
-    auto line = [sep](std::initializer_list<std::wstring> cols) {
-        std::wstring s;
-        bool first = true;
-        for (const std::wstring& c : cols) {
-            if (!first) s += sep;
-            s += meters::CsvQuote(c, sep);
-            first = false;
-        }
-        return s + L"\r\n";
-    };
-    std::wstring out = line({ L"Name", TR("Ort", "Location"), TR("Adresse", "Address"), TR("Baudrate", "Baud rate"), TR("Kennnummer", "ID"),
-                              TR("Hersteller", "Manufacturer"), L"Medium", TR("Größe", "Quantity"), TR("Zählerstand", "Reading"), TR("Einheit", "Unit"),
-                              TR("Stichtagswert", "Due-date value"), TR("Stichtag", "Due date"), TR("Zählerzeit", "Meter time"), TR("Gelesen", "Read at"),
-                              L"Status" });
-    for (const MeterRow& r : g_meters) {
-        const bool ok = r.read && r.result == Result::Ok;
-        const meters::Meter& m = r.m;
-        out += line({ m.name, m.location, m.address, std::to_wstring(m.baud), m.id, m.man, MeterMediumName(m), ok ? r.sum.quantity : L"",
-                      ok ? r.sum.value : L"", ok ? r.sum.unit : L"", ok ? r.sum.dueValue : L"", ok ? r.sum.dueDate : L"", ok ? r.sum.meterTime : L"",
-                      r.read ? r.when : L"", MeterStatus(r) });
+    std::wstring s;
+    bool first = true;
+    for (const std::wstring& c : cols) {
+        if (!first) s += sep;
+        s += meters::CsvQuote(c, sep);
+        first = false;
     }
+    return s + L"\r\n";
+}
+
+#define TRL(de, d, e) ((de) ? L##d : L##e)
+
+// Kopfzeile der Ablesung (ohne Zeilenende): eine Zeile je Zaehler bzw. je Wert (allRec)
+std::wstring MetersHeader(wchar_t sep, bool allRec, bool de)
+{
+    std::wstring s;
+    if (!allRec)
+        s = CsvLine(sep, { L"Name", TRL(de, "Ort", "Location"), TRL(de, "Adresse", "Address"), TRL(de, "Baudrate", "Baud rate"), TRL(de, "Kennnummer", "ID"),
+                           TRL(de, "Hersteller", "Manufacturer"), L"Medium", TRL(de, "Größe", "Quantity"), TRL(de, "Zählerstand", "Reading"),
+                           TRL(de, "Einheit", "Unit"), TRL(de, "Stichtagswert", "Due-date value"), TRL(de, "Stichtag", "Due date"),
+                           TRL(de, "Zählerzeit", "Meter time"), TRL(de, "Gelesen", "Read at"), L"Status" });
+    else
+        s = CsvLine(sep, { L"Name", TRL(de, "Ort", "Location"), TRL(de, "Adresse", "Address"), TRL(de, "Kennnummer", "ID"), TRL(de, "Gelesen", "Read at"),
+                           L"Status", L"Nr", TRL(de, "Telegramm", "Telegram"), TRL(de, "Größe", "Quantity"), TRL(de, "Wert", "Value"),
+                           TRL(de, "Einheit", "Unit"), TRL(de, "Funktion", "Function"), TRL(de, "Speicher", "Storage"), TRL(de, "Tarif", "Tariff"),
+                           TRL(de, "Untereinheit", "Subunit"), TRL(de, "Zusatz", "Extension") });
+    s.resize(s.size() - 2);
+    return s;
+}
+
+// Zeilen eines Zaehlers; bei allRec eine je Datensatz
+std::wstring MeterRows(wchar_t sep, const MeterRow& r, bool allRec, int* count = nullptr)
+{
+    const meters::Meter& m = r.m;
+    const bool ok = r.read && r.result == Result::Ok;
+    std::wstring out;
+    int n = 0;
+    if (!allRec) {
+        out = CsvLine(sep, { m.name, m.location, m.address, std::to_wstring(m.baud), m.id, m.man, MeterMediumName(m), ok ? r.sum.quantity : L"",
+                             ok ? r.sum.value : L"", ok ? r.sum.unit : L"", ok ? r.sum.dueValue : L"", ok ? r.sum.dueDate : L"",
+                             ok ? r.sum.meterTime : L"", r.read ? r.when : L"", MeterStatus(r) });
+        n = 1;
+    } else {
+        const std::wstring when = r.read ? r.when : L"", status = MeterStatus(r);
+        if (ok)
+            for (size_t ti = 0; ti < r.tele.size(); ++ti)
+                for (const mbus::Record& rec : r.tele[ti].records)
+                    out += CsvLine(sep, { m.name, m.location, m.address, m.id, when, status, std::to_wstring(++n), std::to_wstring(ti + 1), rec.name,
+                                          rec.value, rec.unit, mbus::FunctionName(rec.function, g_de), std::to_wstring(rec.storage),
+                                          std::to_wstring(rec.tariff), std::to_wstring(rec.subunit), rec.note });
+        if (!n) {
+            out += CsvLine(sep, { m.name, m.location, m.address, m.id, when, status });
+            n = 1;
+        }
+    }
+    if (count) *count += n;
     return out;
 }
 
-// Ablesung mit allen Datensaetzen: eine Zeile je Wert
-std::wstring MetersRecordsTable(wchar_t sep)
+// Ablesung der ganzen Liste als Tabelle
+std::wstring MetersTable(wchar_t sep, bool allRec)
 {
-    auto line = [sep](std::initializer_list<std::wstring> cols) {
-        std::wstring s;
-        bool first = true;
-        for (const std::wstring& c : cols) {
-            if (!first) s += sep;
-            s += meters::CsvQuote(c, sep);
-            first = false;
-        }
-        return s + L"\r\n";
-    };
-    std::wstring out = line({ L"Name", TR("Ort", "Location"), TR("Adresse", "Address"), TR("Kennnummer", "ID"), TR("Gelesen", "Read at"), L"Status",
-                              L"Nr", TR("Telegramm", "Telegram"), TR("Größe", "Quantity"), TR("Wert", "Value"), TR("Einheit", "Unit"),
-                              TR("Funktion", "Function"), TR("Speicher", "Storage"), TR("Tarif", "Tariff"), TR("Untereinheit", "Subunit"),
-                              TR("Zusatz", "Extension") });
-    for (const MeterRow& r : g_meters) {
-        const meters::Meter& m = r.m;
-        const std::wstring when = r.read ? r.when : L"", status = MeterStatus(r);
-        int n = 0;
-        if (r.read && r.result == Result::Ok)
-            for (size_t ti = 0; ti < r.tele.size(); ++ti)
-                for (const mbus::Record& rec : r.tele[ti].records)
-                    out += line({ m.name, m.location, m.address, m.id, when, status, std::to_wstring(++n), std::to_wstring(ti + 1), rec.name, rec.value,
-                                  rec.unit, mbus::FunctionName(rec.function, g_de), std::to_wstring(rec.storage), std::to_wstring(rec.tariff),
-                                  std::to_wstring(rec.subunit), rec.note });
-        if (!n) out += line({ m.name, m.location, m.address, m.id, when, status });
-    }
+    std::wstring out = MetersHeader(sep, allRec, g_de) + L"\r\n";
+    for (const MeterRow& r : g_meters) out += MeterRows(sep, r, allRec);
     return out;
 }
 
@@ -2168,9 +2344,311 @@ void SaveMetersCsv()
     GetLocalTime(&st);
     std::wstring path = Fmt(TR("Ablesung_%04d-%02d-%02d_%02d%02d.csv", "Reading_%04d-%02d-%02d_%02d%02d.csv"), st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute);
     if (!AskSavePath(path, TR("CSV-Datei (*.csv)\0*.csv\0Alle Dateien\0*.*\0", "CSV file (*.csv)\0*.csv\0All files\0*.*\0"), L"csv")) return;
-    const std::wstring text = Checked(u.mtAllRec) ? MetersRecordsTable(L';') : MetersTable(L';');
+    const std::wstring text = MetersTable(L';', Checked(u.mtAllRec));
     if (!SaveUtf8(path, text)) MsgBox(TR("Die Datei ließ sich nicht schreiben.", "The file could not be written."), MB_OK | MB_ICONERROR);
     else SetStatus(0, TR("Gespeichert: ", "Saved: ") + path);
+}
+
+// ----------------------------------------------------------------------- Dauerbetrieb (zyklisch auslesen)
+
+const uint64_t kSecond = 10000000ull;            // FILETIME-Einheiten
+
+// "1 Ablesung" / "3 Ablesungen"
+std::wstring Count(int n, const wchar_t* one, const wchar_t* many) { return Fmt(L"%d %s", n, n == 1 ? one : many); }
+std::wstring Readings(int n) { return Count(n, TR("Ablesung", "reading"), TR("Ablesungen", "readings")); }
+std::wstring Rows(int n) { return Count(n, TR("Zeile", "row"), TR("Zeilen", "rows")); }
+
+std::wstring IntervalText(int m)
+{
+    if (m < 60) return m == 1 ? std::wstring(TR("1 Minute", "1 minute")) : Fmt(TR("%d Minuten", "%d minutes"), m);
+    return m == 60 ? std::wstring(TR("1 Stunde", "1 hour")) : Fmt(TR("%d Stunden", "%d hours"), m / 60);
+}
+
+int CycleMinutesSel()
+{
+    int i = ComboSel(u.mtCycMin);
+    return i >= 0 && i < (int)_countof(kCycleMin) ? kCycleMin[i] : 15;
+}
+
+// Verlaufsdatei aus dem Feld; ein Name ohne Ordner liegt neben der EXE
+std::wstring HistoryPath()
+{
+    std::wstring p = Trim(GetText(u.mtHist));
+    if (p.empty()) return HistoryPathDefault();
+    if (PathIsRelativeW(p.c_str())) {
+        std::wstring d = HistoryPathDefault();
+        p = d.substr(0, d.find_last_of(L"\\/") + 1) + p;
+    }
+    return p;
+}
+
+std::vector<std::wstring> HistoryHeaders(bool allRec)
+{
+    return { MetersHeader(L';', allRec, g_de), MetersHeader(L';', allRec, !g_de) };
+}
+
+void UpdateCycleUi()
+{
+    if (!u.mtCycStart) return;
+    SetWindowTextW(u.mtCycStart, g_cyc.on ? TR("Zyklisch beenden", "Stop cyclic reading") : TR("Zyklisch auslesen", "Read cyclically"));
+    EnableWindow(u.mtCycStart, TRUE);
+    EnableWindow(u.mtCycMin, !g_cyc.on);
+    EnableWindow(u.mtCycSel, !g_cyc.on);
+    EnableWindow(u.mtHist, !g_cyc.on);
+    EnableWindow(u.mtHistBrowse, !g_cyc.on && !g_thread && !g_job);
+    EnableWindow(u.mtAllRec, !g_cyc.on);            // das Format der Verlaufsdatei bleibt waehrend des Dauerbetriebs gleich
+    std::wstring s;
+    if (g_cyc.on) {
+        s = g_cyc.running ? std::wstring(TR("Liest gerade …", "Reading …"))
+                          : Fmt(TR("Nächste Ablesung %s", "Next reading %s"), meters::SlotText(g_cyc.next, g_de).c_str());
+        s += L" · " + Readings(g_cyc.runs) + L", " + Rows(g_cyc.rows);
+        if (g_cyc.pendingRows)
+            s += Fmt(TR(" · %s warten, die Datei ist gesperrt", " · %s waiting, the file is locked"), Rows(g_cyc.pendingRows).c_str());
+    } else if (g_cyc.runs) {
+        s = TR("Beendet – ", "Stopped – ") + Readings(g_cyc.runs) + L", " + Rows(g_cyc.rows);
+        if (g_cyc.pendingRows) s += Fmt(TR(" · %s warten", " · %s waiting"), Rows(g_cyc.pendingRows).c_str());
+    } else {
+        s = TR("Aus. Jede Ablesung kommt ans Ende der Verlaufsdatei (zur vollen Minute, Viertelstunde, Stunde …).",
+               "Off. Each reading is appended to the history file (on the full minute, quarter hour, hour …).");
+    }
+    if (s != g_cyc.info) {
+        SetWindowTextW(u.mtCycInfo, s.c_str());
+        g_cyc.info = s;
+    }
+}
+
+// Wartende Zeilen an die Verlaufsdatei haengen; false = Datei gesperrt oder Fehler (Zeilen bleiben vorgemerkt)
+bool WriteHistoryPending()
+{
+    if (g_cyc.pending.empty()) return true;
+    DWORD err = 0;
+    const meters::Append r = meters::AppendCsv(g_cyc.path, HistoryHeaders(g_cyc.allRec), g_cyc.pending, &err);
+    if (r == meters::Append::Ok) {
+        g_cyc.rows += g_cyc.pendingRows;
+        g_cyc.pending.clear();
+        g_cyc.pendingRows = 0;
+        if (g_cyc.lockWarned) LogUi(mbus::LogKind::Info, TR("Verlaufsdatei wieder frei – Zeilen nachgetragen.", "History file free again – rows added."));
+        g_cyc.lockWarned = false;
+        return true;
+    }
+    if (!g_cyc.lockWarned) {
+        g_cyc.lockWarned = true;
+        std::wstring why = r == meters::Append::HeaderMismatch ? std::wstring(TR("hat inzwischen andere Spalten.", "now has different columns."))
+                           : (err == ERROR_SHARING_VIOLATION || err == ERROR_LOCK_VIOLATION)
+                               ? std::wstring(TR("ist gesperrt – in Excel geöffnet?", "is locked – open in Excel?"))
+                               : Fmt(TR("lässt sich nicht schreiben (Fehler %lu).", "cannot be written (error %lu)."), err);
+        LogUi(mbus::LogKind::Warn, Fmt(TR("Die Verlaufsdatei %s %s Die Zeilen werden nachgetragen, sobald es geht.",
+                                          "The history file %s %s The rows are added as soon as possible."),
+                                       g_cyc.path.c_str(), why.c_str()));
+    }
+    return false;
+}
+
+// Beim Beenden: wartende Zeilen schreiben; geht es nicht, in eine eigene Datei daneben
+void FinishHistoryPending(bool ask)
+{
+    while (!g_cyc.pending.empty() && !WriteHistoryPending()) {
+        if (ask && MsgBox(Fmt(TR("%s noch nicht in der Verlaufsdatei:\n%s\n\nIst sie in Excel geöffnet? Dort schließen und „Ja“ wählen, "
+                                 "um es noch einmal zu versuchen. „Nein“ legt die Zeilen in einer eigenen Datei daneben ab.",
+                                 "%s not yet in the history file:\n%s\n\nIs it open in Excel? Close it there and choose “Yes” to try again. "
+                                 "“No” stores the rows in a separate file next to it."),
+                              (Rows(g_cyc.pendingRows) + (g_cyc.pendingRows == 1 ? TR(" steht", " is") : TR(" stehen", " are"))).c_str(), g_cyc.path.c_str()),
+                          MB_YESNO | MB_ICONWARNING) == IDYES)
+            continue;
+        SYSTEMTIME st;
+        GetLocalTime(&st);
+        std::wstring base = g_cyc.path;
+        if (size_t dot = base.find_last_of(L'.'); dot != std::wstring::npos && dot > base.find_last_of(L"\\/") + 1) base.resize(dot);
+        const std::wstring alt = base + Fmt(TR("-Nachtrag_%04d-%02d-%02d_%02d%02d%02d.csv", "-addendum_%04d-%02d-%02d_%02d%02d%02d.csv"), st.wYear, st.wMonth,
+                                            st.wDay, st.wHour, st.wMinute, st.wSecond);
+        if (SaveUtf8(alt, MetersHeader(L';', g_cyc.allRec, g_de) + L"\r\n" + g_cyc.pending))
+            LogUi(mbus::LogKind::Warn, Fmt(TR("%s der Verlaufsdatei in %s abgelegt.", "%s of the history file stored in %s."), Rows(g_cyc.pendingRows).c_str(),
+                                           alt.c_str()));
+        else
+            LogUi(mbus::LogKind::Error, Fmt(TR("%s der Verlaufsdatei ließen sich nicht speichern.", "%s of the history file could not be saved."),
+                                            Rows(g_cyc.pendingRows).c_str()));
+        g_cyc.pending.clear();
+        g_cyc.pendingRows = 0;
+        break;
+    }
+}
+
+void StopCycle(bool ask)
+{
+    if (!g_cyc.on) return;
+    g_cyc.on = false;
+    KillTimer(g_wnd, TIMER_CYCLE);
+    SetThreadExecutionState(ES_CONTINUOUS);         // Energiesparmodus wieder erlauben
+    LogUi(mbus::LogKind::Info, Fmt(TR("Dauerbetrieb beendet: %s, %s in %s%s", "Continuous reading stopped: %s, %s in %s%s"), Readings(g_cyc.runs).c_str(),
+                                   Rows(g_cyc.rows).c_str(), g_cyc.path.c_str(),
+                                   g_cyc.running ? TR(" (die laufende Ablesung wird noch eingetragen)", " (the current reading is still added)") : L""));
+    UpdateCycleUi();
+    UpdatePortStatus();
+    if (!g_cyc.running) {                            // sonst nach dem laufenden Durchlauf
+        FinishHistoryPending(ask);
+        UpdateCycleUi();
+    }
+}
+
+void CycleFinished(Result r)
+{
+    g_cyc.running = false;
+    ++g_cyc.runs;
+    std::wstring rows;
+    int n = 0, ok = 0;
+    for (int key : g_cyc.done)
+        if (int i = MeterIndex(key); i >= 0) {
+            rows += MeterRows(L';', g_meters[i], g_cyc.allRec, &n);
+            if (g_meters[i].result == Result::Ok) ++ok;
+        }
+    const int failed = (int)g_cyc.done.size() - ok;
+    g_cyc.done.clear();
+    g_cyc.pending += rows;
+    g_cyc.pendingRows += n;
+    WriteHistoryPending();
+    if (!g_cyc.on) {                                 // waehrend der Ablesung beendet
+        FinishHistoryPending(!g_closing);
+        UpdateCycleUi();
+        return;
+    }
+    // naechster Termin im Raster ab Mitternacht; die erste Ablesung laeuft sofort, die zweite nicht gleich danach
+    const uint64_t step = (uint64_t)g_cyc.minutes * 60 * kSecond;
+    uint64_t next = meters::NextSlot(g_cyc.started, g_cyc.minutes);
+    if (g_cyc.runs == 1 && next - g_cyc.started < step / 2) next += step;
+    const uint64_t now = meters::LocalNow();
+    if (next <= now) next = meters::NextSlot(now, g_cyc.minutes);
+    g_cyc.next = next;
+    std::wstring s = Fmt(TR("Dauerbetrieb: Ablesung %d fertig, %d gelesen", "Continuous: reading %d finished, %d read"), g_cyc.runs, ok);
+    if (failed) s += Fmt(TR(", %d ohne Antwort oder mit Fehler", ", %d without reply or with errors"), failed);
+    if (r == Result::Cancelled) s += TR(" (abgebrochen)", " (cancelled)");
+    s += Fmt(TR(" – nächste %s", " – next %s"), meters::SlotText(next, g_de).c_str());
+    SetStatus(0, s);
+    UpdateCycleUi();
+}
+
+void CycleTick()
+{
+    static bool inTick = false;                      // Meldungsfenster laufen mit eigener Nachrichtenschleife
+    if (!g_cyc.on || inTick) return;
+    inTick = true;
+    UpdateCycleUi();
+    const uint64_t now = meters::LocalNow();
+    static uint64_t retryAt = 0;
+    if (!g_cyc.pending.empty() && !g_cyc.running && now >= retryAt && !WriteHistoryPending()) retryAt = now + 30 * kSecond;
+    if (!g_cyc.running && !g_thread && !DriverInstallRunning() && now >= g_cyc.next) {
+        std::vector<int> idx;
+        if (g_cyc.keys.empty()) {
+            for (int i = 0; i < (int)g_meters.size(); ++i) idx.push_back(i);
+        } else {
+            for (int key : g_cyc.keys)
+                if (int i = MeterIndex(key); i >= 0) idx.push_back(i);
+        }
+        if (idx.empty()) {
+            LogUi(mbus::LogKind::Warn, TR("Keine Zähler mehr für den Dauerbetrieb in der Liste.", "No meters left in the list for continuous reading."));
+            StopCycle(true);
+        } else {
+            g_cyc.started = now;
+            g_cyc.done.clear();
+            g_cyc.running = true;
+            if (StartReadMeterList(idx, Fmt(TR("Dauerbetrieb, Ablesung %d", "Continuous, reading %d"), g_cyc.runs + 1), true) && g_job) {
+                g_job->onDone = [](Result r) { CycleFinished(r); };
+            } else {
+                g_cyc.running = false;
+                LogUi(mbus::LogKind::Error, TR("Die Ablesung ließ sich nicht starten (Anschluss prüfen).", "The reading could not be started (check the port)."));
+                StopCycle(true);
+            }
+            UpdateCycleUi();
+        }
+    }
+    inTick = false;
+}
+
+void StartCycle()
+{
+    if (g_cyc.on) return;
+    if (g_meters.empty()) {
+        MsgBox(TR("Die Zählerliste ist leer.", "The meter list is empty."), MB_OK | MB_ICONINFORMATION);
+        return;
+    }
+    std::vector<int> keys;
+    if (Checked(u.mtCycSel)) {
+        for (int i : SelectedMeters()) keys.push_back(g_meters[i].m.key);
+        if (keys.empty()) {
+            MsgBox(TR("Bitte zuerst die Zähler für den Dauerbetrieb in der Liste markieren.", "Please select the meters for continuous reading in the list first."),
+                   MB_OK | MB_ICONINFORMATION);
+            return;
+        }
+    }
+    const bool allRec = Checked(u.mtAllRec);
+    const std::wstring path = HistoryPath();
+    std::wstring first;
+    bool exists = false;
+    if (!meters::ReadFirstLine(path, first, exists)) {
+        MsgBox(Fmt(TR("Die Verlaufsdatei lässt sich nicht lesen:\n%s", "The history file cannot be read:\n%s"), path.c_str()), MB_OK | MB_ICONERROR);
+        return;
+    }
+    const auto same = HistoryHeaders(allRec), other = HistoryHeaders(!allRec);
+    if (exists && std::find(same.begin(), same.end(), first) == same.end()) {
+        if (std::find(other.begin(), other.end(), first) != other.end())
+            MsgBox(Fmt(allRec ? TR("Die Verlaufsdatei enthält eine Zeile je Zähler:\n%s\n\nBitte „Alle Datensätze“ ausschalten oder eine andere Datei wählen.",
+                                   "The history file holds one row per meter:\n%s\n\nPlease turn off “All records” or choose another file.")
+                              : TR("Die Verlaufsdatei enthält eine Zeile je Wert:\n%s\n\nBitte „Alle Datensätze“ einschalten oder eine andere Datei wählen.",
+                                   "The history file holds one row per value:\n%s\n\nPlease turn on “All records” or choose another file."),
+                       path.c_str()),
+                   MB_OK | MB_ICONINFORMATION);
+        else
+            MsgBox(Fmt(TR("Die Datei hat andere Spalten und ist wohl keine Verlaufsdatei von MBusConfBox:\n%s\n\nBitte eine andere Datei wählen.",
+                          "The file has different columns and is probably not a MBusConfBox history file:\n%s\n\nPlease choose another file."),
+                       path.c_str()),
+                   MB_OK | MB_ICONWARNING);
+        return;
+    }
+    {
+        std::wstring dir = path.substr(0, path.find_last_of(L"\\/"));
+        DWORD a = GetFileAttributesW(dir.c_str());
+        if (dir.empty() || a == INVALID_FILE_ATTRIBUTES || !(a & FILE_ATTRIBUTE_DIRECTORY)) {
+            MsgBox(Fmt(TR("Den Ordner für die Verlaufsdatei gibt es nicht:\n%s", "The folder for the history file does not exist:\n%s"), dir.c_str()),
+                   MB_OK | MB_ICONERROR);
+            return;
+        }
+    }
+    g_cyc = Cycle{};
+    g_cyc.on = true;
+    g_cyc.allRec = allRec;
+    g_cyc.minutes = CycleMinutesSel();
+    g_cyc.path = path;
+    g_cyc.keys = std::move(keys);
+    g_cyc.since = meters::LocalNow();
+    g_cyc.next = 0;                                  // erste Ablesung sofort
+    SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED);   // PC nicht schlafen legen, solange der Dauerbetrieb laeuft
+    SetTimer(g_wnd, TIMER_CYCLE, 1000, nullptr);
+    LogUi(mbus::LogKind::Info, Fmt(TR("Dauerbetrieb gestartet: %s alle %s, Verlauf in %s", "Continuous reading started: %s every %s, history in %s"),
+                                   g_cyc.keys.empty() ? Count((int)g_meters.size(), TR("Zähler", "meter"), TR("Zähler", "meters")).c_str()
+                                                      : Count((int)g_cyc.keys.size(), TR("markierter Zähler", "selected meter"),
+                                                              TR("markierte Zähler", "selected meters")).c_str(),
+                                   IntervalText(g_cyc.minutes).c_str(), path.c_str()));
+    UpdatePortStatus();
+    CycleTick();
+}
+
+void BrowseHistory()
+{
+    std::wstring path = HistoryPath();
+    if (!AskSavePath(path, TR("CSV-Datei (*.csv)\0*.csv\0Alle Dateien\0*.*\0", "CSV file (*.csv)\0*.csv\0All files\0*.*\0"), L"csv", false)) return;
+    SetWindowTextW(u.mtHist, path.c_str());
+}
+
+void OpenHistory()
+{
+    const std::wstring path = g_cyc.on ? g_cyc.path : HistoryPath();
+    if (GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES) {
+        MsgBox(Fmt(TR("Die Verlaufsdatei gibt es noch nicht:\n%s\n\nSie entsteht bei der ersten zyklischen Ablesung.",
+                      "The history file does not exist yet:\n%s\n\nIt is created by the first cyclic reading."),
+                   path.c_str()),
+               MB_OK | MB_ICONINFORMATION);
+        return;
+    }
+    ShellExecuteW(g_wnd, L"open", path.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
 }
 
 // ----------------------------------------------------------------------- Menue, Hilfe
@@ -2234,11 +2712,13 @@ void Help()
               "angeschlossen ist, oder die 8-stellige Kennnummer als Sekundäradresse.\n"
               "3. „Lesen“ (F5) holt alle Datensätze. Unbekannte Adressen und Baudraten findet „Bus durchsuchen“.\n"
               "4. Die „Zählerliste“ sammelt die Zähler eines Gebäudes (aus der Bus-Suche übernehmen oder eintragen). "
-              "„Alle auslesen“ liest sie nacheinander, „Als CSV speichern“ legt die Ablesung für Excel ab.\n"
+              "„Alle auslesen“ liest sie nacheinander, „Als CSV speichern“ legt die Ablesung für Excel ab. "
+              "„Zyklisch auslesen“ wiederholt das in festen Abständen und schreibt alles in eine Verlaufsdatei.\n"
               "5. Unter „Adresse und Kennung“ lassen sich Primäradresse, Kennnummer, Medium und Baudrate ändern; "
               "„Datensatz schreiben“ setzt z. B. Zählerstände von Impulsadaptern.\n"
               "6. Taucht der USB-Pegelwandler nicht als COM-Anschluss auf, fehlt meist der Treiber: Die Seite „Adapter und Treiber“ "
-              "installiert ihn über Windows Update.\n\n"
+              "installiert ihn über Windows Update. Dort lässt sich auch das Energiesparen des Adapters abschalten, damit die Busspannung "
+              "eingeschaltet bleibt.\n\n"
               "Alle gesendeten und empfangenen Telegramme stehen unten im Protokoll.",
               "How it works:\n\n"
               "1. Connect a level converter (M-Bus master) or an optical head and choose the COM port above. "
@@ -2247,11 +2727,13 @@ void Help()
               "is connected, or the 8-digit ID as secondary address.\n"
               "3. “Read” (F5) fetches all records. “Scan bus” finds unknown addresses and baud rates.\n"
               "4. The “Meter list” collects the meters of a building (taken over from the bus scan or entered by hand). "
-              "“Read all” reads them one after the other, “Save as CSV” stores the readings for Excel.\n"
+              "“Read all” reads them one after the other, “Save as CSV” stores the readings for Excel. "
+              "“Read cyclically” repeats this at fixed intervals and writes everything to a history file.\n"
               "5. “Address and ID” changes the primary address, ID, medium and baud rate; "
               "“Write record” sets e.g. counter values of pulse adapters.\n"
               "6. If the USB level converter does not show up as a COM port, its driver is usually missing: the page “Adapters and drivers” "
-              "installs it via Windows Update.\n\n"
+              "installs it via Windows Update. There you can also turn off the adapter’s power saving so that the bus voltage "
+              "stays on.\n\n"
               "All sent and received telegrams are listed in the log at the bottom."),
            MB_OK | MB_ICONINFORMATION);
 }
@@ -2259,17 +2741,19 @@ void Help()
 void About()
 {
     MsgBox(Fmt(TR("%s %s (Build %d)\n\nM-Bus-Zähler nach EN 13757 auslesen und einstellen: Datensätze im Klartext, Bus-Suche über "
-                  "Primär- und Sekundäradressen und Baudrate, Zählerliste mit Stichtagsablesung als CSV, Adresse, Kennnummer, Medium "
-                  "und Baudrate ändern, eigene Telegramme.\n\n"
+                  "Primär- und Sekundäradressen und Baudrate, Zählerliste mit Stichtagsablesung als CSV, zyklisches Auslesen mit Verlaufsdatei, "
+                  "Adresse, Kennnummer, Medium und Baudrate ändern, eigene Telegramme.\n\n"
                   "Eigene Entwicklung (Clean-Room); Abläufe und Zeitverhalten nach einer Analyse von MBConf.\n\n"
-                  "Portabel: Einstellungen (MBusConfBox.ini) und Zählerliste (MBusConfBox-meters.csv) liegen neben dem Programm. "
+                  "Portabel: Einstellungen (MBusConfBox.ini), Zählerliste (MBusConfBox-meters.csv) und Verlauf (MBusConfBox-history.csv) "
+                  "liegen neben dem Programm. "
                   "Keine Aktualisierungsprüfung; ins "
                   "Internet geht nur die Treibersuche über Windows Update, und nur auf Knopfdruck.\n\n\u00A9 2026 justbox, MIT-Lizenz",
                   "%s %s (build %d)\n\nRead and configure M-Bus meters according to EN 13757: records in plain text, bus scan via "
-                  "primary and secondary addresses and baud rate, meter list with due-date reading as CSV, change address, ID, "
-                  "medium and baud rate, own telegrams.\n\n"
+                  "primary and secondary addresses and baud rate, meter list with due-date reading as CSV, cyclic reading with a history "
+                  "file, change address, ID, medium and baud rate, own telegrams.\n\n"
                   "Own development (clean room); procedures and timing based on an analysis of MBConf.\n\n"
-                  "Portable: settings (MBusConfBox.ini) and meter list (MBusConfBox-meters.csv) are stored next to the program. "
+                  "Portable: settings (MBusConfBox.ini), meter list (MBusConfBox-meters.csv) and history (MBusConfBox-history.csv) "
+                  "are stored next to the program. "
                   "No update check; only the "
                   "driver search via Windows Update goes online, and only when you click it.\n\n\u00A9 2026 justbox, MIT license"),
                APP_NAME, APP_VERSION, APP_BUILD),
@@ -2309,6 +2793,7 @@ void Layout()
     for (HWND h : { u.read, u.idHead1, u.idHead2, u.idHead3, u.cmHead1, u.cmHead2, u.rcHead, u.rwHead, u.drHead, u.mtHead })
         SendMessageW(h, WM_SETFONT, (WPARAM)g_fHead, FALSE);
     SendMessageW(u.read, WM_SETFONT, (WPARAM)g_fBold, FALSE);
+    SendMessageW(u.mtCycLbl, WM_SETFONT, (WPARAM)g_fBold, FALSE);
     for (HWND h : { u.log, u.rcPrev }) SendMessageW(h, WM_SETFONT, (WPARAM)g_fMono, FALSE);
     SendMessageW(u.status, WM_SETFONT, (WPARAM)g_fUi, FALSE);
     ListView_SetImageList(u.nav, g_navImg, LVSIL_SMALL);
@@ -2409,13 +2894,26 @@ void Layout()
         Place(u.mtDown, px + S(372), yy, S(34), B);
         Place(u.mtFromTop, px + S(414), yy, S(160), B);
         yy += B + S(8);
-        const int by = py + ph - B, cy = by - S(6) - R;
+        // von unten: Zustand des Dauerbetriebs, Verlaufsdatei, Dauerbetrieb, Ablesung, Baudraten-Haken
+        const int iy = py + ph - R, hy = iy - S(4) - B, dy = hy - S(6) - B, by = dy - S(14) - B, cy = by - S(6) - R;
         Place(u.mtList, px, yy, pw, std::max(S(60), cy - S(6) - yy));
         Place(u.mtAutoBaud, px, cy, pw, R);
         Place(u.mtReadAll, px, by, S(120), B);
         Place(u.mtReadSel, px + S(128), by, S(150), B);
         Place(u.mtCsv, px + S(300), by, S(170), B);
         Place(u.mtAllRec, px + S(480), by, pw - S(480), B);
+        const int lw = S(96), c = px + lw + S(4);
+        Place(u.mtCycLbl, px, dy, lw, B);
+        Place(u.mtCycStart, c, dy, S(150), B);
+        Place(u.mtCycEvery, c + S(158), dy, S(34), B);
+        Place(u.mtCycMin, c + S(194), dy + S(2), S(110), S(300));
+        Place(u.mtCycSel, c + S(314), dy, pw - (c - px) - S(314), B);
+        Place(u.mtCycInfo, c, iy, pw - (c - px), R);
+        Place(u.mtHistLbl, px, hy, lw, B);
+        const int hw = pw - (c - px) - S(110) - S(90) - S(16);
+        Place(u.mtHist, c, hy + S(2), hw, R);
+        Place(u.mtHistBrowse, c + hw + S(8), hy, S(110), B);
+        Place(u.mtHistOpen, c + hw + S(126), hy, S(90), B);
     }
 
     // --- Adresse und Kennung
@@ -2548,7 +3046,8 @@ void Layout()
         const int resH = S(66), by = py + ph - B;
         int listH = std::max(S(60), by - S(10) - resH - S(8) - yy);
         Place(u.drList, px, yy, pw, listH);
-        Place(u.drResult, px, yy + listH + S(8), pw, resH);
+        Place(u.drResult, px, yy + listH + S(8), pw - S(270), resH);
+        Place(u.drPower, px + pw - S(260), yy + listH + S(8), S(260), B);
         Place(u.drInstall, px, by, S(330), B);
         Place(u.drScan, px + S(338), by, S(110), B);
         Place(u.drDevmgmt, px + S(456), by, S(140), B);
@@ -2651,6 +3150,26 @@ void CreateControls()
     AddTip(u.mtDown, TXT("Nach unten schieben", "Move down"));
     AddTip(u.mtCsv, TXT("Eine Zeile je Zähler: Zählerstand, Stichtagswert, Zeit und Status. Trennzeichen Semikolon, UTF-8.",
                         "One row per meter: reading, due-date value, time and status. Separator semicolon, UTF-8."));
+    u.mtCycLbl = Label(PgMeters, TXT("Dauerbetrieb", "Continuous"));
+    u.mtCycStart = Button(PgMeters, ID_MT_CYCSTART, TXT("Zyklisch auslesen", "Read cyclically"));
+    u.mtCycEvery = Label(PgMeters, TXT("alle", "every"));
+    u.mtCycMin = Combo(PgMeters, ID_MT_CYCMIN);
+    u.mtCycSel = Check(PgMeters, ID_MT_CYCSEL, TXT("nur markierte Zähler", "selected meters only"));
+    u.mtCycInfo = Label(PgMeters, nullptr);
+    u.mtHistLbl = Label(PgMeters, TXT("Verlaufsdatei", "History file"));
+    u.mtHist = Edit(PgMeters, ID_MT_HIST);
+    u.mtHistBrowse = Button(PgMeters, ID_MT_HISTBROWSE, TXT("Wählen …", "Choose …"));
+    u.mtHistOpen = Button(PgMeters, ID_MT_HISTOPEN, TXT("Öffnen", "Open"));
+    AddTip(u.mtCycStart, TXT("Liest die Zähler in festen Abständen (zur vollen Viertelstunde, Stunde …) und hängt die Werte an die Verlaufsdatei an – "
+                             "z. B. um Verbrauch oder Vorlauftemperatur über Tage zu beobachten. Solange das läuft, geht der PC nicht in den Energiesparmodus. "
+                             "Batteriezähler verbrauchen bei jeder Ablesung etwas Batterie: lieber 15 Minuten oder mehr.",
+                             "Reads the meters at fixed intervals (on the quarter hour, hour …) and appends the values to the history file – "
+                             "e.g. to watch consumption or flow temperature over days. While it runs, the PC does not go to sleep. "
+                             "Battery meters use some battery for every reading: better 15 minutes or more."));
+    AddTip(u.mtHist, TXT("CSV-Datei (Semikolon, UTF-8). Neue Zeilen kommen ans Ende; ist die Datei gerade in Excel geöffnet, trägt MBusConfBox sie später nach. "
+                         "Das Format folgt „Alle Datensätze“.",
+                         "CSV file (semicolon, UTF-8). New rows are appended; if the file is open in Excel, MBusConfBox adds them later. "
+                         "The format follows “All records”."));
 
     // Adresse und Kennung
     u.idHead1 = Label(PgIdent, TXT("Primäradresse ändern", "Change primary address"));
@@ -2743,9 +3262,12 @@ void CreateControls()
                                     "All serial ports and plugged-in USB serial adapters. If an adapter has no driver, MBusConfBox fetches it via Windows Update "
                                     "after asking you. Only this search goes online, and only when you click the button."), 0);
     u.drList = List(PgDrivers, ID_DR_LIST, LVS_SINGLESEL);
-    int w3[] = { 70, 250, 150, 80, 210, 150 };
-    for (int i = 0; i < 6; ++i) AddColumn(u.drList, i, w3[i]);
+    int w3[] = { 70, 220, 140, 80, 200, 120, 110 };
+    for (int i = 0; i < 7; ++i) AddColumn(u.drList, i, w3[i]);
     u.drResult = Label(PgDrivers, nullptr, 0);
+    u.drPower = Button(PgDrivers, ID_DR_POWER, PowerButtonText);
+    AddTip(u.drPower, TXT("Wie der Haken „Computer kann das Gerät ausschalten, um Energie zu sparen“ im Geräte-Manager. Braucht Administratorrechte.",
+                          "Like the box “Allow the computer to turn off this device to save power” in Device Manager. Needs administrator rights."));
     u.drInstall = Button(PgDrivers, ID_DR_INSTALL, InstallButtonText);
     u.drScan = Button(PgDrivers, ID_DR_SCAN, TXT("Neu prüfen", "Check again"));
     u.drDevmgmt = Button(PgDrivers, ID_DR_DEVMGMT, TXT("Geräte-Manager", "Device Manager"));
@@ -2802,6 +3324,10 @@ void InitValues()
     SendMessageW(u.mtBaud, CB_SETCURSEL, BaudIndex(g_set.baud), 0);
     SetCheck(u.mtAutoBaud, g_set.mtAutoBaud);
     SetCheck(u.mtAllRec, g_set.mtAllRec);
+    SendMessageW(u.mtCycMin, CB_SETCURSEL,
+                 std::find(std::begin(kCycleMin), std::end(kCycleMin), g_set.cycMin) - std::begin(kCycleMin), 0);
+    SetCheck(u.mtCycSel, g_set.cycSel);
+    SetWindowTextW(u.mtHist, (g_set.histPath.empty() ? HistoryPathDefault() : g_set.histPath).c_str());
     LoadMeters();
     SetWindowTextW(u.scFrom, std::to_wstring(g_set.scanFrom).c_str());
     SetWindowTextW(u.scTo, std::to_wstring(g_set.scanTo).c_str());
@@ -2849,6 +3375,10 @@ void CollectSettings()
     s.scanMode = Checked(u.scSec) ? 1 : Checked(u.scBaud) ? 2 : 0;
     s.mtAutoBaud = Checked(u.mtAutoBaud);
     s.mtAllRec = Checked(u.mtAllRec);
+    s.cycMin = CycleMinutesSel();
+    s.cycSel = Checked(u.mtCycSel);
+    s.histPath = Trim(GetText(u.mtHist));
+    if (_wcsicmp(s.histPath.c_str(), HistoryPathDefault().c_str()) == 0) s.histPath.clear();   // Standard: neben der EXE (bleibt beim Verschieben richtig)
     s.scanFrom = std::clamp(_wtoi(GetText(u.scFrom).c_str()), 0, 250);
     s.scanTo = std::clamp(_wtoi(GetText(u.scTo).c_str()), 0, 250);
     s.scanRead = Checked(u.scRead);
@@ -2881,6 +3411,7 @@ void UpdatePortStatus()
         s += open ? TR(" · geöffnet", " · open") : TR(" · geschlossen", " · closed");
     }
     if (Checked(u.opto)) s += TR(" · Optokopf", " · optical head");
+    if (g_cyc.on) s += TR(" · Dauerbetrieb", " · continuous");
     SetStatus(1, s);
 }
 
@@ -2918,6 +3449,9 @@ void OnCommand(int id, int code, HWND ctl)
     case ID_DR_VENDOR:
         if (int i = SelectedAdapter(); i >= 0 && g_adapters[i].chip && g_adapters[i].chip->vendorUrl)
             ShellExecuteW(g_wnd, L"open", g_adapters[i].chip->vendorUrl, nullptr, nullptr, SW_SHOWNORMAL);
+        return;
+    case ID_DR_POWER:
+        StartPowerJob();
         return;
     case ID_PORT:
     case ID_BAUD:
@@ -3008,6 +3542,16 @@ void OnCommand(int id, int code, HWND ctl)
         return;
     case ID_MT_CSV:
         SaveMetersCsv();
+        return;
+    case ID_MT_CYCSTART:
+        if (g_cyc.on) StopCycle(true);
+        else StartCycle();
+        return;
+    case ID_MT_HISTBROWSE:
+        BrowseHistory();
+        return;
+    case ID_MT_HISTOPEN:
+        OpenHistory();
         return;
     case ID_ID_PRIMBTN:
         WritePrimary();
@@ -3151,6 +3695,10 @@ LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
             OnDevicesChanged();
             return 0;
         }
+        if (wp == TIMER_CYCLE) {
+            CycleTick();
+            return 0;
+        }
         break;
     case WM_APP_DRVDONE:
         OnDriverDone();
@@ -3241,11 +3789,19 @@ LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
         SetRunning(false);
         UpdatePortStatus();
         ClearMeterPending();
+        auto onDone = [&j] {
+            if (j && j->onDone) std::exchange(j->onDone, nullptr)(j->result);
+        };
         if (g_closing) {
+            onDone();
             DestroyWindow(h);
             return 0;
         }
         if (!j) return 0;
+        struct AtEnd {
+            std::function<void()> f;
+            ~AtEnd() { f(); }
+        } atEnd{ onDone };                           // auch bei den fruehen Ausstiegen unten
         std::wstring res = mbus::ResultText(j->result, g_de);
         if (j->result == Result::Ok && j->title == TR("Bus durchsuchen", "Scan bus"))
             res = Fmt(TR("fertig, %u gefunden", "finished, %u found"), (unsigned)g_found.size());
@@ -3268,7 +3824,20 @@ LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
         }
         return 0;
     }
+    case WM_ENDSESSION:
+        // Windows wird beendet: WM_DESTROY kommt nicht mehr, wartende Zeilen sichern
+        if (wp && g_cyc.on) StopCycle(false);
+        else if (wp && !g_cyc.pending.empty()) FinishHistoryPending(false);
+        return 0;
     case WM_CLOSE:
+        if (g_cyc.on) {
+            if (MsgBox(Fmt(TR("Das zyklische Auslesen läuft (%d Ablesungen bisher). Beenden und MBusConfBox schließen?",
+                              "Cyclic reading is running (%d readings so far). Stop it and close MBusConfBox?"),
+                           g_cyc.runs),
+                       MB_YESNO | MB_ICONQUESTION) != IDYES)
+                return 0;
+            StopCycle(true);
+        }
         if (g_thread) {
             g_closing = true;
             g_cancel = true;
@@ -3288,6 +3857,7 @@ LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
         }
         CollectSettings();
         SaveSettings();
+        if (!g_cyc.pending.empty()) FinishHistoryPending(false);
         if (g_dev) g_dev->Close();
         if (g_drvThread) (void)g_drvJob.release();      // Suche/Installation laeuft noch: Auftrag nicht freigeben
         for (const Ctl& c : g_ctl)
@@ -3314,8 +3884,16 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show)
             LocalFree(argv);
             return rc;
         }
+        // "--adapter-power": nur den Energiespar-Schalter eines Adapters setzen (mit Administratorrechten gestartet)
+        if (argv && drivers::IsPowerCommand(argc, argv)) {
+            int rc = drivers::RunPowerCommand(argc, argv);
+            LocalFree(argv);
+            return rc;
+        }
         if (argv) LocalFree(argv);
     }
+    // COM fuer WMI (Energiespar-Schalter lesen) und die Dateiauswahl
+    CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
     INITCOMMONCONTROLSEX icc{ sizeof icc, ICC_STANDARD_CLASSES | ICC_BAR_CLASSES | ICC_LISTVIEW_CLASSES | ICC_TAB_CLASSES };
     InitCommonControlsEx(&icc);
 

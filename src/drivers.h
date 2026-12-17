@@ -26,6 +26,7 @@ struct Adapter {
     ULONG problem = 0;                  // Problemcode im Geraete-Manager (0 = keiner)
     bool hasProblem = false;
     bool isPort = false;                // Geraeteklasse "Anschluesse (COM & LPT)"
+    enum class Power { Unknown, On, Off } power = Power::Unknown;   // Energiesparen (Schalter im Geraete-Manager)
 
     bool NeedsDriver() const { return hasProblem && (problem == 28 || problem == 1 || problem == 18); }
     bool IsUsb() const { return vid != 0; }
@@ -59,5 +60,28 @@ WuResult InstallElevated(HWND owner, const std::vector<std::wstring>& hardwareId
 // Einstieg fuer den Aufruf mit Administratorrechten: "--install-driver <ids> <ergebnisdatei>"
 bool IsInstallCommand(int argc, wchar_t** argv);
 int RunInstallCommand(int argc, wchar_t** argv);
+
+// ---- Energiesparen des Adapters
+// Windows schaltet USB-Adapter nach kurzer Ruhe ab (selektives Aussetzen); beim Relay Micro-Master faellt
+// dann die Busspannung weg. Der Schalter ist derselbe wie "Computer kann das Geraet ausschalten, um Energie
+// zu sparen" im Geraete-Manager (WMI root\wmi MSPower_DeviceEnable); es gibt ihn nur, wenn der Treiber ihn anbietet.
+
+// Liest den Schalter fuer alle Adapter (ohne Administratorrechte). COM muss im Thread initialisiert sein.
+HRESULT ReadPower(std::vector<Adapter>& adapters);
+
+// Setzt den Schalter in diesem Prozess (braucht Administratorrechte). allow = Energiesparen erlaubt.
+// S_FALSE: der Treiber bietet den Schalter nicht an.
+HRESULT SetPower(const std::wstring& instanceId, bool allow);
+
+struct PowerResult {
+    enum Code { Ok, NotSupported, Cancelled, Failed } code = Failed;
+    HRESULT hr = S_OK;
+};
+// Startet MBusConfBox mit Administratorrechten (Windows fragt nach), das den Schalter setzt; blockiert.
+PowerResult SetPowerElevated(HWND owner, const std::wstring& instanceId, bool allow);
+
+// Einstieg fuer den Aufruf mit Administratorrechten: "--adapter-power <instanz-id> on|off"
+bool IsPowerCommand(int argc, wchar_t** argv);
+int RunPowerCommand(int argc, wchar_t** argv);
 
 } // namespace drivers

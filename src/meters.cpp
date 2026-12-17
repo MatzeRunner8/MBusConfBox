@@ -113,6 +113,100 @@ bool WriteUtf8File(const std::wstring& path, const std::wstring& text)
     return ok;
 }
 
+bool ReadFirstLine(const std::wstring& path, std::wstring& line, bool& exists)
+{
+    line.clear();
+    exists = false;
+    HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+                           FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) {
+        DWORD e = GetLastError();
+        return e == ERROR_FILE_NOT_FOUND || e == ERROR_PATH_NOT_FOUND;
+    }
+    char b[8192];
+    DWORD got = 0;
+    bool ok = ReadFile(h, b, sizeof b, &got, nullptr) != FALSE;
+    CloseHandle(h);
+    if (!ok) return false;
+    size_t off = (got >= 3 && (uint8_t)b[0] == 0xEF && (uint8_t)b[1] == 0xBB && (uint8_t)b[2] == 0xBF) ? 3 : 0;
+    size_t end = off;
+    while (end < got && b[end] != '\r' && b[end] != '\n') ++end;
+    if (got == off) return true;                 // leer = wie neu
+    exists = true;
+    const int n = (int)(end - off);
+    if (n == 0) return true;
+    UINT cp = CP_UTF8;
+    int wn = MultiByteToWideChar(cp, MB_ERR_INVALID_CHARS, b + off, n, nullptr, 0);
+    if (wn <= 0) {
+        cp = CP_ACP;
+        wn = MultiByteToWideChar(cp, 0, b + off, n, nullptr, 0);
+    }
+    if (wn <= 0) return false;
+    line.resize((size_t)wn);
+    MultiByteToWideChar(cp, 0, b + off, n, line.data(), wn);
+    return true;
+}
+
+Append AppendCsv(const std::wstring& path, const std::vector<std::wstring>& headers, const std::wstring& rows, DWORD* winErr)
+{
+    if (winErr) *winErr = 0;
+    std::wstring first;
+    bool exists = false;
+    if (!ReadFirstLine(path, first, exists)) {
+        if (winErr) *winErr = GetLastError();
+        return Append::Failed;
+    }
+    if (exists && std::find(headers.begin(), headers.end(), first) == headers.end()) return Append::HeaderMismatch;
+    // nur anhaengen; andere duerfen weiter lesen (Excel-Vorschau), aber nicht gleichzeitig schreiben
+    HANDLE h = CreateFileW(path.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) {
+        if (winErr) *winErr = GetLastError();
+        return Append::Failed;
+    }
+    LARGE_INTEGER size{};
+    GetFileSizeEx(h, &size);
+    std::wstring text = rows;
+    std::string b;
+    if (size.QuadPart == 0) {
+        b = "\xEF\xBB\xBF";
+        text = (headers.empty() ? std::wstring() : headers[0] + L"\r\n") + rows;
+    }
+    int n = WideCharToMultiByte(CP_UTF8, 0, text.c_str(), (int)text.size(), nullptr, 0, nullptr, nullptr);
+    size_t off = b.size();
+    b.resize(off + (size_t)std::max(n, 0));
+    if (n > 0) WideCharToMultiByte(CP_UTF8, 0, text.c_str(), (int)text.size(), b.data() + off, n, nullptr, nullptr);
+    DWORD w = 0;
+    bool ok = b.empty() || (WriteFile(h, b.data(), (DWORD)b.size(), &w, nullptr) && w == b.size());
+    if (!ok && winErr) *winErr = GetLastError();
+    CloseHandle(h);
+    return ok ? Append::Ok : Append::Failed;
+}
+
+uint64_t NextSlot(uint64_t after, int minutes)
+{
+    const uint64_t step = (uint64_t)std::max(minutes, 1) * 60ull * 10000000ull;
+    return (after / step + 1) * step;
+}
+
+uint64_t LocalNow()
+{
+    SYSTEMTIME st;
+    GetLocalTime(&st);
+    FILETIME ft;
+    SystemTimeToFileTime(&st, &ft);
+    return ((uint64_t)ft.dwHighDateTime << 32) | ft.dwLowDateTime;
+}
+
+std::wstring SlotText(uint64_t t, bool de)
+{
+    FILETIME ft{ (DWORD)t, (DWORD)(t >> 32) };
+    SYSTEMTIME s, now;
+    FileTimeToSystemTime(&ft, &s);
+    GetLocalTime(&now);
+    if (s.wYear == now.wYear && s.wMonth == now.wMonth && s.wDay == now.wDay) return Fmt(L"%02d:%02d", s.wHour, s.wMinute);
+    return de ? Fmt(L"%02d.%02d. %02d:%02d", s.wDay, s.wMonth, s.wHour, s.wMinute) : Fmt(L"%02d-%02d %02d:%02d", s.wMonth, s.wDay, s.wHour, s.wMinute);
+}
+
 std::wstring CsvQuote(const std::wstring& s, wchar_t sep)
 {
     bool need = s.find(sep) != std::wstring::npos || s.find_first_of(L"\"\r\n") != std::wstring::npos ||

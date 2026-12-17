@@ -3,7 +3,8 @@
 //   mbuscli selftest                         Protokoll, Decoder und Bus-Suche gegen den Simulator pruefen
 //   mbuscli decode 68 ... 16                 Telegramm entschluesseln
 //   mbuscli ports                            serielle Ports auflisten
-//   mbuscli adapters                         USB-Seriell-Adapter und Treiberstatus
+//   mbuscli adapters                         USB-Seriell-Adapter, Treiberstatus und Energiesparen
+//   mbuscli adapterpower <id> on|off         Energiesparen eines Adapters setzen (Administratorrechte)
 //   mbuscli driversearch                     bei Windows Update nach Treibern fuer die Adapter suchen
 //   mbuscli wudrivers                        alle Treiber, die Windows Update diesem PC anbietet
 //   mbuscli read  <port> <baud> <adresse>    Zaehler auslesen (port SIM = Simulator)
@@ -392,6 +393,47 @@ int SelfTest()
         Check(rows.size() == 2 && rows[0].size() == 3 && rows[0][1] == L"b;c" && rows[0][2] == L"d\"e" && rows[1].size() == 3 && rows[1][1].empty(),
               L"CSV zerlegen");
     }
+
+    // ---- Verlaufsdatei (zyklisches Auslesen)
+    {
+        wchar_t tmp[MAX_PATH];
+        GetTempPathW(MAX_PATH, tmp);
+        const std::wstring path = std::wstring(tmp) + L"mbcb-selftest-verlauf.csv";
+        DeleteFileW(path.c_str());
+        const std::vector<std::wstring> hdr = { L"Name;Zählerstand", L"Name;Reading" };
+        Check(meters::AppendCsv(path, hdr, L"Wärme;12345\r\n") == meters::Append::Ok &&
+                  meters::AppendCsv(path, { L"Name;Reading", L"Name;Zählerstand" }, L"Wärme;12346\r\n") == meters::Append::Ok,
+              L"Verlauf: anlegen und anhängen (deutsche oder englische Kopfzeile)");
+        std::wstring text, first;
+        bool exists = false;
+        Check(meters::ReadUtf8File(path, text) && text == L"Name;Zählerstand\r\nWärme;12345\r\nWärme;12346\r\n" &&
+                  meters::ReadFirstLine(path, first, exists) && exists && first == L"Name;Zählerstand",
+              L"Verlauf: eine Kopfzeile, Zeilen in Reihenfolge");
+        Check(meters::AppendCsv(path, { L"Name;Ort;Wert" }, L"x\r\n") == meters::Append::HeaderMismatch, L"Verlauf: andere Spalten werden nicht vermischt");
+        // gesperrt wie von Excel: nur Lesen erlaubt
+        HANDLE lock = CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        DWORD e = 0;
+        Check(lock != INVALID_HANDLE_VALUE && meters::AppendCsv(path, hdr, L"Wärme;12347\r\n", &e) == meters::Append::Failed && e == ERROR_SHARING_VIOLATION,
+              L"Verlauf: in Excel geöffnete Datei meldet Sperre");
+        if (lock != INVALID_HANDLE_VALUE) CloseHandle(lock);
+        Check(meters::AppendCsv(path, hdr, L"Wärme;12347\r\n") == meters::Append::Ok && meters::ReadUtf8File(path, text) &&
+                  text.size() > 10 && text.substr(text.size() - 13) == L"Wärme;12347\r\n",
+              L"Verlauf: nach dem Schließen wird nachgetragen");
+        DeleteFileW(path.c_str());
+        Check(meters::ReadFirstLine(path, first, exists) && !exists, L"Verlauf: fehlende Datei ist neu");
+
+        // Raster: 14:07:30 -> 14:15 (15 min), 14:15:00 -> 14:30, 23:50 -> 00:00 am naechsten Tag (60 min)
+        auto at = [](int d, int h, int mi, int s) {
+            SYSTEMTIME st{ 2026, 12, 0, (WORD)d, (WORD)h, (WORD)mi, (WORD)s, 0 };
+            FILETIME ft;
+            SystemTimeToFileTime(&st, &ft);
+            return ((uint64_t)ft.dwHighDateTime << 32) | ft.dwLowDateTime;
+        };
+        Check(meters::NextSlot(at(17, 14, 7, 30), 15) == at(17, 14, 15, 0) && meters::NextSlot(at(17, 14, 15, 0), 15) == at(17, 14, 30, 0) &&
+                  meters::NextSlot(at(17, 23, 50, 0), 60) == at(18, 0, 0, 0) && meters::NextSlot(at(17, 14, 7, 30), 1440) == at(18, 0, 0, 0) &&
+                  meters::NextSlot(at(17, 14, 7, 30), 1) == at(17, 14, 8, 0),
+              L"Zeitraster für das zyklische Auslesen");
+    }
     {
         SetEnvironmentVariableW(L"MBCB_SIM_ECHO", L"1");
         Session s(L"SIM", 2400);
@@ -439,14 +481,32 @@ int wmain(int argc, wchar_t** argv)
         CoUninitialize();
         return 0;
     }
+    if (a[0] == L"adapterpower") {
+        if (a.size() < 3 || (a[2] != L"on" && a[2] != L"off")) {
+            wprintf(L"mbuscli adapterpower <instanz-id> on|off   (braucht Administratorrechte)\n");
+            return 2;
+        }
+        CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+        HRESULT hr = drivers::SetPower(a[1], a[2] == L"on");
+        CoUninitialize();
+        if (hr == S_FALSE) wprintf(L"Der Treiber bietet den Schalter nicht an\n");
+        else if (FAILED(hr)) wprintf(L"Fehler 0x%08lX%s\n", (unsigned long)hr, hr == (HRESULT)0x80041003 ? L" (Zugriff verweigert - Administratorrechte noetig)" : L"");
+        else wprintf(L"gesetzt\n");
+        return hr == S_OK ? 0 : 1;
+    }
     if (a[0] == L"adapters" || a[0] == L"driversearch") {
         auto list = drivers::Scan();
         if (list.empty()) wprintf(L"keine Seriell-Adapter gefunden\n");
         bool search = a[0] == L"driversearch";
-        if (search) CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+        CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+        ULONGLONG t0 = GetTickCount64();
+        HRESULT phr = drivers::ReadPower(list);
+        wprintf(L"Energiesparen gelesen in %llu ms (0x%08lX)\n", GetTickCount64() - t0, (unsigned long)phr);
         for (const auto& d : list) {
-            wprintf(L"%-6s %-40s %-22s %-10s Problem %lu  Treiber %s %s\n", d.port.empty() ? L"-" : d.port.c_str(), d.name.c_str(),
-                    d.chip ? d.chip->name : L"?", d.UsbId().c_str(), d.hasProblem ? d.problem : 0, d.driverProvider.c_str(), d.driverVersion.c_str());
+            const wchar_t* pw = d.power == drivers::Adapter::Power::On ? L"an" : d.power == drivers::Adapter::Power::Off ? L"aus" : L"-";
+            wprintf(L"%-6s %-40s %-22s %-10s Problem %lu  Treiber %s %s  Energiesparen %s\n", d.port.empty() ? L"-" : d.port.c_str(), d.name.c_str(),
+                    d.chip ? d.chip->name : L"?", d.UsbId().c_str(), d.hasProblem ? d.problem : 0, d.driverProvider.c_str(), d.driverVersion.c_str(), pw);
+            wprintf(L"         %s\n", d.instanceId.c_str());
             for (const auto& h : d.hardwareIds) wprintf(L"         %s\n", h.c_str());
             if (search && d.IsUsb()) {
                 auto r = drivers::SearchDriver(d.MatchIds());
@@ -455,7 +515,7 @@ int wmain(int argc, wchar_t** argv)
                 else wprintf(L"       Suche fehlgeschlagen: 0x%08lX\n", (unsigned long)r.hr);
             }
         }
-        if (search) CoUninitialize();
+        CoUninitialize();
         return 0;
     }
     if (a[0] == L"ports") {
