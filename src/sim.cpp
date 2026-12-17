@@ -3,9 +3,11 @@
 // Ein gedachter Strang mit sechs Zaehlern, damit sich die Oberflaeche ohne Pegelwandler ausprobieren
 // laesst. Der Zustand (Adressen, IDs, Baudraten, Zaehlerstaende) gilt fuer die ganze Programmsitzung.
 // Antworten mehrerer Zaehler werden wie auf dem echten Bus bitweise UND-verknuepft (Kollision).
+// Fuer die Fehlersuche lassen sich typische Fehlerbilder nachstellen (SetSimulatorFault).
 #include "port.h"
 #include "mbus.h"
 #include <algorithm>
+#include <atomic>
 #include <ctime>
 #include <deque>
 #include <mutex>
@@ -33,6 +35,22 @@ struct Device {
 
 std::mutex g_mx;
 std::vector<Device> g_dev;
+std::atomic<int> g_fault{ 0 };
+uint32_t g_rng = 12345;                         // eigener Zufall: im Selbsttest wiederholbar (unter g_mx)
+
+int Rnd(int n)
+{
+    g_rng = g_rng * 1103515245u + 12345u;
+    return (int)((g_rng >> 8) % (uint32_t)n);
+}
+
+SimFault Fault() { return (SimFault)g_fault.load(); }
+
+// Geraete in g_dev: 0..3 = Primaeradressen 1..4, 4 und 5 = zwei neue Zaehler an Adresse 0
+bool Present(const Device& d)
+{
+    return Fault() != SimFault::Single || &d == &g_dev[1];
+}
 
 void SetId(Device& d, uint32_t bcd)
 {
@@ -246,14 +264,33 @@ public:
     bool Write(const uint8_t* p, size_t n, std::wstring&) override
     {
         if (echo_) rx_.insert(rx_.end(), p, p + n);
+        if (Fault() == SimFault::Short) return true;              // Bus zusammengebrochen: niemand hoert zu
         in_.insert(in_.end(), p, p + n);
         Process();
         return true;
     }
     int Read(uint8_t* p, size_t n, DWORD timeoutMs) override
     {
-        if (rx_.empty()) {
+        const SimFault f = Fault();
+        DWORD now = GetTickCount();
+        if (f == SimFault::Short) {                               // Dauerpegel 0: Nullbytes mit Rahmenfehler
             Sleep(std::min<DWORD>(timeoutMs, 10));
+            size_t k = std::min<size_t>(n, 8);
+            std::fill(p, p + k, (uint8_t)0);
+            flags_ |= CE_FRAME | CE_BREAK;
+            return (int)k;
+        }
+        if (f == SimFault::Noise && now >= nextNoise_) {          // Stoerimpuls: ein bis drei Zufallszeichen
+            std::lock_guard<std::mutex> l(g_mx);
+            int k = 1 + Rnd(3);
+            for (int i = 0; i < k; ++i) rx_.push_back((uint8_t)Rnd(256));
+            flags_ |= Rnd(2) ? CE_FRAME : CE_RXPARITY;
+            if (rxAt_ < now) rxAt_ = now;
+            nextNoise_ = now + 150 + Rnd(700);
+        }
+        if (rx_.empty() || now < rxAt_) {
+            DWORD wait = rx_.empty() ? 10 : std::min<DWORD>(10, rxAt_ - now);
+            Sleep(std::min<DWORD>(timeoutMs, std::max<DWORD>(wait, 1)));
             return 0;
         }
         size_t k = std::min(n, rx_.size());
@@ -261,14 +298,19 @@ public:
         rx_.erase(rx_.begin(), rx_.begin() + k);
         return (int)k;
     }
-    void Purge() override { rx_.clear(); }
+    void Purge() override
+    {
+        rx_.clear();
+        flags_ = 0;
+    }
+    DWORD TakeErrorFlags() override { return std::exchange(flags_, 0); }
     void SetLines(bool, bool) override {}
     int Baud() const override { return baud_; }
-    DWORD FastTimeout() const override { return 40; }
+    DWORD FastTimeout() const override { return Fault() == SimFault::Slow ? 400 : 40; }
 
 private:
     bool open_ = false;
-    void Answer(const std::vector<Bytes>& replies)
+    void Answer(const std::vector<Bytes>& replies, DWORD delayMs = 0)
     {
         if (replies.empty()) return;
         size_t len = 0;
@@ -276,7 +318,16 @@ private:
         Bytes out(len, 0xFF);                                     // Ruhepegel = 1, gesendete 0 gewinnt
         for (const Bytes& r : replies)
             for (size_t i = 0; i < r.size(); ++i) out[i] &= r[i];
-        Sleep(5);
+        // Stoerungen: einzelne Bits kippen (Pruefsumme falsch), der Empfaenger meldet Paritaets-/Rahmenfehler
+        const SimFault f = Fault();
+        int chance = 0;
+        if (f == SimFault::Noise) chance = 15;
+        else if (f == SimFault::LongLine && baud_ >= 4800) chance = baud_ >= 19200 ? 80 : baud_ >= 9600 ? 45 : 25;
+        if (chance && Rnd(100) < chance) {
+            out[Rnd((int)out.size())] ^= (uint8_t)(1 << Rnd(8));
+            flags_ |= Rnd(3) ? CE_RXPARITY : CE_FRAME;
+        }
+        rxAt_ = GetTickCount() + 5 + delayMs;
         rx_.insert(rx_.end(), out.begin(), out.end());
     }
 
@@ -303,7 +354,7 @@ private:
     {
         std::vector<Device*> v;
         for (Device& d : g_dev) {
-            if (d.baud != baud_) continue;
+            if (d.baud != baud_ || !Present(d)) continue;
             if (a == mbus::ADDR_NETWORK ? d.selected : (a >= 254 || d.primary == a)) v.push_back(&d);
         }
         return v;
@@ -312,6 +363,7 @@ private:
     void Handle(const mbus::Frame& f)
     {
         std::vector<Bytes> replies;
+        DWORD delay = 0;
         const Bytes ack{ mbus::ACK };
         bool reply = f.a != mbus::ADDR_BROADCAST;
         if (f.type == mbus::FrameType::Short) {
@@ -327,12 +379,23 @@ private:
             } else if (c == 0x4B || c == 0x4A) {                  // REQ_UD2 / REQ_UD1
                 bool fcb = (f.c & 0x20) != 0;
                 for (Device* d : devs) {
+                    if (Fault() == SimFault::Loose && d == &g_dev[3]) {   // Wackelkontakt: oft keine oder halbe Antwort
+                        int r = Rnd(100);
+                        if (r < 30) continue;
+                        if (r < 40) {
+                            Bytes half = Response(*d);
+                            half.resize(half.size() / 2);
+                            replies.push_back(half);
+                            continue;
+                        }
+                    }
                     if (d->kind == 3) {
                         if (d->lastFcb < 0) d->tele = 0;
                         else if ((int)fcb != d->lastFcb) d->tele = (d->tele + 1) % 2;
                     }
                     d->lastFcb = fcb;
                     replies.push_back(Response(*d));
+                    if (Fault() == SimFault::Slow && d == &g_dev[1]) delay = 250;
                 }
             }
         } else if (f.type == mbus::FrameType::Long || f.type == mbus::FrameType::Control) {
@@ -340,7 +403,7 @@ private:
             if (f.ci == mbus::CI_SELECT && f.a == mbus::ADDR_NETWORK) {
                 if (f.data.size() < 8) return;
                 for (Device& d : g_dev) {
-                    if (d.baud != baud_) continue;
+                    if (d.baud != baud_ || !Present(d)) continue;
                     d.selected = Matches(d, f.data.data());
                     if (d.selected) replies.push_back(ack);
                 }
@@ -362,17 +425,35 @@ private:
                 }
             }
         }
-        if (reply) Answer(replies);
+        if (reply) Answer(replies, delay);
     }
 
     int baud_ = 2400;
     Parity parity_ = Parity::Even;
     bool echo_ = false;
     std::deque<uint8_t> in_, rx_;
+    DWORD rxAt_ = 0, nextNoise_ = 0, flags_ = 0;
 };
 
 } // namespace
 
 std::unique_ptr<Port> CreateSimulator() { return std::make_unique<Simulator>(); }
+
+void SetSimulatorFault(SimFault f)
+{
+    std::lock_guard<std::mutex> l(g_mx);
+    InitBus();
+    // Baudraten des alten Fehlerbilds zuruecknehmen (nur, wenn sie inzwischen niemand umgestellt hat)
+    const SimFault old = Fault();
+    if (old == SimFault::LongLine && g_dev[0].baud == 9600) g_dev[0].baud = 2400;
+    if (old == SimFault::WrongBaud && g_dev[2].baud == 300) g_dev[2].baud = 2400;
+    if (f == SimFault::LongLine && g_dev[0].baud == 2400) g_dev[0].baud = 9600;
+    if (f == SimFault::WrongBaud && g_dev[2].baud == 2400) g_dev[2].baud = 300;
+    for (Device& d : g_dev) d.selected = false;
+    g_rng = 12345;
+    g_fault = (int)f;
+}
+
+SimFault SimulatorFault() { return Fault(); }
 
 } // namespace port

@@ -9,6 +9,11 @@
 //   mbuscli wudrivers                        alle Treiber, die Windows Update diesem PC anbietet
 //   mbuscli read  <port> <baud> <adresse>    Zaehler auslesen (port SIM = Simulator)
 //   mbuscli scan  <port> <baud> [sek]        Bus durchsuchen (primaer oder sekundaer)
+//   mbuscli diag  <port> <baud> <adresse>    Assistent "Zaehler wird nicht gefunden"
+//   mbuscli line  <port> <sekunden>          Leitungstest: lauschen, ohne zu senden
+//   mbuscli quality <port> <baud> <adresse> [anzahl] [vergleich]   Verbindungstest
+//   mbuscli bauds <port>                     welche Baudraten am Bus antworten
+//   Simulator-Fehlerbild fuer diag/line/quality/bauds: --fault <0..7>
 #include <windows.h>
 #include <fcntl.h>
 #include <io.h>
@@ -20,6 +25,7 @@
 #include "../src/master.h"
 #include "../src/meters.h"
 #include "../src/drivers.h"
+#include "../src/diag.h"
 
 using namespace mbus;
 
@@ -452,6 +458,111 @@ int SelfTest()
         Check(s.m->ReadAll(Prim(1), true, true, ts) == Result::Cancelled, L"Abbrechen wird beachtet");
     }
 
+    // ---- Fehlersuche (Simulator mit nachgestellten Fehlerbildern)
+    {
+        using port::SimFault;
+        std::vector<diag::Finding> f;
+        auto add = [&f](const diag::Finding& x) { f.push_back(x); };
+        auto has = [&f](diag::Fix fix) {
+            for (const auto& x : f)
+                if (x.fix == fix) return &x;
+            return (const diag::Finding*)nullptr;
+        };
+        Session s(L"SIM", 2400, 1);
+        port::SetSimulatorFault(SimFault::None);
+        diag::LineStats ls;
+        Check(diag::LineTest(*s.m, 600, ls, nullptr) == Result::Ok && diag::Judge(ls) == diag::LineVerdict::Quiet, L"Leitungstest: ruhig");
+        port::SetSimulatorFault(SimFault::Noise);
+        bool noisy = diag::LineTest(*s.m, 2500, ls, nullptr) == Result::Ok && diag::Judge(ls) == diag::LineVerdict::Noise && ls.bytes > 0;
+        Check(noisy, L"Leitungstest: Störimpulse erkannt (" + std::to_wstring(ls.bytes) + L" Zeichen)");
+        port::SetSimulatorFault(SimFault::Short);
+        Check(diag::LineTest(*s.m, 600, ls, nullptr) == Result::Ok && diag::Judge(ls) == diag::LineVerdict::Short, L"Leitungstest: Kurzschluss erkannt");
+        Check(diag::Assistant(*s.m, Prim(1), 2400, add, nullptr) == Result::Ok && f.size() == 2 && f.back().level == diag::Level::Error,
+              L"Assistent: Kurzschluss beendet die Prüfung");
+
+        port::SetSimulatorFault(SimFault::None);
+        diag::Quality q;
+        Check(diag::QualityTest(*s.m, Prim(1), 20, q, nullptr) == Result::Ok && q.ok == 20 && q.replyN == 20 &&
+                  diag::QualityFinding(Prim(1), q, true).level == diag::Level::Ok,
+              L"Verbindungstest Zähler 1: 20 von 20 fehlerfrei");
+        s.m->ResetCounters(2400);
+        std::vector<Telegram> ts;
+        s.m->ReadAll(Prim(1), true, true, ts);
+        Check(s.m->GetCounters().attempts == 2 && s.m->GetCounters().ok == 2 && s.m->GetCounters().replyN == 2, L"Statistik zählt jeden Versuch");
+
+        port::SetSimulatorFault(SimFault::Loose);
+        bool loose = diag::QualityTest(*s.m, Prim(4), 40, q, nullptr) == Result::Ok && q.ok > 10 && q.ok < 40 && q.fault[(int)Fault::NoReply] > 0 &&
+                     diag::QualityFinding(Prim(4), q, true).level == diag::Level::Warn;
+        Check(loose, L"Wackelkontakt an Zähler 4: " + std::to_wstring(q.ok) + L" von 40 fehlerfrei");
+
+        port::SetSimulatorFault(SimFault::Slow);
+        Check(diag::QualityTest(*s.m, Prim(2), 4, q, nullptr) == Result::Ok && q.ok == 4 && q.replyMin >= 200 &&
+                  diag::QualityFinding(Prim(2), q, true).result.find(L"langsam") != std::wstring::npos,
+              L"Langsamer Zähler 2 erkannt");
+
+        port::SetSimulatorFault(SimFault::WrongBaud);
+        f.clear();
+        Check(diag::Assistant(*s.m, Prim(3), 2400, add, nullptr) == Result::Ok && has(diag::Fix::MeterBaud) && has(diag::Fix::MeterBaud)->from == 300 &&
+                  has(diag::Fix::MeterBaud)->baud == 2400 && s.m->Baud() == 2400,
+              L"Assistent: Zähler 3 antwortet mit 300 statt 2400 Baud");
+        std::vector<diag::BaudSeen> seen;
+        Check(diag::BaudPresence(*s.m, seen, nullptr) == Result::Ok && seen.size() == 8 && s.m->Baud() == 2400, L"Baudraten am Bus: alle 8 geprüft");
+        int answered = 0;
+        bool at300 = false, at2400 = false;
+        for (auto& b : seen)
+            if (b.answered) ++answered, at300 |= b.baud == 300, at2400 |= b.baud == 2400;
+        diag::Finding pf = diag::PresenceFinding(seen, 2400, true);
+        Check(answered == 2 && at300 && at2400 && pf.level == diag::Level::Warn && pf.fix == diag::Fix::ScanPrimary && pf.baud == 300,
+              L"Baudraten am Bus: 2400 und 300 Baud");
+        s.m->SetBaud(300);
+        Check(s.m->ChangeBaud(Prim(3), 2400) == Result::Ok, L"Abhilfe: Zähler 3 auf 2400 Baud");
+        port::SetSimulatorFault(SimFault::None);
+
+        f.clear();
+        Check(diag::Assistant(*s.m, Prim(1), 2400, add, nullptr) == Result::Ok && f.back().level == diag::Level::Ok && has(diag::Fix::UseAddress) &&
+                  has(diag::Fix::UseAddress)->text == L"10203040 JBX 01 04",
+              L"Assistent: Zähler 1 in Ordnung, Sekundäradresse 10203040 JBX 01 04");
+        f.clear();
+        Check(diag::Assistant(*s.m, Prim(9), 2400, add, nullptr) == Result::Ok && has(diag::Fix::ScanPrimary) && f.back().level != diag::Level::Ok,
+              L"Assistent: Adresse 9 frei, mehrere Geräte am Bus");
+
+        port::SetSimulatorFault(SimFault::Single);
+        f.clear();
+        Check(diag::Assistant(*s.m, Prim(1), 2400, add, nullptr) == Result::Ok && has(diag::Fix::PrimaryAddr) && has(diag::Fix::PrimaryAddr)->from == 2 &&
+                  has(diag::Fix::PrimaryAddr)->value == 1,
+              L"Assistent: einzelner Zähler hat Adresse 2 statt 1");
+        port::SetSimulatorFault(SimFault::None);
+
+        // doppelte Primaeradresse 1: der fruehere Zaehler 12345601 (jetzt 87654321, Adresse 7) bekommt Adresse 1
+        Check(s.m->Address(Sec(L"87654321")) == Result::Ok && s.m->SndUd(253, CI_DATA_SEND, CmdSetPrimary(1)) == Result::Ok, L"Zweiter Zähler an Adresse 1");
+        f.clear();
+        Check(diag::Assistant(*s.m, Prim(1), 2400, add, nullptr) == Result::Ok && f.back().level == diag::Level::Error &&
+                  f.back().fix == diag::Fix::ScanSecondary && f.back().result.find(L"Mehrere Geräte") != std::wstring::npos,
+              L"Assistent: doppelte Primäradresse 1 erkannt");
+        Check(s.m->Address(Sec(L"87654321")) == Result::Ok && s.m->SndUd(253, CI_DATA_SEND, CmdSetPrimary(7)) == Result::Ok, L"Zweiter Zähler zurück an 7");
+
+        f.clear();
+        Check(diag::Assistant(*s.m, Sec(L"10203040 REL 01 04"), 2400, add, nullptr) == Result::Ok && has(diag::Fix::UseAddress) &&
+                  has(diag::Fix::UseAddress)->text == L"10203040 JBX 01 04" && f.back().level == diag::Level::Error,
+              L"Assistent: Sekundäradresse mit falschem Hersteller");
+        f.clear();
+        Check(diag::Assistant(*s.m, Sec(L"99999999"), 2400, add, nullptr) == Result::Ok && has(diag::Fix::ScanSecondary), L"Assistent: unbekannte Kennnummer");
+    }
+    {
+        // lange Leitung: Zaehler 1 steht auf 9600 Baud und antwortet dort oft gestoert
+        port::SetSimulatorFault(port::SimFault::LongLine);
+        Session s(L"SIM", 9600, 3);
+        std::vector<diag::Finding> f;
+        Result r = diag::QualityCompare(*s.m, Prim(1), 30, [&f](const diag::Finding& x) { f.push_back(x); }, nullptr);
+        bool rec = r == Result::Ok && !f.empty() && f.back().fix == diag::Fix::MeterBaud && f.back().baud == 2400 && f.back().from == 9600 &&
+                   f.back().result.find(L"klappte nicht") == std::wstring::npos;
+        Check(rec, L"Baudraten-Vergleich empfiehlt 2400 Baud: " + (f.empty() ? L"-" : f.back().result));
+        Check(s.m->Baud() == 9600 && s.m->SndNke(1) == Result::Ok, L"Zähler 1 steht nach dem Vergleich wieder auf 9600 Baud");
+        port::SetSimulatorFault(port::SimFault::None);
+        Session s2(L"SIM", 2400, 1);
+        Check(s2.m->SndNke(1) == Result::Ok, L"Fehlerbild aus: Zähler 1 wieder auf 2400 Baud");
+    }
+
     wprintf(L"\n%d bestanden, %d fehlgeschlagen\n", g_pass, g_fail);
     return g_fail ? 1 : 0;
 }
@@ -467,10 +578,67 @@ int wmain(int argc, wchar_t** argv)
         a.erase(a.begin());
     }
     if (a.empty()) {
-        wprintf(L"mbuscli selftest | decode <hex> | ports | read <port> <baud> <adresse> | scan <port> <baud> [sek]\n");
+        wprintf(L"mbuscli selftest | decode <hex> | ports | read <port> <baud> <adresse> | scan <port> <baud> [sek]\n"
+                L"        diag <port> <baud> <adresse> | line <port> [s] | quality <port> <baud> <adresse> [n] [vergleich] | bauds <port>\n"
+                L"        Simulator-Fehlerbild: --fault 0..7\n");
         return 2;
     }
     if (a[0] == L"selftest") return SelfTest();
+    // Simulator-Fehlerbild fuer die Diagnosebefehle
+    for (size_t i = 0; i + 1 < a.size(); ++i)
+        if (a[i] == L"--fault") {
+            port::SetSimulatorFault((port::SimFault)std::clamp(_wtoi(a[i + 1].c_str()), 0, (int)port::SimFault::Count - 1));
+            a.erase(a.begin() + i, a.begin() + i + 2);
+            break;
+        }
+    auto print = [](const diag::Finding& f) {
+        wprintf(L"[%s] %s: %s\n", diag::LevelText(f.level, true), f.check.c_str(), f.result.c_str());
+        if (g_verbose && !f.detail.empty()) wprintf(L"        %s\n", f.detail.c_str());
+        std::wstring fx = diag::FixText(f, true);
+        if (!fx.empty()) wprintf(L"        Abhilfe: %s\n", fx.c_str());
+    };
+    if (a[0] == L"line" && a.size() >= 2) {
+        Session s(a[1], 2400);
+        if (!s.ok) return 1;
+        diag::LineStats st;
+        Result r = diag::LineTest(*s.m, (DWORD)(std::max(1, a.size() > 2 ? _wtoi(a[2].c_str()) : 5) * 1000), st, nullptr);
+        for (auto& l : s.log) wprintf(L"  %s\n", l.c_str());
+        print(diag::LineFinding(st, true));
+        return r == Result::Ok ? 0 : 1;
+    }
+    if (a[0] == L"bauds" && a.size() >= 2) {
+        Session s(a[1], 2400, 0);
+        if (!s.ok) return 1;
+        std::vector<diag::BaudSeen> seen;
+        Result r = diag::BaudPresence(*s.m, seen, nullptr);
+        print(diag::PresenceFinding(seen, 2400, true));
+        return r == Result::Ok ? 0 : 1;
+    }
+    if ((a[0] == L"diag" || a[0] == L"quality") && a.size() >= 4) {
+        Session s(a[1], _wtoi(a[2].c_str()), 1);
+        if (!s.ok) return 1;
+        Target t;
+        std::wstring err;
+        if (!ParseTarget(a[3], t, err, true)) {
+            wprintf(L"%s\n", err.c_str());
+            return 2;
+        }
+        Result r;
+        if (a[0] == L"diag") {
+            r = diag::Assistant(*s.m, t, _wtoi(a[2].c_str()), print, nullptr);
+        } else {
+            const int n = a.size() > 4 ? std::max(1, _wtoi(a[4].c_str())) : 20;
+            if (a.size() > 5) {
+                r = diag::QualityCompare(*s.m, t, n, print, nullptr);
+            } else {
+                diag::Quality q;
+                r = diag::QualityTest(*s.m, t, n, q, nullptr);
+                print(diag::QualityFinding(t, q, true));
+            }
+        }
+        wprintf(L"Ergebnis: %s\n", ResultText(r, true));
+        return r == Result::Ok ? 0 : 1;
+    }
     if (a[0] == L"wudrivers") {
         CoInitializeEx(nullptr, COINIT_MULTITHREADED);
         HRESULT hr = S_OK;

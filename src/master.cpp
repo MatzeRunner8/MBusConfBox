@@ -68,6 +68,31 @@ const wchar_t* ResultText(Result r, bool de)
     return L"?";
 }
 
+const wchar_t* FaultText(Fault f, bool de)
+{
+    switch (f) {
+    case Fault::None: return de ? L"in Ordnung" : L"OK";
+    case Fault::NoReply: return de ? L"keine Antwort" : L"no reply";
+    case Fault::Uart: return de ? L"Paritäts- oder Rahmenfehler" : L"parity or framing error";
+    case Fault::Checksum: return de ? L"Prüfsumme falsch" : L"checksum wrong";
+    case Fault::Garbled: return de ? L"verstümmelt" : L"garbled";
+    case Fault::Incomplete: return de ? L"unvollständig" : L"incomplete";
+    case Fault::Extra: return de ? L"mehrere Antworten" : L"several replies";
+    case Fault::Unexpected: return de ? L"unerwartete Antwort" : L"unexpected reply";
+    }
+    return L"?";
+}
+
+namespace {
+double MsSince(const LARGE_INTEGER& t0)
+{
+    LARGE_INTEGER now, f;
+    QueryPerformanceCounter(&now);
+    QueryPerformanceFrequency(&f);
+    return (double)(now.QuadPart - t0.QuadPart) * 1000.0 / (double)f.QuadPart;
+}
+} // namespace
+
 std::wstring Target::Text() const
 {
     return secondary ? sec.Text() : std::to_wstring(primary);
@@ -247,7 +272,8 @@ Result Master::ReceiveOnce(const Bytes& tx, Frame& rx)
     }
     Bytes buf;
     uint8_t tmp[512];
-    bool echoChecked = false;
+    bool echoChecked = false, gotReply = false;
+    LARGE_INTEGER echoEnd{};
     DWORD start = GetTickCount(), lastByte = 0;
     for (;;) {
         if (Cancelled()) return Result::Cancelled;
@@ -271,6 +297,7 @@ Result Master::ReceiveOnce(const Bytes& tx, Frame& rx)
                 if (buf.size() < tx.size()) continue;
                 buf.erase(buf.begin(), buf.begin() + tx.size());
                 echoChecked = true;
+                QueryPerformanceCounter(&echoEnd);
                 if (!echoSeen_) {
                     Log(LogKind::Info, TR("Echo des Pegelwandlers erkannt und ausgeblendet", "Echo from the level converter detected and suppressed"));
                     echoSeen_ = true;
@@ -279,6 +306,13 @@ Result Master::ReceiveOnce(const Bytes& tx, Frame& rx)
                 if (buf.empty()) continue;
             }
             echoChecked = true;
+        }
+        if (!gotReply && !buf.empty()) {
+            // Antwortzeit: ab dem Ende des eigenen Telegramms (Echo oder geschaetzte Sendedauer) bis zum ersten Zeichen
+            gotReply = true;
+            const double byteMs = 11000.0 / baud;
+            double ms = echoEnd.QuadPart ? MsSince(echoEnd) - byteMs : MsSince(txStart_) - (port_.FastTimeout() ? 0 : (tx.size() + 1) * byteMs);
+            last_.replyMs = std::max(0.0, ms);
         }
         size_t used = 0;
         std::wstring err;
@@ -300,9 +334,12 @@ Result Master::ReceiveOnce(const Bytes& tx, Frame& rx)
                     buf.insert(buf.end(), tmp, tmp + n3);
                 }
                 Log(LogKind::Rx, HexString(buf) + TR("   (weitere Zeichen nach dem Telegramm)", "   (extra characters after the frame)"));
+                last_.fault = Fault::Extra;
+                last_.uart = port_.TakeErrorFlags();
                 return Result::Collision;
             }
-            std::wstring pe = port_.TakeErrors(opt_.de);
+            const DWORD fl = port_.TakeErrorFlags();
+            std::wstring pe = port::Port::ErrorText(fl, opt_.de);
             std::wstring what;
             if (rx.type == FrameType::Ack) what = TR("Bestätigung", "acknowledge");
             else if (rx.type == FrameType::Long) what = Fmt(TR("Antwort, %u Byte", "response, %u bytes"), (unsigned)rx.raw.size());
@@ -310,6 +347,8 @@ Result Master::ReceiveOnce(const Bytes& tx, Frame& rx)
             Log(LogKind::Rx, HexString(rx.raw) + L"   (" + what + L")");
             if (!pe.empty()) {
                 Log(LogKind::Warn, pe);
+                last_.fault = Fault::Uart;
+                last_.uart = fl;
                 return Result::Invalid;
             }
             return Result::Ok;
@@ -324,13 +363,23 @@ Result Master::ReceiveOnce(const Bytes& tx, Frame& rx)
                             : err == L"stop" ? TR("Stoppzeichen fehlt", "stop character missing")
                             : err == L"header" ? TR("Kopf ungültig", "header invalid")
                             : TR("kein gültiges Startzeichen", "no valid start character");
+        const DWORD fl = port_.TakeErrorFlags();
+        if (fl) reason += L", " + port::Port::ErrorText(fl, opt_.de);
         Log(LogKind::Rx, HexString(buf) + L"   (" + reason + L")");
-        port_.TakeErrors(opt_.de);
+        last_.fault = fl ? Fault::Uart : err == L"checksum" ? Fault::Checksum : Fault::Garbled;
+        last_.uart = fl;
         return Result::Invalid;
     }
-    if (buf.empty()) return Result::NoReply;
-    Log(LogKind::Rx, HexString(buf) + TR("   (unvollständig)", "   (incomplete)"));
-    port_.TakeErrors(opt_.de);
+    const DWORD fl = port_.TakeErrorFlags();
+    last_.uart = fl;
+    if (buf.empty()) {
+        last_.fault = Fault::NoReply;
+        return Result::NoReply;
+    }
+    std::wstring why = TR("unvollständig", "incomplete");
+    if (fl) why += L", " + port::Port::ErrorText(fl, opt_.de);
+    Log(LogKind::Rx, HexString(buf) + L"   (" + why + L")");
+    last_.fault = fl ? Fault::Uart : Fault::Incomplete;
     return Result::Invalid;
 }
 
@@ -341,10 +390,13 @@ Result Master::Exchange(const Bytes& tx, bool expectReply, Frame& rx, int retrie
     for (int attempt = 0; attempt <= retries; ++attempt) {
         if (Cancelled()) return Result::Cancelled;
         port_.Purge();
-        port_.TakeErrors(opt_.de);
+        port_.TakeErrorFlags();
+        last_ = {};
+        lastCounted_ = false;
         Log(LogKind::Tx, HexString(tx) + L"   (" + (what ? std::wstring(what) : Describe(tx)) +
                              (attempt ? Fmt(TR(", Wiederholung %d", ", retry %d"), attempt) : L"") + L")");
         std::wstring err;
+        QueryPerformanceCounter(&txStart_);
         if (!port_.Write(tx.data(), tx.size(), err)) {
             Log(LogKind::Error, TR("Senden fehlgeschlagen: ", "Sending failed: ") + err);
             return Result::PortError;
@@ -354,6 +406,18 @@ Result Master::Exchange(const Bytes& tx, bool expectReply, Frame& rx, int retrie
             return Result::Ok;
         }
         last = ReceiveOnce(tx, rx);
+        if (last != Result::Cancelled && last != Result::PortError && (ctrBaud_ == 0 || ctrBaud_ == opt_.baud)) {
+            lastCounted_ = true;
+            ++ctr_.attempts;
+            if (last == Result::Ok) {
+                ++ctr_.ok;
+                if (last_.replyMs >= 0) {
+                    ++ctr_.replyN;
+                    ctr_.replySum += last_.replyMs;
+                    ctr_.replyMax = std::max(ctr_.replyMax, last_.replyMs);
+                }
+            }
+        }
         if (last == Result::Ok || last == Result::Cancelled || last == Result::PortError) return last;
         Log(LogKind::Warn, ResultText(last, opt_.de));
     }
@@ -365,7 +429,10 @@ Result Master::SndNke(uint8_t a, int retries)
     Frame f;
     Result r = Exchange(MakeShort(C_SND_NKE, a), a != ADDR_BROADCAST, f, retries, nullptr);
     if (r != Result::Ok || a == ADDR_BROADCAST) return r;
-    if (f.type != FrameType::Ack) return Result::Invalid;
+    if (f.type != FrameType::Ack) {
+        Unexpected();
+        return Result::Invalid;
+    }
     fcb_[a] = true;
     return r;
 }
@@ -377,6 +444,7 @@ Result Master::ReqUd2(uint8_t a, Frame& rsp, int retries)
     if (r != Result::Ok) return r;
     if (rsp.type != FrameType::Long || (rsp.c & 0xCF) != C_RSP_UD) {
         Log(LogKind::Warn, TR("Unerwartete Antwort auf REQ_UD2", "Unexpected reply to REQ_UD2"));
+        Unexpected();
         return Result::Invalid;
     }
     fcb_[a] = !fcb_[a];
@@ -391,6 +459,7 @@ Result Master::SendAck(uint8_t a, uint8_t ci, const Bytes& data, int retries)
     if (r != Result::Ok || a == ADDR_BROADCAST) return r;
     if (f.type != FrameType::Ack) {
         Log(LogKind::Warn, TR("Statt der Bestätigung (E5) kam ein anderes Telegramm", "Received another frame instead of the acknowledge (E5)"));
+        Unexpected();
         return Result::Invalid;
     }
     fcb_[a] = !fcb_[a];
@@ -404,7 +473,10 @@ Result Master::Select(const SecondaryAddress& s, int retries)
     Frame f;
     Result r = Exchange(MakeLong(C_SND_UD, ADDR_NETWORK, CI_SELECT, s.Encode()), true, f, retries, nullptr);
     if (r != Result::Ok) return r;
-    if (f.type != FrameType::Ack) return Result::Invalid;
+    if (f.type != FrameType::Ack) {
+        Unexpected();
+        return Result::Invalid;
+    }
     fcb_[ADDR_NETWORK] = true;
     return r;
 }
@@ -455,6 +527,25 @@ Result Master::ChangeBaud(const Target& t, int newBaud)
     Log(LogKind::Info, Fmt(TR("Schnittstelle auf %d Baud umgestellt – prüfe die Verbindung …", "Port switched to %d baud – checking the connection …"), newBaud));
     if (Addr(t) == ADDR_BROADCAST) return Result::Ok;
     return t.secondary ? Select(t.sec) : SndNke(t.primary);
+}
+
+void Master::Unexpected()
+{
+    last_.fault = Fault::Unexpected;
+    if (lastCounted_ && ctr_.ok > 0) {
+        --ctr_.ok;
+        if (last_.replyMs >= 0 && ctr_.replyN > 0) {
+            --ctr_.replyN;
+            ctr_.replySum -= last_.replyMs;
+        }
+    }
+}
+
+int Master::Listen(uint8_t* buf, size_t n, DWORD timeoutMs, DWORD& uartFlags)
+{
+    int k = port_.Read(buf, n, timeoutMs);
+    uartFlags |= port_.TakeErrorFlags();
+    return k;
 }
 
 bool Master::SetBaud(int baud)

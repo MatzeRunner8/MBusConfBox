@@ -14,6 +14,7 @@
 #include <memory>
 #include <string>
 #include <vector>
+#include "diag.h"
 #include "drivers.h"
 #include "master.h"
 #include "meters.h"
@@ -27,7 +28,7 @@ using mbus::Result;
 
 namespace {
 
-enum Page { PgRead, PgScan, PgMeters, PgIdent, PgCmd, PgRecord, PgRaw, PgDrivers, PgCount };
+enum Page { PgRead, PgScan, PgMeters, PgIdent, PgCmd, PgRecord, PgRaw, PgDrivers, PgDiag, PgCount };
 
 enum : int {
     ID_PORT = 100, ID_REFRESH, ID_BAUD, ID_ADDR, ID_READ, ID_CANCEL, ID_OPTO, ID_MDK, ID_RETRIES, ID_EXTRA, ID_NAV, ID_LOG, ID_STATUS,
@@ -41,18 +42,22 @@ enum : int {
     ID_MT_LIST = 1000, ID_MT_NAME, ID_MT_LOC, ID_MT_ADDR, ID_MT_BAUD, ID_MT_ADD, ID_MT_CHANGE, ID_MT_REMOVE, ID_MT_UP, ID_MT_DOWN, ID_MT_FROMTOP,
     ID_MT_READALL, ID_MT_READSEL, ID_MT_CSV, ID_MT_ALLREC, ID_MT_AUTOBAUD,
     ID_MT_CYCSTART = 1020, ID_MT_CYCMIN, ID_MT_CYCSEL, ID_MT_HIST, ID_MT_HISTBROWSE, ID_MT_HISTOPEN,
+    ID_DG_ASSIST = 1100, ID_DG_LINE, ID_DG_DUR, ID_DG_QUAL, ID_DG_COUNT, ID_DG_COMPARE, ID_DG_BAUDS, ID_DG_SIM, ID_DG_LIST, ID_DG_DETAIL, ID_DG_FIX,
+    ID_DG_REPORT, ID_DG_CLEAR,
 };
 enum { TIMER_DEVCHANGE = 1, TIMER_CYCLE };
 enum {
     IDM_COPY = 900, IDM_CSV, IDM_SAVELOG, IDM_CLEARLOG, IDM_EXIT, IDM_AUTOREAD, IDM_HELP, IDM_ABOUT, IDM_READ, IDM_RELEASE,
     IDM_LANG0 = 920, IDM_THEME0 = 930
 };
-enum { WM_APP_LOG = WM_APP + 1, WM_APP_READ, WM_APP_FOUND, WM_APP_PROGRESS, WM_APP_DONE, WM_APP_OPENPORT, WM_APP_DRVDONE, WM_APP_METER };
-enum { ProgScan, ProgMeters, ProgBaud };         // Art der Fortschrittsmeldung in der Statuszeile
+enum { WM_APP_LOG = WM_APP + 1, WM_APP_READ, WM_APP_FOUND, WM_APP_PROGRESS, WM_APP_DONE, WM_APP_OPENPORT, WM_APP_DRVDONE, WM_APP_METER, WM_APP_FINDING };
+enum { ProgScan, ProgMeters, ProgBaud, ProgDiag };         // Art der Fortschrittsmeldung in der Statuszeile
 
 const int kBauds[] = { 300, 600, 1200, 2400, 4800, 9600, 19200, 38400 };
 const int kExtra[] = { 0, 100, 200, 500, 1000, 2000, 5000 };
 const int kCycleMin[] = { 1, 2, 5, 10, 15, 30, 60, 120, 360, 720, 1440 };   // Abstaende fuer das zyklische Auslesen (teilen 24 h)
+const int kLineSec[] = { 5, 30, 60, 600, 3600, 28800 };                     // Dauer des Leitungstests
+const int kQualCount[] = { 10, 20, 50, 100, 200 };                           // Abfragen beim Verbindungstest
 
 struct Settings {
     std::wstring port, addr = L"254", lang = L"auto";
@@ -70,6 +75,8 @@ struct Settings {
     int cycMin = 15;
     bool cycSel = false;
     std::wstring histPath;
+    int dgDur = 1, dgCount = 1;
+    bool dgCompare = false;
     ThemeMode theme = ThemeMode::System;
     int x = INT_MIN, y = INT_MIN, w = 0, h = 0;
     bool maximized = false;
@@ -96,6 +103,8 @@ struct Ui {
     HWND rcHead, rcDifLbl, rcDif, rcSTLbl, rcStor, rcTarif, rcSub, rcVifLbl, rcVif, rcVifHex, rcValLbl, rcVal, rcPrevLbl, rcPrev, rcWrite, rcNote;
     HWND rwHead, rwUd, rwCLbl, rwC, rwCiLbl, rwCi, rwDataLbl, rwData, rwFull, rwHex, rwReply, rwSend, rwNote;
     HWND drHead, drText, drList, drScan, drInstall, drDevmgmt, drVendor, drResult, drPower;
+    HWND dgHead, dgText, dgAssist, dgAssistTxt, dgLine, dgDur, dgBauds, dgQual, dgCount, dgCompare, dgSimLbl, dgSim, dgList, dgDetail, dgFix,
+        dgReport, dgClear;
 } u;
 
 struct Job {
@@ -107,6 +116,7 @@ struct Job {
     std::function<void()> onOk;                 // im Oberflaechen-Thread nach Erfolg
     std::function<void(Result)> onDone;         // im Oberflaechen-Thread nach jedem Ende (auch Fehler, Abbruch)
     bool readAfter = false;
+    bool diag = false;                          // Pruefung der Seite "Fehlersuche": Ergebnis steht in deren Liste
     Result result = Result::Ok;
     std::wstring openError;
 };
@@ -119,12 +129,14 @@ struct MeterRow {
     std::wstring when, error;
     meters::Summary sum;
     std::vector<mbus::Telegram> tele;
+    mbus::Counters ctr;                         // Statistik aller Ablesungen dieser Sitzung (Telegramme einzeln)
 };
 struct MeterDone {                              // vom Ablese-Thread an die Oberflaeche
     int key = 0, newBaud = 0;
     Result result = Result::Ok;
     std::wstring when, error;
     std::vector<mbus::Telegram> tele;
+    mbus::Counters ctr;
 };
 
 HINSTANCE g_inst;
@@ -155,6 +167,8 @@ std::vector<MeterRow> g_meters;
 int g_meterKey = 0;
 int g_progressKind = ProgScan;
 int g_mtOk = 0, g_mtFail = 0;                   // Ergebnis der laufenden Ablesung
+std::vector<diag::Finding> g_findings;          // Seite "Fehlersuche"
+size_t g_runStart = 0;                          // erster Eintrag der laufenden Pruefung
 
 // Zyklisches Auslesen (Dauerbetrieb): liest die Zaehler in festen Abstaenden und haengt die Werte an die Verlaufsdatei
 struct Cycle {
@@ -272,6 +286,9 @@ void LoadSettings()
     if (std::find(std::begin(kCycleMin), std::end(kCycleMin), s.cycMin) == std::end(kCycleMin)) s.cycMin = 15;
     s.cycSel = IniBool(L"CycleSelectedOnly", false);
     s.histPath = IniStr(L"HistoryFile", L"");
+    s.dgDur = std::clamp(IniInt(L"DiagLineDuration", 1), 0, (int)_countof(kLineSec) - 1);
+    s.dgCount = std::clamp(IniInt(L"DiagRequests", 1), 0, (int)_countof(kQualCount) - 1);
+    s.dgCompare = IniBool(L"DiagCompareBauds", false);
     s.lang = IniStr(L"Language", L"auto");
     s.theme = ParseThemeMode(IniStr(L"Theme", L"system"));
     s.x = IniInt(L"X", INT_MIN);
@@ -319,6 +336,9 @@ void SaveSettings()
     IniSet(L"CycleMinutes", s.cycMin);
     IniSet(L"CycleSelectedOnly", s.cycSel);
     IniSet(L"HistoryFile", s.histPath);
+    IniSet(L"DiagLineDuration", s.dgDur);
+    IniSet(L"DiagRequests", s.dgCount);
+    IniSet(L"DiagCompareBauds", s.dgCompare);
     IniSet(L"Language", s.lang);
     IniSet(L"Theme", ThemeModeName(s.theme));
     if (s.x != INT_MIN) {
@@ -526,6 +546,20 @@ void FillCombos()
         return m == 60 ? std::wstring(TR("1 Stunde", "1 hour")) : Fmt(TR("%d Stunden", "%d hours"), m / 60);
     });
     refill(u.retries, 6, [](int i) { return std::to_wstring(i); });
+    refill(u.dgDur, _countof(kLineSec), [](int i) {
+        const int s = kLineSec[i];
+        return s < 60 ? Fmt(L"%d s", s) : s < 3600 ? Fmt(L"%d min", s / 60) : Fmt(TR("%d Std.", "%d h"), s / 3600);
+    });
+    refill(u.dgCount, _countof(kQualCount), [](int i) { return Fmt(TR("%d Abfragen", "%d requests"), kQualCount[i]); });
+    refill(u.dgSim, (int)port::SimFault::Count, [](int i) {
+        static const wchar_t* de[] = { L"kein Fehler", L"Störimpulse auf der Leitung", L"Kurzschluss oder Überlast", L"lange Leitung (Zähler 1 auf 9600 Baud)",
+                                       L"langsamer Zähler (Zähler 2)", L"falsche Baudrate (Zähler 3 auf 300 Baud)", L"Wackelkontakt (Zähler 4)",
+                                       L"nur ein Zähler am Bus (Adresse 2)" };
+        static const wchar_t* en[] = { L"no fault", L"interference on the line", L"short circuit or overload", L"long line (meter 1 at 9600 baud)",
+                                       L"slow meter (meter 2)", L"wrong baud rate (meter 3 at 300 baud)", L"loose contact (meter 4)",
+                                       L"only one meter on the bus (address 2)" };
+        return std::wstring(g_de ? de[i] : en[i]);
+    });
     refill(u.extra, _countof(kExtra), [](int i) { return Fmt(L"%d ms", kExtra[i]); });
     refill(u.rcDif, _countof(kDif), [](int i) { return std::wstring(g_de ? kDif[i].de : kDif[i].en); });
     refill(u.rcVif, VifCount(), [](int i) { return VifLabel(i); });
@@ -612,6 +646,7 @@ void PostProgress(int pos, int max, const std::wstring& t)
 // ----------------------------------------------------------------------- Seiten
 
 void UpdatePreview();
+void UpdateDiagSim();
 
 void ShowPage(int p)
 {
@@ -621,6 +656,7 @@ void ShowPage(int p)
     for (const Ctl& c : g_ctl)
         if (c.page >= 0) ShowWindow(c.h, c.page == p ? SW_SHOWNA : SW_HIDE);
     UpdatePreview();
+    UpdateDiagSim();
     if (ListView_GetNextItem(u.nav, -1, LVNI_SELECTED) != p) {
         ListView_SetItemState(u.nav, p, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
     }
@@ -647,7 +683,7 @@ void FillNav()
     const wchar_t* names[PgCount] = {
         TR("Auslesen", "Read"), TR("Bus durchsuchen", "Scan bus"), TR("Zählerliste", "Meter list"), TR("Adresse und Kennung", "Address and ID"),
         TR("Befehle", "Commands"), TR("Datensatz schreiben", "Write record"), TR("Eigenes Telegramm", "Own telegram"),
-        TR("Adapter und Treiber", "Adapters and drivers"),
+        TR("Adapter und Treiber", "Adapters and drivers"), TR("Fehlersuche", "Troubleshooting"),
     };
     for (int i = 0; i < PgCount; ++i) SetCell(u.nav, i, 0, names[i]);
     UpdateNavDriverMark();
@@ -739,6 +775,7 @@ void AddFoundRow(const mbus::Found& f)
 void FillAdapters();
 void FillMeters();
 void UpdateCycleUi();
+void FillFindings();
 
 void UpdateTexts()
 {
@@ -746,8 +783,10 @@ void UpdateTexts()
         if (c.text) SetWindowTextW(c.h, c.text().c_str());
     SetColumns(u.mtList, { L"Name", TR("Ort", "Location"), TR("Adresse", "Address"), L"Baud", TR("Kennnummer", "ID"), TR("Hersteller", "Manufacturer"),
                            L"Medium", TR("Größe", "Quantity"), TR("Zählerstand", "Reading"), TR("Einheit", "Unit"), TR("Stichtagswert", "Due-date value"),
-                           TR("Stichtag", "Due date"), TR("Gelesen", "Read at"), L"Status" });
+                           TR("Stichtag", "Due date"), TR("Gelesen", "Read at"), TR("Erfolg", "Success"), TR("Antwortzeit", "Reply time"), L"Status" });
     FillMeters();
+    SetColumns(u.dgList, { TR("Bewertung", "Rating"), TR("Prüfung", "Check"), TR("Ergebnis", "Result") });
+    FillFindings();
     SetColumns(u.records, { L"Nr", TR("Größe", "Quantity"), TR("Wert", "Value"), TR("Einheit", "Unit"), TR("Funktion", "Function"),
                             TR("Speicher", "Storage"), TR("Tarif", "Tariff"), TR("Untereinh.", "Subunit"), TR("Zusatz", "Extension"),
                             L"DIF | VIF", TR("Daten (hex)", "Data (hex)") });
@@ -869,6 +908,8 @@ void UpdatePreview()
 
 // ----------------------------------------------------------------------- Auftraege (laufen in eigenem Thread)
 
+void ShowFinding();
+
 void SetRunning(bool on)
 {
     for (const Ctl& c : g_ctl) {
@@ -876,16 +917,18 @@ void SetRunning(bool on)
         wchar_t cls[32];
         GetClassNameW(c.h, cls, 32);
         if (_wcsicmp(cls, WC_BUTTONW) == 0 && (GetWindowLongW(c.h, GWL_STYLE) & BS_TYPEMASK) == BS_PUSHBUTTON) {
-            if (c.h == u.copy || c.h == u.csv || c.h == u.scUse || c.h == u.mtCycStart || c.h == u.mtHistOpen) continue;
+            if (c.h == u.copy || c.h == u.csv || c.h == u.scUse || c.h == u.mtCycStart || c.h == u.mtHistOpen || c.h == u.dgReport) continue;
             EnableWindow(c.h, !on);
         }
     }
     EnableWindow(u.port, !on);
     EnableWindow(u.baud, !on);
+    EnableWindow(u.dgSim, !on);
     EnableWindow(u.cancel, on);
     HMENU m = GetMenu(g_wnd);
     EnableMenuItem(m, IDM_READ, on ? MF_GRAYED : MF_ENABLED);
     UpdateCycleUi();
+    if (!on) ShowFinding();                     // Abhilfe-Knopf nur, wenn die gewaehlte Zeile eine hat
 }
 
 DWORD WINAPI JobProc(void* p)
@@ -1808,7 +1851,7 @@ void SaveLog()
 
 // ----------------------------------------------------------------------- Zaehlerliste
 
-const int kMeterCols = 14;
+const int kMeterCols = 16;
 
 std::wstring MetersPath()
 {
@@ -1901,6 +1944,12 @@ std::wstring MeterCell(const MeterRow& r, int col)
     case 10: return ok ? r.sum.dueValue : L"";
     case 11: return ok ? r.sum.dueDate : L"";
     case 12: return r.read ? r.when : L"";
+    case 13:
+        if (!r.ctr.attempts) return L"";
+        return Fmt(L"%d %% (%d/%d)", r.ctr.ok * 100 / r.ctr.attempts, r.ctr.ok, r.ctr.attempts);
+    case 14:
+        if (!r.ctr.replyN) return L"";
+        return Fmt(TR("Ø %.0f ms, max %.0f", "avg %.0f ms, max %.0f"), r.ctr.replySum / r.ctr.replyN, r.ctr.replyMax);
     default: return MeterStatus(r);
     }
 }
@@ -2190,7 +2239,9 @@ bool StartReadMeterList(const std::vector<int>& idx, const std::wstring& title, 
             m.Log(mbus::LogKind::Info, Fmt(TR("Zähler %d von %d: %s, %d Baud", "Meter %d of %d: %s, %d baud"), i + 1, n, MeterLabel(mt).c_str(), mt.baud));
             auto d = std::make_unique<MeterDone>();
             d->key = mt.key;
+            m.ResetCounters(mt.baud);               // nur Telegramme mit der Baudrate der Liste zaehlen (nicht die Baudrate-Suche)
             d->result = meters::ReadMeter(m, mt, nke, all, autoBaud, d->tele, d->newBaud, d->error);
+            d->ctr = m.GetCounters();
             d->when = NowText();
             const Result r = d->result;
             PostMessageW(g_wnd, WM_APP_METER, 0, (LPARAM)d.release());
@@ -2225,6 +2276,11 @@ void OnMeterDone(MeterDone& d)
     r.when = d.when;
     r.tele = std::move(d.tele);
     r.sum = meters::Summarize(r.tele);
+    r.ctr.attempts += d.ctr.attempts;
+    r.ctr.ok += d.ctr.ok;
+    r.ctr.replyN += d.ctr.replyN;
+    r.ctr.replySum += d.ctr.replySum;
+    r.ctr.replyMax = std::max(r.ctr.replyMax, d.ctr.replyMax);
     bool changed = false;
     if (d.result == Result::Ok && d.newBaud && d.newBaud != r.m.baud) {
         LogUi(mbus::LogKind::Warn, Fmt(TR("%s antwortet mit %d statt %d Baud – in der Zählerliste geändert", "%s answers at %d instead of %d baud – changed in the meter list"),
@@ -2718,7 +2774,9 @@ void Help()
               "„Datensatz schreiben“ setzt z. B. Zählerstände von Impulsadaptern.\n"
               "6. Taucht der USB-Pegelwandler nicht als COM-Anschluss auf, fehlt meist der Treiber: Die Seite „Adapter und Treiber“ "
               "installiert ihn über Windows Update. Dort lässt sich auch das Energiesparen des Adapters abschalten, damit die Busspannung "
-              "eingeschaltet bleibt.\n\n"
+              "eingeschaltet bleibt.\n"
+              "7. Findet die Zentrale einen Zähler nicht oder ist die Leitung gestört, hilft die Seite „Fehlersuche“: ein Assistent, "
+              "der Schritt für Schritt die Ursache sucht, ein Leitungstest, ein Verbindungstest mit Antwortzeiten und die Baudraten am Bus.\n\n"
               "Alle gesendeten und empfangenen Telegramme stehen unten im Protokoll.",
               "How it works:\n\n"
               "1. Connect a level converter (M-Bus master) or an optical head and choose the COM port above. "
@@ -2733,7 +2791,9 @@ void Help()
               "“Write record” sets e.g. counter values of pulse adapters.\n"
               "6. If the USB level converter does not show up as a COM port, its driver is usually missing: the page “Adapters and drivers” "
               "installs it via Windows Update. There you can also turn off the adapter’s power saving so that the bus voltage "
-              "stays on.\n\n"
+              "stays on.\n"
+              "7. If the central unit does not find a meter or the line is disturbed, the page “Troubleshooting” helps: an assistant that "
+              "looks for the cause step by step, a line test, a connection test with reply times and the baud rates on the bus.\n\n"
               "All sent and received telegrams are listed in the log at the bottom."),
            MB_OK | MB_ICONINFORMATION);
 }
@@ -2742,7 +2802,8 @@ void About()
 {
     MsgBox(Fmt(TR("%s %s (Build %d)\n\nM-Bus-Zähler nach EN 13757 auslesen und einstellen: Datensätze im Klartext, Bus-Suche über "
                   "Primär- und Sekundäradressen und Baudrate, Zählerliste mit Stichtagsablesung als CSV, zyklisches Auslesen mit Verlaufsdatei, "
-                  "Adresse, Kennnummer, Medium und Baudrate ändern, eigene Telegramme.\n\n"
+                  "Adresse, Kennnummer, Medium und Baudrate ändern, eigene Telegramme, Fehlersuche (Assistent, Leitungstest, "
+                  "Verbindungsqualität, Baudraten am Bus, Diagnosebericht).\n\n"
                   "Eigene Entwicklung (Clean-Room); Abläufe und Zeitverhalten nach einer Analyse von MBConf.\n\n"
                   "Portabel: Einstellungen (MBusConfBox.ini), Zählerliste (MBusConfBox-meters.csv) und Verlauf (MBusConfBox-history.csv) "
                   "liegen neben dem Programm. "
@@ -2750,7 +2811,8 @@ void About()
                   "Internet geht nur die Treibersuche über Windows Update, und nur auf Knopfdruck.\n\n\u00A9 2026 justbox, MIT-Lizenz",
                   "%s %s (build %d)\n\nRead and configure M-Bus meters according to EN 13757: records in plain text, bus scan via "
                   "primary and secondary addresses and baud rate, meter list with due-date reading as CSV, cyclic reading with a history "
-                  "file, change address, ID, medium and baud rate, own telegrams.\n\n"
+                  "file, change address, ID, medium and baud rate, own telegrams, troubleshooting (assistant, line test, "
+                  "connection quality, baud rates on the bus, diagnosis report).\n\n"
                   "Own development (clean room); procedures and timing based on an analysis of MBConf.\n\n"
                   "Portable: settings (MBusConfBox.ini), meter list (MBusConfBox-meters.csv) and history (MBusConfBox-history.csv) "
                   "are stored next to the program. "
@@ -2758,6 +2820,431 @@ void About()
                   "driver search via Windows Update goes online, and only when you click it.\n\n\u00A9 2026 justbox, MIT license"),
                APP_NAME, APP_VERSION, APP_BUILD),
            MB_OK | MB_ICONINFORMATION);
+}
+
+// ----------------------------------------------------------------------- Fehlersuche
+
+void UpdateDiagSim()
+{
+    if (!u.dgSim) return;
+    int pi = ComboSel(u.port);
+    const bool sim = pi >= 0 && pi < (int)g_ports.size() && port::IsSimulator(g_ports[pi].name);
+    const int show = sim && g_page == PgDiag ? SW_SHOWNA : SW_HIDE;
+    ShowWindow(u.dgSimLbl, show);
+    ShowWindow(u.dgSim, show);
+    if (!sim && port::SimulatorFault() != port::SimFault::None) {
+        port::SetSimulatorFault(port::SimFault::None);
+        SendMessageW(u.dgSim, CB_SETCURSEL, 0, 0);
+    }
+}
+
+int SelectedFinding()
+{
+    int i = ListView_GetNextItem(u.dgList, -1, LVNI_SELECTED);
+    return i >= 0 && i < (int)g_findings.size() ? i : -1;
+}
+
+// Zeilenenden fuer Edit-Felder und Textdateien
+std::wstring Crlf(const std::wstring& s)
+{
+    std::wstring o;
+    o.reserve(s.size() + 64);
+    for (size_t i = 0; i < s.size(); ++i) {
+        if (s[i] == L'\n' && (i == 0 || s[i - 1] != L'\r')) o += L'\r';
+        o += s[i];
+    }
+    return o;
+}
+
+std::wstring FindingText(const diag::Finding& f, const wchar_t* nl)
+{
+    std::wstring d = f.detail;
+    for (size_t p = 0; (p = d.find(L'\n', p)) != std::wstring::npos; p += wcslen(nl)) d.replace(p, 1, nl);
+    return d;
+}
+
+void ShowFinding()
+{
+    const int i = SelectedFinding();
+    if (i < 0) {
+        SetWindowTextW(u.dgDetail, TR("Eine Zeile wählen, um die Erklärung zu sehen.", "Select a row to see the explanation."));
+        SetWindowTextW(u.dgFix, TR("Abhilfe", "Remedy"));
+        EnableWindow(u.dgFix, FALSE);
+        return;
+    }
+    const diag::Finding& f = g_findings[i];
+    std::wstring s = f.result.empty() ? f.check : f.check + L": " + f.result;
+    if (!f.detail.empty()) s += L"\r\n\r\n" + FindingText(f, L"\r\n");
+    SetWindowTextW(u.dgDetail, s.c_str());
+    const std::wstring fx = diag::FixText(f, g_de);
+    SetWindowTextW(u.dgFix, fx.empty() ? TR("Abhilfe", "Remedy") : fx.c_str());
+    EnableWindow(u.dgFix, !fx.empty() && !g_thread);
+}
+
+void AddFindingRow(int i)
+{
+    const diag::Finding& f = g_findings[i];
+    SetCell(u.dgList, i, 0, diag::LevelText(f.level, g_de));
+    SetCell(u.dgList, i, 1, f.check);
+    SetCell(u.dgList, i, 2, f.result);
+}
+
+void FillFindings()
+{
+    if (!u.dgList) return;
+    const int sel = SelectedFinding();
+    SendMessageW(u.dgList, WM_SETREDRAW, FALSE, 0);
+    ListView_DeleteAllItems(u.dgList);
+    for (int i = 0; i < (int)g_findings.size(); ++i) AddFindingRow(i);
+    if (sel >= 0) ListView_SetItemState(u.dgList, sel, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
+    SendMessageW(u.dgList, WM_SETREDRAW, TRUE, 0);
+    ShowFinding();
+}
+
+void SelectFinding(int i)
+{
+    if (i < 0 || i >= (int)g_findings.size()) return;
+    ListView_SetItemState(u.dgList, -1, 0, LVIS_SELECTED);
+    ListView_SetItemState(u.dgList, i, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
+    ListView_EnsureVisible(u.dgList, i, FALSE);
+    ShowFinding();
+}
+
+mbus::LogKind FindingLogKind(const diag::Finding& f)
+{
+    return f.level == diag::Level::Error || f.level == diag::Level::Warn ? mbus::LogKind::Warn : mbus::LogKind::Info;
+}
+
+std::wstring FindingLogText(const diag::Finding& f)
+{
+    std::wstring s = Fmt(L"[%s] %s", diag::LevelText(f.level, g_de), f.check.c_str());
+    if (!f.result.empty()) s += L": " + f.result;
+    return s;
+}
+
+void AddFinding(const diag::Finding& f, bool log = true)
+{
+    g_findings.push_back(f);
+    const int i = (int)g_findings.size() - 1;
+    AddFindingRow(i);
+    SelectFinding(i);
+    if (log) LogUi(FindingLogKind(f), FindingLogText(f));
+}
+
+// aus dem Pruef-Thread: ins Protokoll mit der Zeit der Pruefung, dann in die Liste
+void PostFinding(const diag::Finding& f)
+{
+    PostLog(FindingLogKind(f), FindingLogText(f));
+    PostMessageW(g_wnd, WM_APP_FINDING, 0, (LPARAM) new diag::Finding(f));
+}
+
+// Ende einer Pruefung: die wichtigste Zeile mit Abhilfe zeigen, sonst die letzte
+void DiagFinished(Result r)
+{
+    if (r == Result::Cancelled) {
+        diag::Finding f;
+        f.check = TR("Prüfung", "Check");
+        f.result = TR("abgebrochen", "cancelled");
+        AddFinding(f);
+    }
+    int best = -1, errors = 0, warns = 0;
+    for (size_t i = g_runStart; i < g_findings.size(); ++i) {
+        const diag::Finding& f = g_findings[i];
+        errors += f.level == diag::Level::Error;
+        warns += f.level == diag::Level::Warn;
+        if (f.fix != diag::Fix::None && (best < 0 || (int)f.level > (int)g_findings[best].level)) best = (int)i;
+    }
+    if (best < 0) best = (int)g_findings.size() - 1;
+    SelectFinding(best);
+    if (r == Result::Ok || r == Result::Cancelled) {
+        std::wstring s = errors || warns ? Fmt(TR("Fehlersuche: %d Fehler, %d Hinweise – Erklärung unten auf der Seite",
+                                                  "Troubleshooting: %d errors, %d warnings – explanation at the bottom of the page"),
+                                               errors, warns)
+                                         : std::wstring(TR("Fehlersuche: nichts Auffälliges gefunden", "Troubleshooting: nothing conspicuous found"));
+        SetStatus(0, s);
+    }
+}
+
+// Startzeile in der Liste und Pruefung starten
+void StartDiag(const std::wstring& title, const std::wstring& what, std::function<Result(mbus::Master&)> work)
+{
+    if (g_thread) return;
+    ShowPage(PgDiag);
+    g_runStart = g_findings.size();
+    g_progressKind = ProgDiag;
+    diag::Finding f;                            // Startzeile vor dem Auftrag, damit das Protokoll in der richtigen Reihenfolge steht
+    f.check = title;
+    f.result = what + L" – " + NowText();
+    AddFinding(f);
+    StartJob(title, std::move(work));
+    if (!g_thread || !g_job) {                  // nicht gestartet (kein Anschluss gewaehlt, Treiber wird installiert …)
+        g_findings.pop_back();
+        ListView_DeleteItem(u.dgList, (int)g_findings.size());
+        ShowFinding();
+        return;
+    }
+    g_job->diag = true;
+    g_job->onDone = [](Result r) { DiagFinished(r); };
+}
+
+std::wstring PortText()
+{
+    int pi = ComboSel(u.port);
+    if (pi < 0 || pi >= (int)g_ports.size()) return L"?";
+    return port::IsSimulator(g_ports[pi].name) ? std::wstring(TR("Simulator", "simulator")) : g_ports[pi].name;
+}
+
+int TopBaud()
+{
+    int bi = ComboSel(u.baud);
+    return kBauds[bi < 0 ? 3 : bi];
+}
+
+void DiagAssistant()
+{
+    mbus::Target t;
+    if (!CollectTarget(t, true)) return;
+    const int baud = TopBaud();
+    StartDiag(TR("Zähler wird nicht gefunden", "Meter is not found"), Fmt(TR("Adresse %s, %d Baud", "address %s, %d baud"), t.Text().c_str(), baud),
+              [t, baud](mbus::Master& m) { return diag::Assistant(m, t, baud, PostFinding, PostProgress); });
+}
+
+void DiagLine()
+{
+    const int sec = kLineSec[std::max(0, ComboSel(u.dgDur))];
+    std::wstring dur = GetText(u.dgDur);
+    StartDiag(TR("Leitung prüfen", "Check line"), TR("lauschen für ", "listening for ") + dur, [sec](mbus::Master& m) {
+        diag::LineStats st;
+        Result r = diag::LineTest(m, (DWORD)sec * 1000, st, PostProgress);
+        if (r == Result::Ok || r == Result::Cancelled) PostFinding(diag::LineFinding(st, m.De()));
+        return r;
+    });
+}
+
+void DiagBauds()
+{
+    const int ask = TopBaud();
+    StartDiag(TR("Baudraten am Bus", "Baud rates on the bus"), TR("300 bis 38400 Baud", "300 to 38400 baud"), [ask](mbus::Master& m) {
+        std::vector<diag::BaudSeen> seen;
+        Result r = diag::BaudPresence(m, seen, PostProgress);
+        if (r == Result::Ok) PostFinding(diag::PresenceFinding(seen, ask, m.De()));
+        return r;
+    });
+}
+
+void DiagQuality()
+{
+    mbus::Target t;
+    if (!CollectTarget(t, true)) return;
+    const int n = kQualCount[std::max(0, ComboSel(u.dgCount))];
+    const bool compare = Checked(u.dgCompare);
+    const int baud = TopBaud();
+    if (compare &&
+        MsgBox(Fmt(TR("Für den Vergleich stellt MBusConfBox den Zähler an Adresse %s nacheinander auf 300, 2400 und 9600 Baud um, fragt jeweils %d-mal "
+                      "und stellt ihn danach wieder auf %d Baud.\n\nWährend des Tests darf keine Zentrale am Bus fragen. Kann ein Zähler eine "
+                      "Baudrate nicht, wird sie übersprungen.\n\nStarten?",
+                      "For the comparison MBusConfBox switches the meter at address %s to 300, 2400 and 9600 baud in turn, asks %d times at each "
+                      "and then switches it back to %d baud.\n\nNo central unit may ask on the bus during the test. Baud rates a meter "
+                      "cannot do are skipped.\n\nStart?"),
+                   t.Text().c_str(), n, baud),
+               MB_YESNO | MB_ICONQUESTION) != IDYES)
+        return;
+    StartDiag(TR("Verbindung testen", "Test connection"),
+              Fmt(TR("Adresse %s, %d Baud, %d Abfragen%s", "address %s, %d baud, %d requests%s"), t.Text().c_str(), baud, n,
+                  compare ? TR(", mit Baudraten-Vergleich", ", with baud rate comparison") : L""),
+              [t, n, compare](mbus::Master& m) {
+                  if (compare) return diag::QualityCompare(m, t, n, PostFinding, PostProgress);
+                  diag::Quality q;
+                  Result r = diag::QualityTest(m, t, n, q, PostProgress);
+                  if (r == Result::Ok || (r == Result::Cancelled && q.tries)) PostFinding(diag::QualityFinding(t, q, m.De()));
+                  return r;
+              });
+}
+
+void SetTopBaud(int baud)
+{
+    SendMessageW(u.baud, CB_SETCURSEL, BaudIndex(baud), 0);
+    UpdatePortStatus();
+}
+
+void CopyText(const std::wstring& t)
+{
+    if (!OpenClipboard(g_wnd)) return;
+    EmptyClipboard();
+    HGLOBAL g = GlobalAlloc(GMEM_MOVEABLE, (t.size() + 1) * sizeof(wchar_t));
+    if (g) {
+        memcpy(GlobalLock(g), t.c_str(), (t.size() + 1) * sizeof(wchar_t));
+        GlobalUnlock(g);
+        if (!SetClipboardData(CF_UNICODETEXT, g)) GlobalFree(g);
+    }
+    CloseClipboard();
+}
+
+// Abhilfe-Knopf: tut, was die gewaehlte Zeile vorschlaegt
+void DiagFix()
+{
+    const int i = SelectedFinding();
+    if (i < 0 || g_thread) return;
+    const diag::Finding f = g_findings[i];
+    switch (f.fix) {
+    case diag::Fix::UseAddress:
+        SetWindowTextW(u.addr, f.text.c_str());
+        CopyText(f.text);
+        SetStatus(0, TR("Adresse oben eingetragen und kopiert: ", "Address entered above and copied: ") + f.text);
+        return;
+    case diag::Fix::UseBaud:
+        SetTopBaud(f.baud);
+        SetStatus(0, Fmt(TR("Oben stehen jetzt %d Baud", "The baud rate above is now %d"), f.baud));
+        return;
+    case diag::Fix::ScanPrimary:
+    case diag::Fix::ScanSecondary: {
+        const bool sec = f.fix == diag::Fix::ScanSecondary;
+        SetTopBaud(f.baud);
+        SetCheck(u.scPrim, !sec);
+        SetCheck(u.scSec, sec);
+        SetCheck(u.scBaud, false);
+        if (sec) {
+            SetWindowTextW(u.scMask, L"FFFFFFFF");
+            SetWindowTextW(u.scMan, L"");
+        } else {
+            SetWindowTextW(u.scFrom, L"0");
+            SetWindowTextW(u.scTo, L"250");
+        }
+        ShowPage(PgScan);
+        StartScan();
+        return;
+    }
+    case diag::Fix::MeterBaud: {
+        if (MsgBox(Fmt(TR("Den Zähler an Adresse %s von %d auf %d Baud umstellen?\n\nDanach muss auch die Zentrale mit %d Baud fragen. MBusConfBox stellt oben "
+                          "ebenfalls %d Baud ein.",
+                          "Switch the meter at address %s from %d to %d baud?\n\nAfterwards the central unit has to ask at %d baud too. MBusConfBox sets %d baud "
+                          "above as well."),
+                       f.target.Text().c_str(), f.from, f.baud, f.baud, f.baud),
+                   MB_YESNO | MB_ICONQUESTION) != IDYES)
+            return;
+        StartDiag(TR("Baudrate umstellen", "Change baud rate"), Fmt(TR("Adresse %s: %d → %d Baud", "address %s: %d → %d baud"), f.target.Text().c_str(), f.from, f.baud),
+                  [f](mbus::Master& m) {
+                      if (!m.SetBaud(f.from)) return Result::PortError;
+                      Result r = m.ChangeBaud(f.target, f.baud);
+                      if (r == Result::Ok) {
+                          diag::Finding ok;
+                          ok.level = diag::Level::Ok;
+                          ok.check = TR("Baudrate umstellen", "Change baud rate");
+                          ok.result = Fmt(TR("Der Zähler an Adresse %s antwortet jetzt mit %d Baud", "the meter at address %s now answers at %d baud"), f.target.Text().c_str(), f.baud);
+                          PostFinding(ok);
+                      }
+                      return r;
+                  });
+        if (g_job) g_job->onOk = [b = f.baud] { SetTopBaud(b); };
+        return;
+    }
+    case diag::Fix::PrimaryAddr: {
+        if (MsgBox(Fmt(TR("Dem Zähler mit Primäradresse %d die Adresse %d geben?\n\nDas ist nur richtig, wenn der Zähler mit Adresse %d der gesuchte "
+                          "ist und kein anderes Gerät am Bus schon Adresse %d hat.",
+                          "Give the meter with primary address %d the address %d?\n\nThis is only right if the meter with address %d is the one "
+                          "you are looking for and no other device on the bus already has address %d."),
+                       f.from, f.value, f.from, f.value),
+                   MB_YESNO | MB_ICONQUESTION) != IDYES)
+            return;
+        StartDiag(TR("Primäradresse vergeben", "Assign primary address"), Fmt(TR("Adresse %d → %d", "address %d → %d"), f.from, f.value), [f](mbus::Master& m) {
+            if (!m.SetBaud(f.baud)) return Result::PortError;
+            Result r = m.SndUd((uint8_t)f.from, mbus::CI_DATA_SEND, mbus::CmdSetPrimary((uint8_t)f.value));
+            if (r == Result::Ok) r = m.SndNke((uint8_t)f.value);
+            if (r == Result::Ok) {
+                diag::Finding ok;
+                ok.level = diag::Level::Ok;
+                ok.check = TR("Primäradresse vergeben", "Assign primary address");
+                ok.result = Fmt(TR("Der Zähler antwortet jetzt unter Adresse %d", "the meter now answers at address %d"), f.value);
+                PostFinding(ok);
+            }
+            return r;
+        });
+        if (g_job) g_job->onOk = [v = f.value] { SetWindowTextW(u.addr, std::to_wstring(v).c_str()); };
+        return;
+    }
+    default:
+        return;
+    }
+}
+
+const drivers::Adapter* AdapterOfPort(const std::wstring& portName)
+{
+    for (const auto& a : g_adapters)
+        if (!a.port.empty() && _wcsicmp(a.port.c_str(), portName.c_str()) == 0) return &a;
+    return nullptr;
+}
+
+void SaveDiagReport()
+{
+    if (g_findings.empty()) {
+        MsgBox(TR("Es gibt noch keine Ergebnisse. Erst eine Prüfung starten.", "There are no results yet. Start a check first."), MB_OK | MB_ICONINFORMATION);
+        return;
+    }
+    SYSTEMTIME st;
+    GetLocalTime(&st);
+    std::wstring path = Fmt(TR("MBusConfBox-Diagnose_%04d-%02d-%02d_%02d%02d.txt", "MBusConfBox-diagnosis_%04d-%02d-%02d_%02d%02d.txt"), st.wYear, st.wMonth,
+                            st.wDay, st.wHour, st.wMinute);
+    if (!AskSavePath(path, TR("Textdatei (*.txt)\0*.txt\0Alle Dateien\0*.*\0", "Text file (*.txt)\0*.txt\0All files\0*.*\0"), L"txt")) return;
+    const wchar_t* nl = L"\r\n";
+    std::wstring r = Fmt(TR("%s %s (Build %d) – Diagnosebericht\r\n", "%s %s (build %d) – diagnosis report\r\n"), APP_NAME, APP_VERSION, APP_BUILD);
+    r += TR("Erstellt: ", "Created: ") + NowText() + nl + nl;
+    const int pi = ComboSel(u.port);
+    const std::wstring portName = pi >= 0 && pi < (int)g_ports.size() ? g_ports[pi].name : L"";
+    r += TR("Anschluss: ", "Port: ") + PortText();
+    if (const drivers::Adapter* a = AdapterOfPort(portName))
+        r += L" – " + a->name + L", " + AdapterChip(*a) + L", " + TR("Treiber ", "driver ") + AdapterDriver(*a) + L", " +
+             TR("Energiesparen ", "power saving ") + AdapterPower(*a);
+    r += nl;
+    r += Fmt(TR("Einstellungen: %d Baud, Adresse %s, Wiederholungen %d, Zusatzwartezeit %d ms%s%s",
+                "Settings: %d baud, address %s, retries %d, extra wait %d ms%s%s"),
+             TopBaud(), Trim(GetText(u.addr)).c_str(), std::max(0, ComboSel(u.retries)), kExtra[std::max(0, ComboSel(u.extra))],
+             Checked(u.opto) ? TR(", Optokopf", ", optical head") : L"", Checked(u.mdk) ? TR(", MDK-Kopf", ", MDK head") : L"");
+    r += nl;
+    if (port::IsSimulator(portName) && port::SimulatorFault() != port::SimFault::None)
+        r += TR("Simulator-Fehlerbild: ", "Simulator fault: ") + GetText(u.dgSim) + nl;
+    r += nl;
+    r += TR("Ergebnisse\r\n==========\r\n", "Results\r\n=======\r\n");
+    for (const diag::Finding& f : g_findings) {
+        r += nl;
+        r += Fmt(L"[%s] ", diag::LevelText(f.level, g_de)) + f.check;
+        if (!f.result.empty()) r += L": " + f.result;
+        r += nl;
+        if (!f.detail.empty()) {
+            std::wstring d = L"    " + FindingText(f, L"\r\n    ");
+            for (size_t q; (q = d.find(L"\r\n    \r\n")) != std::wstring::npos;) d.replace(q, 8, L"\r\n\r\n");
+            r += d + nl;
+        }
+        const std::wstring fx = diag::FixText(f, g_de);
+        if (!fx.empty()) r += TR("    Abhilfe: ", "    Remedy: ") + fx + nl;
+    }
+    r += nl;
+    r += Crlf(diag::MeasureHints(g_de));
+    r += nl;
+    // Protokoll: die letzten 600 Zeilen
+    std::wstring log = GetText(u.log);
+    size_t from = log.size();
+    for (int n = 0; n < 600 && from > 0;) {
+        from = log.rfind(L'\n', from - 1);
+        if (from == std::wstring::npos) {
+            from = 0;
+            break;
+        }
+        ++n;
+    }
+    if (from > 0) ++from;
+    r += nl;
+    r += TR("Protokoll\r\n=========\r\n", "Log\r\n===\r\n");
+    r += log.substr(from);
+    if (!SaveUtf8(path, r)) MsgBox(TR("Die Datei ließ sich nicht schreiben.", "The file could not be written."), MB_OK | MB_ICONERROR);
+    else SetStatus(0, TR("Bericht gespeichert: ", "Report saved: ") + path);
+}
+
+void ClearFindings()
+{
+    g_findings.clear();
+    g_runStart = 0;
+    ListView_DeleteAllItems(u.dgList);
+    ShowFinding();
 }
 
 // ----------------------------------------------------------------------- Anordnung
@@ -2790,7 +3277,7 @@ void Layout()
 {
     if (!u.status) return;
     for (const Ctl& c : g_ctl) SendMessageW(c.h, WM_SETFONT, (WPARAM)g_fUi, FALSE);
-    for (HWND h : { u.read, u.idHead1, u.idHead2, u.idHead3, u.cmHead1, u.cmHead2, u.rcHead, u.rwHead, u.drHead, u.mtHead })
+    for (HWND h : { u.read, u.idHead1, u.idHead2, u.idHead3, u.cmHead1, u.cmHead2, u.rcHead, u.rwHead, u.drHead, u.mtHead, u.dgHead })
         SendMessageW(h, WM_SETFONT, (WPARAM)g_fHead, FALSE);
     SendMessageW(u.read, WM_SETFONT, (WPARAM)g_fBold, FALSE);
     SendMessageW(u.mtCycLbl, WM_SETFONT, (WPARAM)g_fBold, FALSE);
@@ -3053,6 +3540,38 @@ void Layout()
         Place(u.drDevmgmt, px + S(456), by, S(140), B);
         Place(u.drVendor, px + S(604), by, S(140), B);
     }
+
+    // --- Fehlersuche
+    {
+        int yy = py;
+        const int simW = S(300);
+        Place(u.dgHead, px, yy, pw - simW - S(90), S(22));
+        Place(u.dgSimLbl, px + pw - simW - S(84), yy, S(80), R);
+        Place(u.dgSim, px + pw - simW, yy, simW, S(300));
+        yy += S(28);
+        Place(u.dgText, px, yy, pw, S(36));
+        yy += S(42);
+        const int bw = S(150), cbx = px + bw + S(6), cbw = S(110), c2 = cbx + cbw + S(16);
+        Place(u.dgAssist, px, yy, cbx + cbw - px, B);
+        Place(u.dgAssistTxt, c2, yy, px + pw - c2, B);
+        yy += B + S(6);
+        Place(u.dgLine, px, yy, bw, B);
+        Place(u.dgDur, cbx, yy + S(1), cbw, S(300));
+        Place(u.dgBauds, c2, yy, S(160), B);
+        yy += B + S(6);
+        Place(u.dgQual, px, yy, bw, B);
+        Place(u.dgCount, cbx, yy + S(1), cbw, S(300));
+        Place(u.dgCompare, c2, yy, px + pw - c2, B);
+        yy += B + S(10);
+        const int by = py + ph - B, detH = std::max(S(60), std::min(S(130), (by - yy) * 2 / 5));
+        const int detY = by - S(8) - detH;
+        Place(u.dgList, px, yy, pw, std::max(S(50), detY - S(8) - yy));
+        ListView_SetColumnWidth(u.dgList, 2, std::max(S(200), pw - S(80) - S(330) - S(24)));
+        Place(u.dgDetail, px, detY, pw, detH);
+        Place(u.dgFix, px, by, S(330), B);
+        Place(u.dgReport, px + S(338), by, S(170), B);
+        Place(u.dgClear, px + S(516), by, S(120), B);
+    }
     InvalidateRect(g_wnd, nullptr, TRUE);
 }
 
@@ -3134,7 +3653,7 @@ void CreateControls()
     u.mtDown = Button(PgMeters, ID_MT_DOWN, [] { return std::wstring(L"▼"); });
     u.mtFromTop = Button(PgMeters, ID_MT_FROMTOP, TXT("Adresse von oben", "Address from above"));
     u.mtList = List(PgMeters, ID_MT_LIST, 0);
-    int w4[] = { 150, 110, 110, 50, 80, 60, 130, 80, 100, 50, 100, 80, 130, 180 };
+    int w4[] = { 150, 110, 110, 50, 80, 60, 130, 80, 100, 50, 100, 80, 130, 90, 130, 180 };
     for (int i = 0; i < kMeterCols; ++i) AddColumn(u.mtList, i, w4[i], (i == 8 || i == 10) ? LVCFMT_RIGHT : LVCFMT_LEFT);
     u.mtAutoBaud = Check(PgMeters, ID_MT_AUTOBAUD, TXT("Antwortet ein Zähler nicht, die anderen Baudraten probieren (und in der Liste ändern)",
                                                        "If a meter does not answer, try the other baud rates (and change them in the list)"));
@@ -3144,8 +3663,12 @@ void CreateControls()
     u.mtAllRec = Check(PgMeters, ID_MT_ALLREC, TXT("Alle Datensätze (eine Zeile je Wert)", "All records (one row per value)"));
     AddTip(u.mtAddr, TXT("Primäradresse (0–250) oder Kennnummer (8 Ziffern), optional mit Hersteller, Version und Medium",
                          "Primary address (0–250) or ID (8 digits), optionally with manufacturer, version and medium"));
-    AddTip(u.mtList, TXT("Doppelklick übernimmt Adresse und Baudrate nach oben und zeigt die gelesenen Datensätze. Entf entfernt.",
-                         "Double-click takes over address and baud rate and shows the records read. Del removes."));
+    AddTip(u.mtList, TXT("Doppelklick übernimmt Adresse und Baudrate nach oben und zeigt die gelesenen Datensätze. Entf entfernt.\n\n"
+                         "„Erfolg“ und „Antwortzeit“ zählen alle Telegramme dieser Sitzung einzeln, auch Wiederholungen – "
+                         "im Dauerbetrieb zeigt das schlechte Verbindungen.",
+                         "Double-click takes over address and baud rate and shows the records read. Del removes.\n\n"
+                         "“Success” and “Reply time” count every telegram of this session, retries included – "
+                         "in continuous mode this reveals bad connections."));
     AddTip(u.mtUp, TXT("Nach oben schieben", "Move up"));
     AddTip(u.mtDown, TXT("Nach unten schieben", "Move down"));
     AddTip(u.mtCsv, TXT("Eine Zeile je Zähler: Zählerstand, Stichtagswert, Zeit und Status. Trennzeichen Semikolon, UTF-8.",
@@ -3275,6 +3798,60 @@ void CreateControls()
     AddTip(u.drVendor, TXT("Öffnet die Treiberseite des Chip-Herstellers im Browser.", "Opens the chip maker’s driver page in the browser."));
     AddTip(u.drList, TXT("Doppelklick wählt den Anschluss oben aus.", "Double-click selects the port above."));
 
+    // Fehlersuche
+    u.dgHead = Label(PgDiag, TXT("Fehlersuche am M-Bus", "Troubleshooting the M-Bus"));
+    u.dgSimLbl = Label(PgDiag, TXT("Fehlerbild", "Fault"), SS_CENTERIMAGE | SS_RIGHT);
+    u.dgSim = Combo(PgDiag, ID_DG_SIM);
+    AddTip(u.dgSim, TXT("Nur im Simulator: stellt typische Fehler nach, um die Prüfungen auszuprobieren.\n"
+                        "Am simulierten Bus hängen Zähler mit den Adressen 1 bis 4 und zwei neue Zähler, die beide noch Adresse 0 haben.",
+                        "Simulator only: reproduces typical faults to try out the checks.\n"
+                        "The simulated bus has meters at addresses 1 to 4 and two new meters that both still have address 0."));
+    u.dgText = Label(PgDiag, TXT("Die Prüfungen fragen über Anschluss, Baudrate und Adresse von oben – so, wie die Zentrale fragt. Für klare Ergebnisse "
+                                 "die Zentrale abklemmen und den Pegelwandler möglichst nahe am Zähler anschließen.",
+                                 "The checks ask via the port, baud rate and address above – the way the central unit asks. For clear results, "
+                                 "disconnect the central unit and connect the level converter as close to the meter as possible."), 0);
+    u.dgAssist = Button(PgDiag, ID_DG_ASSIST, TXT("Zähler wird nicht gefunden …", "Meter is not found …"));
+    u.dgAssistTxt = Label(PgDiag, TXT("Prüft Schritt für Schritt Leitung, Abfrage, Baudrate und Adresse und nennt die Ursache",
+                                      "Checks line, request, baud rate and address step by step and names the cause"));
+    u.dgLine = Button(PgDiag, ID_DG_LINE, TXT("Leitung prüfen", "Check line"));
+    u.dgDur = Combo(PgDiag, ID_DG_DUR);
+    u.dgBauds = Button(PgDiag, ID_DG_BAUDS, TXT("Baudraten am Bus", "Baud rates on the bus"));
+    u.dgQual = Button(PgDiag, ID_DG_QUAL, TXT("Verbindung testen", "Test connection"));
+    u.dgCount = Combo(PgDiag, ID_DG_COUNT);
+    u.dgCompare = Check(PgDiag, ID_DG_COMPARE, TXT("Mit 300, 2400 und 9600 Baud vergleichen (stellt den Zähler vorübergehend um)",
+                                                   "Compare 300, 2400 and 9600 baud (switches the meter temporarily)"));
+    u.dgList = List(PgDiag, ID_DG_LIST, LVS_SINGLESEL);
+    AddColumn(u.dgList, 0, 80);
+    AddColumn(u.dgList, 1, 330);
+    AddColumn(u.dgList, 2, 420);
+    u.dgDetail = Make(WC_EDITW, WS_VSCROLL | ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL, ID_DG_DETAIL, PgDiag, nullptr, WS_EX_CLIENTEDGE);
+    u.dgFix = Button(PgDiag, ID_DG_FIX, TXT("Abhilfe", "Remedy"));
+    u.dgReport = Button(PgDiag, ID_DG_REPORT, TXT("Bericht speichern …", "Save report …"));
+    u.dgClear = Button(PgDiag, ID_DG_CLEAR, TXT("Liste leeren", "Clear list"));
+    AddTip(u.dgAssist, TXT("Fragt genau wie die Zentrale. Antwortet der Zähler nicht, sucht der Assistent weiter: andere Baudraten, Testadresse 254, "
+                           "Sekundäradresse ohne Hersteller und Medium, und wer überhaupt am Bus antwortet. Er ändert nichts am Zähler.",
+                           "Asks exactly like the central unit. If the meter does not answer, the assistant keeps looking: other baud rates, test "
+                           "address 254, secondary address without manufacturer and medium, and who answers on the bus at all. It changes nothing "
+                           "in the meter."));
+    AddTip(u.dgLine, TXT("Hört den Bus ab, ohne zu senden. Ruhe ist gut; Zeichen ohne Anfrage zeigen Störungen, Dauerpegel 0 einen Kurzschluss oder "
+                         "eine Überlast. Jede Störung steht mit Uhrzeit im Protokoll.",
+                         "Listens to the bus without sending. Silence is good; characters without a request show interference, a permanent 0 level "
+                         "a short circuit or overload. Every burst is in the log with its time."));
+    AddTip(u.dgBauds, TXT("Fragt mit jeder Baudrate die Testadresse 254 und alle Sekundäradressen. Zeigt, ob am Bus Zähler mit verschiedenen "
+                          "Baudraten hängen.",
+                          "Asks the test address 254 and all secondary addresses at every baud rate. Shows whether meters with different baud "
+                          "rates are on the bus."));
+    AddTip(u.dgQual, TXT("Fragt den Zähler oben mehrmals ohne Wiederholung und zählt Treffer, Fehlerarten und Antwortzeiten.",
+                         "Asks the meter above several times without retries and counts hits, kinds of errors and reply times."));
+    AddTip(u.dgCompare, TXT("Lange Leitungen vertragen niedrige Baudraten besser. Der Zähler wird nacheinander umgestellt und danach "
+                            "zurückgestellt; währenddessen darf keine Zentrale fragen.",
+                            "Long lines cope better with low baud rates. The meter is switched in turn and switched back afterwards; no central "
+                            "unit may ask meanwhile."));
+    AddTip(u.dgFix, TXT("Führt die Abhilfe der gewählten Zeile aus. Was den Zähler ändert, fragt vorher nach.",
+                        "Carries out the remedy of the selected row. Anything that changes the meter asks first."));
+    AddTip(u.dgReport, TXT("Speichert alle Ergebnisse mit Erklärungen, Einstellungen, Adapter und dem Protokoll als Textdatei – z. B. für den Installateur.",
+                           "Saves all results with explanations, settings, adapter and the log as a text file – e.g. for the installer."));
+
     // Protokoll, Statuszeile
     u.lblLog = Label(-1, TXT("Protokoll", "Log"));
     u.log = Make(WC_EDITW, WS_VSCROLL | ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL | ES_NOHIDESEL, ID_LOG, -1, nullptr, WS_EX_CLIENTEDGE);
@@ -3346,6 +3923,10 @@ void InitValues()
     SetWindowTextW(u.rwData, g_set.rawData.c_str());
     SetWindowTextW(u.rwHex, g_set.rawHex.c_str());
     SetCheck(u.rwReply, g_set.rawReply);
+    SendMessageW(u.dgDur, CB_SETCURSEL, g_set.dgDur, 0);
+    SendMessageW(u.dgCount, CB_SETCURSEL, g_set.dgCount, 0);
+    SetCheck(u.dgCompare, g_set.dgCompare);
+    SendMessageW(u.dgSim, CB_SETCURSEL, (int)port::SimulatorFault(), 0);
     for (HWND h : { u.idId }) SendMessageW(h, EM_SETLIMITTEXT, 8, 0);
     SendMessageW(u.idMan, EM_SETLIMITTEXT, 3, 0);
     SendMessageW(u.idVer, EM_SETLIMITTEXT, 2, 0);
@@ -3397,6 +3978,9 @@ void CollectSettings()
     s.rawData = GetText(u.rwData);
     s.rawHex = GetText(u.rwHex);
     s.rawReply = Checked(u.rwReply);
+    s.dgDur = std::max(0, ComboSel(u.dgDur));
+    s.dgCount = std::max(0, ComboSel(u.dgCount));
+    s.dgCompare = Checked(u.dgCompare);
 }
 
 void UpdatePortStatus()
@@ -3434,11 +4018,39 @@ void OnCommand(int id, int code, HWND ctl)
     case ID_REFRESH:
         FillPorts();
         UpdatePortStatus();
+        UpdateDiagSim();
         FillAdapters();
         return;
     case ID_DR_SCAN:
         FillAdapters();
         AnnounceMissingDrivers();
+        return;
+    case ID_DG_ASSIST:
+        DiagAssistant();
+        return;
+    case ID_DG_LINE:
+        DiagLine();
+        return;
+    case ID_DG_BAUDS:
+        DiagBauds();
+        return;
+    case ID_DG_QUAL:
+        DiagQuality();
+        return;
+    case ID_DG_FIX:
+        DiagFix();
+        return;
+    case ID_DG_REPORT:
+        SaveDiagReport();
+        return;
+    case ID_DG_CLEAR:
+        ClearFindings();
+        return;
+    case ID_DG_SIM:
+        if (code == CBN_SELCHANGE && !g_thread) {
+            port::SetSimulatorFault((port::SimFault)std::max(0, ComboSel(u.dgSim)));
+            LogUi(mbus::LogKind::Info, TR("Simulator-Fehlerbild: ", "Simulator fault: ") + GetText(u.dgSim));
+        }
         return;
     case ID_DR_INSTALL:
         if (int i = SelectedAdapter(); i >= 0) StartDriverJob(g_adapters[i].instanceId, false);
@@ -3461,6 +4073,7 @@ void OnCommand(int id, int code, HWND ctl)
                 OpenPortEarly();
             }
             UpdatePortStatus();
+            UpdateDiagSim();
         }
         return;
     case IDM_RELEASE:
@@ -3654,6 +4267,25 @@ LRESULT OnNotify(NMHDR* nh)
         if ((lv->uChanged & LVIF_STATE) && ((lv->uNewState ^ lv->uOldState) & LVIS_SELECTED)) ShowAdapterDetails();
     } else if (nh->hwndFrom == u.drList && nh->code == NM_DBLCLK) {
         UseAdapterPort();
+    } else if (nh->hwndFrom == u.dgList && nh->code == LVN_ITEMCHANGED) {
+        NMLISTVIEW* lv = (NMLISTVIEW*)nh;
+        if ((lv->uChanged & LVIF_STATE) && ((lv->uNewState ^ lv->uOldState) & LVIS_SELECTED)) ShowFinding();
+    } else if (nh->hwndFrom == u.dgList && nh->code == NM_DBLCLK) {
+        if (IsWindowEnabled(u.dgFix)) DiagFix();
+    } else if (nh->hwndFrom == u.dgList && nh->code == NM_CUSTOMDRAW) {
+        // Bewertung farbig: OK gruen, Achtung orange, Fehler rot
+        NMLVCUSTOMDRAW* cd = (NMLVCUSTOMDRAW*)nh;
+        if (cd->nmcd.dwDrawStage == CDDS_PREPAINT) return CDRF_NOTIFYITEMDRAW;
+        if (cd->nmcd.dwDrawStage == CDDS_ITEMPREPAINT && cd->nmcd.dwItemSpec < g_findings.size()) {
+            const bool dark = IsDark();
+            switch (g_findings[cd->nmcd.dwItemSpec].level) {
+            case diag::Level::Ok: cd->clrText = dark ? RGB(120, 210, 120) : RGB(0, 120, 0); break;
+            case diag::Level::Warn: cd->clrText = dark ? RGB(240, 190, 90) : RGB(165, 90, 0); break;
+            case diag::Level::Error: cd->clrText = dark ? RGB(255, 125, 115) : RGB(190, 0, 0); break;
+            default: break;
+            }
+        }
+        return CDRF_DODEFAULT;
     } else if (nh->hwndFrom == u.tip && nh->code == TTN_GETDISPINFOW) {
         NMTTDISPINFOW* di = (NMTTDISPINFOW*)nh;
         static std::wstring buf;
@@ -3768,6 +4400,8 @@ LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
                 SetStatus(0, Fmt(TR("Ablesung: Zähler %d von %d – %s", "Reading: meter %d of %d – %s"), pos + 1, max, s->c_str()));
             else if (g_progressKind == ProgBaud)
                 SetStatus(0, Fmt(TR("Baudrate suchen: %s …", "Searching baud rate: %s …"), s->c_str()));
+            else if (g_progressKind == ProgDiag)
+                SetStatus(0, TR("Fehlersuche: ", "Troubleshooting: ") + *s + L" …");
             else
                 SetStatus(0, Fmt(TR("Suche: %s – %d %%, %u gefunden", "Scanning: %s – %d %%, %u found"), s->c_str(), max ? pos * 100 / max : 0,
                                  (unsigned)g_found.size()));
@@ -3777,6 +4411,11 @@ LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
     case WM_APP_METER: {
         std::unique_ptr<MeterDone> d((MeterDone*)lp);
         OnMeterDone(*d);
+        return 0;
+    }
+    case WM_APP_FINDING: {
+        std::unique_ptr<diag::Finding> f((diag::Finding*)lp);
+        AddFinding(*f, false);
         return 0;
     }
     case WM_APP_DONE: {
@@ -3805,6 +4444,7 @@ LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
         std::wstring res = mbus::ResultText(j->result, g_de);
         if (j->result == Result::Ok && j->title == TR("Bus durchsuchen", "Scan bus"))
             res = Fmt(TR("fertig, %u gefunden", "finished, %u found"), (unsigned)g_found.size());
+        if (j->result == Result::Ok && j->diag) res = TR("fertig", "finished");
         if (j->result == Result::NoReply && j->title == TR("Baudrate suchen", "Search baud rate"))
             res = TR("keine Antwort mit 300 bis 38400 Baud", "no reply at 300 to 38400 baud");
         SetStatus(0, j->title + L": " + res);

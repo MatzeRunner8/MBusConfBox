@@ -15,6 +15,34 @@ namespace mbus {
 enum class Result { Ok, NoReply, Collision, Invalid, PortError, Cancelled };
 const wchar_t* ResultText(Result r, bool de);
 
+// Was beim letzten Telegrammwechsel schiefging (fuer die Fehlersuche)
+enum class Fault {
+    None,
+    NoReply,        // nichts empfangen
+    Uart,           // Paritaets-, Rahmen- oder Ueberlauffehler der Schnittstelle
+    Checksum,       // Pruefsumme falsch
+    Garbled,        // kein Startzeichen, Kopf oder Stoppzeichen falsch
+    Incomplete,     // Antwort brach ab
+    Extra,          // weitere Zeichen nach dem Telegramm (mehrere Antworten)
+    Unexpected,     // gueltiges, aber unerwartetes Telegramm
+};
+const wchar_t* FaultText(Fault f, bool de);
+
+struct ExchangeInfo {
+    Fault fault = Fault::None;
+    double replyMs = -1;      // Antwortzeit des Zaehlers (ohne die eigene Sendedauer), -1 = keine Antwort
+    DWORD uart = 0;           // CE_*-Fehlerflags der Schnittstelle
+};
+
+// Antwortquote und Antwortzeit aller Versuche seit ResetCounters (Wiederholungen zaehlen einzeln)
+struct Counters {
+    int attempts = 0, ok = 0, replyN = 0;
+    double replySum = 0, replyMax = 0;
+};
+
+// Spaeteste Antwort, die die Norm erlaubt: 330 Bitzeiten + 50 ms
+inline double ReplyLimitMs(int baud) { return 330000.0 / (baud > 0 ? baud : 2400) + 50.0; }
+
 enum class LogKind { Info, Tx, Rx, Warn, Error };
 
 struct Options {
@@ -62,17 +90,29 @@ public:
     // Rohe Bytes senden und eine beliebige Antwort abwarten
     Result Raw(const Bytes& tx, bool expectReply, Frame& rx);
 
+    // Ergebnis des letzten Telegrammwechsels (Fehlerart, Antwortzeit)
+    const ExchangeInfo& Last() const { return last_; }
+    // Zaehler fuer die Statistik; baud != 0: nur Versuche mit dieser Baudrate zaehlen
+    void ResetCounters(int baud = 0) { ctr_ = {}; ctrBaud_ = baud; }
+    const Counters& GetCounters() const { return ctr_; }
+    // Ohne zu senden lauschen (Leitungstest): wartet hoechstens timeoutMs, sammelt die Fehlerflags
+    int Listen(uint8_t* buf, size_t n, DWORD timeoutMs, DWORD& uartFlags);
+    bool Simulated() const { return port_.FastTimeout() != 0; }
+
     int Baud() const { return opt_.baud; }
     int Retries() const { return opt_.retries; }
     bool De() const { return opt_.de; }
     void Log(LogKind k, const std::wstring& s) const { if (log_) log_(k, s); }
-    bool Cancelled() const { return cancel_ && cancel_->load(); }
+    bool Cancelled() const { return !ignoreCancel_ && cancel_ && cancel_->load(); }
+    // Abbruch voruebergehend ueberhoeren, z. B. um einen umgestellten Zaehler zurueckzustellen
+    void SetIgnoreCancel(bool on) { ignoreCancel_ = on; }
 
 private:
     Result Exchange(const Bytes& tx, bool expectReply, Frame& rx, int retries, const wchar_t* what);
     Result ReceiveOnce(const Bytes& tx, Frame& rx);
     Result SendAck(uint8_t a, uint8_t ci, const Bytes& data, int retries);
     bool Wakeup(std::wstring& err);
+    void Unexpected();                // gueltige Antwort, aber nicht die erwartete: als Fehler zaehlen
     bool OpenFresh(std::wstring& err);
     std::wstring Describe(const Bytes& b) const;
 
@@ -82,6 +122,12 @@ private:
     const std::atomic<bool>* cancel_;
     bool fcb_[256];
     bool echoSeen_ = false;
+    ExchangeInfo last_;
+    Counters ctr_;
+    int ctrBaud_ = 0;
+    bool lastCounted_ = false;
+    bool ignoreCancel_ = false;
+    LARGE_INTEGER txStart_{};
 };
 
 // Gefundenes Geraet bei der Bus-Suche

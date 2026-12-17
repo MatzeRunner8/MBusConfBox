@@ -157,20 +157,11 @@ public:
         EscapeCommFunction(h_, rts ? SETRTS : CLRRTS);
     }
 
-    std::wstring TakeErrors(bool de) override
+    DWORD TakeErrorFlags() override
     {
         DWORD e = 0;
-        if (!ClearCommError(h_, &e, nullptr) || !e) return {};
-        std::wstring s;
-        auto add = [&](const wchar_t* d, const wchar_t* en) {
-            if (!s.empty()) s += L", ";
-            s += de ? d : en;
-        };
-        if (e & CE_RXPARITY) add(L"Paritätsfehler", L"parity error");
-        if (e & CE_FRAME) add(L"Rahmenfehler", L"framing error");
-        if (e & (CE_OVERRUN | CE_RXOVER)) add(L"Überlauf", L"overrun");
-        if (e & CE_BREAK) add(L"Unterbrechung (Break)", L"break");
-        return s;
+        if (h_ == INVALID_HANDLE_VALUE || !ClearCommError(h_, &e, nullptr)) return 0;
+        return e;
     }
 
     int Baud() const override { return baud_; }
@@ -247,6 +238,20 @@ std::vector<PortInfo> Enumerate()
     out.erase(std::unique(out.begin(), out.end(), [](const PortInfo& a, const PortInfo& b) { return _wcsicmp(a.name.c_str(), b.name.c_str()) == 0; }),
               out.end());
     return out;
+}
+
+std::wstring Port::ErrorText(DWORD e, bool de)
+{
+    std::wstring s;
+    auto add = [&](const wchar_t* d, const wchar_t* en) {
+        if (!s.empty()) s += L", ";
+        s += de ? d : en;
+    };
+    if (e & CE_RXPARITY) add(L"Paritätsfehler", L"parity error");
+    if (e & CE_FRAME) add(L"Rahmenfehler", L"framing error");
+    if (e & (CE_OVERRUN | CE_RXOVER)) add(L"Überlauf", L"overrun");
+    if (e & CE_BREAK) add(L"Unterbrechung (Break)", L"break");
+    return s;
 }
 
 std::unique_ptr<Port> CreateSerial(const std::wstring& name) { return std::make_unique<Serial>(name); }

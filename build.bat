@@ -10,7 +10,7 @@ if not exist src\app.ico powershell -NoProfile -ExecutionPolicy Bypass -File too
 
 rem /PDBALTPATH:%%_PDB%% speichert nur den Dateinamen der PDB in der EXE, keinen lokalen Pfad (Benutzername).
 set "CFLAGS=/nologo /std:c++20 /O2 /EHsc /W3 /MT /utf-8 /DUNICODE /D_UNICODE /DNOMINMAX /Zc:__cplusplus /Zi"
-set "CORE=src\mbus.cpp src\master.cpp src\port.cpp src\sim.cpp src\drivers.cpp src\meters.cpp"
+set "CORE=src\mbus.cpp src\master.cpp src\port.cpp src\sim.cpp src\drivers.cpp src\meters.cpp src\diag.cpp"
 
 rem ---- Pruefwerkzeug ----
 cl %CFLAGS% /Fobuild\obj\cli\ /Fdbuild\obj\cli\ /Fe"build\test\mbuscli.exe" tools\mbuscli.cpp %CORE% ^
