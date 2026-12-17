@@ -5,3 +5,4 @@ dist/
 *.ini
 MBusConfBox-meters.csv
 MBusConfBox-history*.csv
+MBusConfBox-wmbus.csv

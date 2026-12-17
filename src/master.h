@@ -98,6 +98,8 @@ public:
     // Ohne zu senden lauschen (Leitungstest): wartet hoechstens timeoutMs, sammelt die Fehlerflags
     int Listen(uint8_t* buf, size_t n, DWORD timeoutMs, DWORD& uartFlags);
     bool Simulated() const { return port_.FastTimeout() != 0; }
+    // transparentes Netzwerk-Gateway: Baudrate und Paritaet stellt man im Gateway ein, hier nicht umstellbar
+    bool FixedBaud() const { return port_.FixedSettings(); }
 
     int Baud() const { return opt_.baud; }
     int Retries() const { return opt_.retries; }

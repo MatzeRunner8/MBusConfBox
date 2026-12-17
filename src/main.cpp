@@ -19,8 +19,10 @@
 #include "master.h"
 #include "meters.h"
 #include "port.h"
+#include "relay.h"
 #include "theme.h"
 #include "version.h"
+#include "wmbus.h"
 
 using namespace gui;
 using mbus::Bytes;
@@ -28,7 +30,15 @@ using mbus::Result;
 
 namespace {
 
-enum Page { PgRead, PgScan, PgMeters, PgIdent, PgCmd, PgRecord, PgRaw, PgDrivers, PgDiag, PgCount };
+enum Page { PgRead, PgScan, PgMeters, PgIdent, PgCmd, PgRecord, PgRaw, PgDrivers, PgDiag, PgGateways, PgRelay, PgWmbus, PgCount };
+// Reihenfolge in der Seitenleiste (die Seitennummern bleiben fuer die INI-Datei gleich)
+const int kNavOrder[PgCount] = { PgRead, PgScan, PgMeters, PgWmbus, PgIdent, PgRelay, PgCmd, PgRecord, PgRaw, PgDrivers, PgGateways, PgDiag };
+int NavRow(int page)
+{
+    for (int r = 0; r < PgCount; ++r)
+        if (kNavOrder[r] == page) return r;
+    return 0;
+}
 
 enum : int {
     ID_PORT = 100, ID_REFRESH, ID_BAUD, ID_ADDR, ID_READ, ID_CANCEL, ID_OPTO, ID_MDK, ID_RETRIES, ID_EXTRA, ID_NAV, ID_LOG, ID_STATUS,
@@ -44,13 +54,19 @@ enum : int {
     ID_MT_CYCSTART = 1020, ID_MT_CYCMIN, ID_MT_CYCSEL, ID_MT_HIST, ID_MT_HISTBROWSE, ID_MT_HISTOPEN,
     ID_DG_ASSIST = 1100, ID_DG_LINE, ID_DG_DUR, ID_DG_QUAL, ID_DG_COUNT, ID_DG_COMPARE, ID_DG_BAUDS, ID_DG_SIM, ID_DG_LIST, ID_DG_DETAIL, ID_DG_FIX,
     ID_DG_REPORT, ID_DG_CLEAR,
+    ID_GW_LIST = 1200, ID_GW_NAME, ID_GW_HOST, ID_GW_PORT, ID_GW_MODE, ID_GW_ADD, ID_GW_CHANGE, ID_GW_REMOVE, ID_GW_TEST, ID_GW_USE,
+    ID_RL_CHAN = 1300, ID_RL_READ, ID_RL_PRIM, ID_RL_ID, ID_RL_MED, ID_RL_UNIT, ID_RL_COUNT, ID_RL_NUM, ID_RL_DEN, ID_RL_TARA, ID_RL_TARB,
+    ID_RL_SAMPLE, ID_RL_TIME, ID_RL_NOW, ID_RL_PCCLOCK, ID_RL_DUE, ID_RL_WRITE,
+    ID_RL_FREEZE = 1330, ID_RL_SHORT, ID_RL_LONG, ID_RL_ERASE, ID_RL_PROT,        // Reihenfolge = RelayCmd
+    ID_WM_PORT = 1400, ID_WM_STICK, ID_WM_MODE, ID_WM_START, ID_WM_LIST, ID_WM_RECS, ID_WM_KEY, ID_WM_KEYSAVE, ID_WM_KEYDEL, ID_WM_HEX,
+    ID_WM_DECODE, ID_WM_CLEAR, ID_WM_CSV,
 };
 enum { TIMER_DEVCHANGE = 1, TIMER_CYCLE };
 enum {
     IDM_COPY = 900, IDM_CSV, IDM_SAVELOG, IDM_CLEARLOG, IDM_EXIT, IDM_AUTOREAD, IDM_HELP, IDM_ABOUT, IDM_READ, IDM_RELEASE,
     IDM_LANG0 = 920, IDM_THEME0 = 930
 };
-enum { WM_APP_LOG = WM_APP + 1, WM_APP_READ, WM_APP_FOUND, WM_APP_PROGRESS, WM_APP_DONE, WM_APP_OPENPORT, WM_APP_DRVDONE, WM_APP_METER, WM_APP_FINDING };
+enum { WM_APP_LOG = WM_APP + 1, WM_APP_READ, WM_APP_FOUND, WM_APP_PROGRESS, WM_APP_DONE, WM_APP_OPENPORT, WM_APP_DRVDONE, WM_APP_METER, WM_APP_FINDING, WM_APP_GWTEST, WM_APP_RADIO };
 enum { ProgScan, ProgMeters, ProgBaud, ProgDiag };         // Art der Fortschrittsmeldung in der Statuszeile
 
 const int kBauds[] = { 300, 600, 1200, 2400, 4800, 9600, 19200, 38400 };
@@ -77,6 +93,8 @@ struct Settings {
     std::wstring histPath;
     int dgDur = 1, dgCount = 1;
     bool dgCompare = false;
+    std::wstring wmPort;                        // Funkstick (leer = Simulator)
+    int wmStick = 0, wmMode = 0, rlChan = 0;
     ThemeMode theme = ThemeMode::System;
     int x = INT_MIN, y = INT_MIN, w = 0, h = 0;
     bool maximized = false;
@@ -105,6 +123,13 @@ struct Ui {
     HWND drHead, drText, drList, drScan, drInstall, drDevmgmt, drVendor, drResult, drPower;
     HWND dgHead, dgText, dgAssist, dgAssistTxt, dgLine, dgDur, dgBauds, dgQual, dgCount, dgCompare, dgSimLbl, dgSim, dgList, dgDetail, dgFix,
         dgReport, dgClear;
+    HWND gwHead, gwText, gwNameLbl, gwName, gwHostLbl, gwHost, gwPortLbl, gwPort, gwModeLbl, gwMode, gwAdd, gwChange, gwRemove, gwTest, gwUse,
+        gwList, gwResult;
+    HWND rlHead, rlChanLbl, rlChan, rlRead, rlDev, rlInfo, rlPrimLbl, rlPrim, rlIdLbl, rlId, rlMedLbl, rlMed, rlUnitLbl, rlUnit, rlCountLbl, rlCount,
+        rlCountTxt, rlPulseLbl, rlNum, rlSlash, rlDen, rlPulseTxt, rlTarA, rlTarB, rlSample, rlTime, rlNow, rlPcClock, rlDueLbl, rlDue, rlWrite,
+        rlFreeze, rlShort, rlLong, rlErase, rlProt;
+    HWND wmPortLbl, wmPort, wmStickLbl, wmStick, wmModeLbl, wmMode, wmStart, wmStatus, wmClear, wmCsv, wmList, wmRecs, wmKeyLbl, wmKey, wmKeySave,
+        wmKeyDel, wmHexLbl, wmHex, wmDecode;
 } u;
 
 struct Job {
@@ -169,6 +194,60 @@ int g_progressKind = ProgScan;
 int g_mtOk = 0, g_mtFail = 0;                   // Ergebnis der laufenden Ablesung
 std::vector<diag::Finding> g_findings;          // Seite "Fehlersuche"
 size_t g_runStart = 0;                          // erster Eintrag der laufenden Pruefung
+
+// Netzwerk-Gateways (Seite "Netzwerk-Gateways", INI-Abschnitt [Gateways])
+struct Gateway {
+    std::wstring name;
+    port::NetAddress a;
+    std::wstring result;                        // letzter Verbindungstest
+};
+std::vector<Gateway> g_gws;
+bool g_gwTesting = false;
+
+std::wstring GatewayLabel(const Gateway& g)
+{
+    const std::wstring n = port::NetworkName(g.a);
+    return g.name.empty() ? n : g.name + L" – " + n;
+}
+
+// Relay-Impulsadapter: Stand der letzten Ablesung auf der Seite "Impulsadapter"
+relay::State g_rl;
+bool g_rlHave = false;                          // g_rl gilt fuer Anschluss g_rlPort und Adresse g_rlAddr
+std::wstring g_rlWhy, g_rlHint, g_rlAddr, g_rlPort;
+bool g_rlNowAuto = true;                        // Uhrzeitfeld folgt der PC-Uhr (nicht von Hand geaendert)
+std::vector<uint8_t> g_rlMed;                   // Medium-Codes der Auswahlliste
+
+// Funkzaehler (wM-Bus): ein Eintrag je Zaehler mit dem zuletzt empfangenen Telegramm
+struct RadioMeter {
+    std::wstring id, man;                       // Kennnummer, Hersteller (3 Buchstaben)
+    wmbus::Info info;
+    Bytes frame;
+    std::vector<Bytes> recent;                  // die letzten Telegramme: lehren nach dem Eintragen des Schluessels den Aufbau der Kompakttelegramme
+    bool haveRssi = false;
+    int rssi = 0, count = 0;
+    std::wstring when, source;
+};
+std::vector<RadioMeter> g_rm;
+wmbus::Decoder g_rdec;
+std::vector<wmbus::KeyEntry> g_keys;            // MBusConfBox-wmbus.csv
+std::vector<port::PortInfo> g_radioPorts;
+
+struct RadioJob {                               // gehoert dem Empfangs-Thread, solange er laeuft
+    std::wstring port;
+    wmbus::StickType type = wmbus::StickType::IM871A;
+    wmbus::LinkMode mode = wmbus::LinkMode::C1T1;
+    bool de = true;
+    std::atomic<bool> stop{ false };
+};
+struct RadioMsg {                               // vom Empfangs-Thread: 0 gestartet, 1 Telegramm, 2 Fehler/Ende, 3 beendet
+    int kind = 0;
+    std::wstring text, when;
+    wmbus::Received rx;
+};
+std::unique_ptr<RadioJob> g_radio;
+HANDLE g_radioThread = nullptr;
+std::wstring g_radioInfo;
+int g_radioCount = 0;
 
 // Zyklisches Auslesen (Dauerbetrieb): liest die Zaehler in festen Abstaenden und haengt die Werte an die Verlaufsdatei
 struct Cycle {
@@ -289,6 +368,10 @@ void LoadSettings()
     s.dgDur = std::clamp(IniInt(L"DiagLineDuration", 1), 0, (int)_countof(kLineSec) - 1);
     s.dgCount = std::clamp(IniInt(L"DiagRequests", 1), 0, (int)_countof(kQualCount) - 1);
     s.dgCompare = IniBool(L"DiagCompareBauds", false);
+    s.wmPort = IniStr(L"RadioPort", L"");
+    s.wmStick = std::clamp(IniInt(L"RadioStick", 0), 0, (int)wmbus::StickType::Count - 1);
+    s.wmMode = std::clamp(IniInt(L"RadioMode", 0), 0, (int)wmbus::LinkMode::Count - 1);
+    s.rlChan = std::clamp(IniInt(L"RelayChannel", 0), 0, 4);
     s.lang = IniStr(L"Language", L"auto");
     s.theme = ParseThemeMode(IniStr(L"Theme", L"system"));
     s.x = IniInt(L"X", INT_MIN);
@@ -339,6 +422,10 @@ void SaveSettings()
     IniSet(L"DiagLineDuration", s.dgDur);
     IniSet(L"DiagRequests", s.dgCount);
     IniSet(L"DiagCompareBauds", s.dgCompare);
+    IniSet(L"RadioPort", s.wmPort);
+    IniSet(L"RadioStick", s.wmStick);
+    IniSet(L"RadioMode", s.wmMode);
+    IniSet(L"RelayChannel", s.rlChan);
     IniSet(L"Language", s.lang);
     IniSet(L"Theme", ThemeModeName(s.theme));
     if (s.x != INT_MIN) {
@@ -358,6 +445,7 @@ void ResolveLanguage()
     if (_wcsicmp(l.c_str(), L"de") == 0) g_de = true;
     else if (_wcsicmp(l.c_str(), L"en") == 0) g_de = false;
     else g_de = PRIMARYLANGID(GetUserDefaultUILanguage()) == LANG_GERMAN;
+    port::SetLanguage(g_de);                    // Fehlertexte der Gateways
 }
 
 // ----------------------------------------------------------------------- Hersteller und Geraete
@@ -575,6 +663,53 @@ void FillCombos()
         if (i == 0) return std::wstring(TR("unverändert", "unchanged"));
         return Fmt(L"%02X – %s", g_medCodes[i], mbus::MediumName(g_medCodes[i], g_de).c_str());
     });
+    g_rlMed.assign(g_medCodes.begin() + 1, g_medCodes.end());
+    refill(u.rlMed, (int)g_rlMed.size(), [](int i) { return Fmt(L"%02X – %s", g_rlMed[i], mbus::MediumName(g_rlMed[i], g_de).c_str()); });
+    refill(u.rlUnit, (int)relay::Units().size(), [](int i) {
+        const uint8_t v = relay::Units()[i].vif;
+        return Fmt(L"%s   (VIF %02X)", relay::UnitText(v).c_str(), v);
+    });
+    refill(u.rlChan, 5, [](int i) { return i == 0 ? std::wstring(TR("automatisch", "automatic")) : Fmt(TR("Eingang %d", "input %d"), i); });
+    refill(u.gwMode, 2, [](int i) {
+        return std::wstring(i == 0 ? TR("transparent (Baudrate im Gateway)", "transparent (baud rate in the gateway)")
+                                   : TR("RFC 2217 (stellt die Baudrate selbst ein)", "RFC 2217 (sets the baud rate itself)"));
+    });
+    refill(u.wmStick, (int)wmbus::StickType::Count, [](int i) { return wmbus::StickName((wmbus::StickType)i); });
+    refill(u.wmMode, (int)wmbus::LinkMode::Count, [](int i) { return wmbus::LinkModeName((wmbus::LinkMode)i, g_de); });
+}
+
+int DropWidth(HWND cb, const std::vector<port::PortInfo>& ports)
+{
+    HDC dc = GetDC(cb);
+    HGDIOBJ old = SelectObject(dc, g_fUi);
+    int w = 0;
+    for (const auto& p : ports) {
+        SIZE sz{};
+        GetTextExtentPoint32W(dc, p.label.c_str(), (int)p.label.size(), &sz);
+        w = std::max(w, (int)sz.cx);
+    }
+    SelectObject(dc, old);
+    ReleaseDC(cb, dc);
+    return w + S(30);
+}
+
+// Funkstick: dieselben COM-Anschluesse wie oben, dazu der Funk-Simulator (Standard, solange nichts gewaehlt ist)
+void FillRadioPorts(const std::vector<port::PortInfo>& com)
+{
+    if (!u.wmPort) return;
+    std::wstring cur = g_set.wmPort.empty() ? L"SIM" : g_set.wmPort;
+    const int sel = ComboSel(u.wmPort);
+    if (sel >= 0 && sel < (int)g_radioPorts.size()) cur = g_radioPorts[sel].name;
+    g_radioPorts = com;
+    g_radioPorts.push_back({ L"SIM", TR("SIM – Funk-Simulator (Beispielzähler)", "SIM – radio simulator (sample meters)") });
+    SendMessageW(u.wmPort, CB_RESETCONTENT, 0, 0);
+    int pick = (int)g_radioPorts.size() - 1;
+    for (int i = 0; i < (int)g_radioPorts.size(); ++i) {
+        SendMessageW(u.wmPort, CB_ADDSTRING, 0, (LPARAM)g_radioPorts[i].label.c_str());
+        if (_wcsicmp(g_radioPorts[i].name.c_str(), cur.c_str()) == 0) pick = i;
+    }
+    SendMessageW(u.wmPort, CB_SETCURSEL, pick, 0);
+    SendMessageW(u.wmPort, CB_SETDROPPEDWIDTH, DropWidth(u.wmPort, g_radioPorts), 0);
 }
 
 void FillPorts()
@@ -582,7 +717,9 @@ void FillPorts()
     std::wstring cur;
     int sel = ComboSel(u.port);
     if (sel >= 0 && sel < (int)g_ports.size()) cur = g_ports[sel].name;
-    g_ports = port::Enumerate();
+    const std::vector<port::PortInfo> com = port::Enumerate();
+    g_ports = com;
+    for (const Gateway& g : g_gws) g_ports.push_back({ port::NetworkName(g.a), GatewayLabel(g) });     // Seite "Netzwerk-Gateways"
     g_ports.push_back({ L"SIM", TR("SIM – Simulator (ohne Zähler ausprobieren)", "SIM – simulator (try without a meter)") });
     // zuerst der zuletzt gewaehlte Anschluss (kommt z. B. nach dem Wiedereinstecken zurueck; auch der Simulator)
     for (const auto& pi : g_ports)
@@ -595,17 +732,8 @@ void FillPorts()
     }
     SendMessageW(u.port, CB_SETCURSEL, pick, 0);
     // aufgeklappte Liste so breit, dass lange Geraetenamen ganz lesbar sind
-    HDC dc = GetDC(u.port);
-    HGDIOBJ old = SelectObject(dc, g_fUi);
-    int w = 0;
-    for (const auto& p : g_ports) {
-        SIZE sz{};
-        GetTextExtentPoint32W(dc, p.label.c_str(), (int)p.label.size(), &sz);
-        w = std::max(w, (int)sz.cx);
-    }
-    SelectObject(dc, old);
-    ReleaseDC(u.port, dc);
-    SendMessageW(u.port, CB_SETDROPPEDWIDTH, w + S(30), 0);
+    SendMessageW(u.port, CB_SETDROPPEDWIDTH, DropWidth(u.port, g_ports), 0);
+    FillRadioPorts(com);
 }
 
 // ----------------------------------------------------------------------- Protokoll und Statuszeile
@@ -657,8 +785,8 @@ void ShowPage(int p)
         if (c.page >= 0) ShowWindow(c.h, c.page == p ? SW_SHOWNA : SW_HIDE);
     UpdatePreview();
     UpdateDiagSim();
-    if (ListView_GetNextItem(u.nav, -1, LVNI_SELECTED) != p) {
-        ListView_SetItemState(u.nav, p, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
+    if (ListView_GetNextItem(u.nav, -1, LVNI_SELECTED) != NavRow(p)) {
+        ListView_SetItemState(u.nav, NavRow(p), LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
     }
 }
 
@@ -674,7 +802,7 @@ void UpdateNavDriverMark()
 {
     std::wstring s = TR("Adapter und Treiber", "Adapters and drivers");
     if (AnyNeedsDriver()) s += L"  (!)";
-    ListView_SetItemText(u.nav, PgDrivers, 0, (LPWSTR)s.c_str());
+    ListView_SetItemText(u.nav, NavRow(PgDrivers), 0, (LPWSTR)s.c_str());
 }
 
 void FillNav()
@@ -683,11 +811,12 @@ void FillNav()
     const wchar_t* names[PgCount] = {
         TR("Auslesen", "Read"), TR("Bus durchsuchen", "Scan bus"), TR("Zählerliste", "Meter list"), TR("Adresse und Kennung", "Address and ID"),
         TR("Befehle", "Commands"), TR("Datensatz schreiben", "Write record"), TR("Eigenes Telegramm", "Own telegram"),
-        TR("Adapter und Treiber", "Adapters and drivers"), TR("Fehlersuche", "Troubleshooting"),
+        TR("Adapter und Treiber", "Adapters and drivers"), TR("Fehlersuche", "Troubleshooting"), TR("Netzwerk-Gateways", "Network gateways"),
+        TR("Impulsadapter (Relay)", "Pulse adapters (Relay)"), TR("Funkzähler (wM-Bus)", "Radio meters (wM-Bus)"),
     };
-    for (int i = 0; i < PgCount; ++i) SetCell(u.nav, i, 0, names[i]);
+    for (int r = 0; r < PgCount; ++r) SetCell(u.nav, r, 0, names[kNavOrder[r]]);
     UpdateNavDriverMark();
-    ListView_SetItemState(u.nav, g_page, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
+    ListView_SetItemState(u.nav, NavRow(g_page), LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
 }
 
 std::wstring InfoText()
@@ -776,6 +905,13 @@ void FillAdapters();
 void FillMeters();
 void UpdateCycleUi();
 void FillFindings();
+void FillGateways();
+void RedecodeRadio();
+void ShowRelayState();
+void UpdateRelayPreview();
+void UpdateRelayButtons(bool busy);
+void UpdateRadioButtons();
+std::wstring RadioIdleText();
 
 void UpdateTexts()
 {
@@ -794,6 +930,11 @@ void UpdateTexts()
                            TR("Hinweis", "Note") });
     SetColumns(u.drList, { TR("Anschluss", "Port"), TR("Gerät", "Device"), TR("Baustein", "Chip"), L"USB-ID", TR("Treiber", "Driver"),
                            TR("Zustand", "State"), TR("Energiesparen", "Power saving") });
+    SetColumns(u.gwList, { L"Name", TR("Adresse", "Address"), L"Port", TR("Betriebsart", "Mode"), TR("Verbindungstest", "Connection test") });
+    SetColumns(u.wmList, { TR("Kennnummer", "ID"), TR("Hersteller", "Manufacturer"), TR("Gerät", "Device"), TR("Zählerstand", "Reading"),
+                           TR("Verschlüsselung", "Encryption"), TR("Empfang", "Signal"), TR("Anzahl", "Count"), TR("Zuletzt", "Last") });
+    SetColumns(u.wmRecs, { L"Nr", TR("Größe", "Quantity"), TR("Wert", "Value"), TR("Einheit", "Unit"), TR("Funktion", "Function"),
+                           TR("Speicher", "Storage"), TR("Tarif", "Tariff"), TR("Zusatz", "Extension") });
     FillCombos();
     FillNav();
     // Simulator-Eintrag der Portliste uebersetzen
@@ -806,6 +947,12 @@ void UpdateTexts()
     SendMessageW(u.scList, WM_SETREDRAW, TRUE, 0);
     g_cyc.info.clear();
     UpdateCycleUi();
+    FillGateways();
+    RedecodeRadio();
+    ShowRelayState();
+    UpdateRelayPreview();
+    UpdateRadioButtons();
+    if (!g_radio) SetWindowTextW(u.wmStatus, RadioIdleText().c_str());
 }
 
 // ----------------------------------------------------------------------- Datensatz bauen
@@ -913,7 +1060,8 @@ void ShowFinding();
 void SetRunning(bool on)
 {
     for (const Ctl& c : g_ctl) {
-        if (c.h == u.cancel || c.page == PgDrivers) continue;
+        // Treiber- und Funkseite laufen unabhaengig; die Impulsadapter-Knoepfe haengen vom gelesenen Modell ab
+        if (c.h == u.cancel || c.page == PgDrivers || c.page == PgWmbus || c.page == PgRelay) continue;
         wchar_t cls[32];
         GetClassNameW(c.h, cls, 32);
         if (_wcsicmp(cls, WC_BUTTONW) == 0 && (GetWindowLongW(c.h, GWL_STYLE) & BS_TYPEMASK) == BS_PUSHBUTTON) {
@@ -927,6 +1075,8 @@ void SetRunning(bool on)
     EnableWindow(u.cancel, on);
     HMENU m = GetMenu(g_wnd);
     EnableMenuItem(m, IDM_READ, on ? MF_GRAYED : MF_ENABLED);
+    UpdateRelayButtons(on);
+    if (!on && g_gwTesting) EnableWindow(u.gwTest, FALSE);
     UpdateCycleUi();
     if (!on) ShowFinding();                     // Abhilfe-Knopf nur, wenn die gewaehlte Zeile eine hat
 }
@@ -994,15 +1144,26 @@ void StartJob(const std::wstring& title, std::function<Result(mbus::Master&)> wo
         if (!quiet) SetStatus(0, TR("Bitte warten – der Treiber wird gerade installiert …", "Please wait – the driver is being installed …"));
         return;
     }
+    if (g_gwTesting) {
+        if (!quiet) SetStatus(0, TR("Bitte warten – das Gateway wird gerade geprüft …", "Please wait – the gateway is being tested …"));
+        return;
+    }
     auto j = std::make_unique<Job>();
     if (!CollectOptions(j->opt, j->port)) return;
+    if (g_radio && !port::IsSimulator(j->port) && _wcsicmp(g_radio->port.c_str(), j->port.c_str()) == 0) {
+        if (!quiet)
+            MsgBox(Fmt(TR("%s ist gerade vom Funkempfang belegt (Seite „Funkzähler“).", "%s is in use by radio reception (page “Radio meters”)."),
+                       j->port.c_str()),
+                   MB_OK | MB_ICONWARNING);
+        return;
+    }
     if (!g_dev || _wcsicmp(g_devName.c_str(), j->port.c_str()) != 0) {
         if (g_dev) g_dev->Close();
-        g_dev = port::IsSimulator(j->port) ? port::CreateSimulator() : port::CreateSerial(j->port);
+        g_dev = port::Create(j->port);
         g_devName = j->port;
     }
     j->dev = g_dev.get();
-    j->opt.keepOpen = true;
+    j->opt.keepOpen = !port::IsNetwork(j->port);   // Gateways nach jedem Auftrag freigeben: viele nehmen nur eine Verbindung an
     j->quiet = quiet;
     j->title = title;
     j->work = std::move(work);
@@ -1042,7 +1203,7 @@ void OpenPortEarly()
 {
     if (g_thread) return;
     int pi = ComboSel(u.port);
-    if (pi < 0 || pi >= (int)g_ports.size() || port::IsSimulator(g_ports[pi].name)) return;
+    if (pi < 0 || pi >= (int)g_ports.size() || port::IsSimulator(g_ports[pi].name) || port::IsNetwork(g_ports[pi].name)) return;
     if (g_dev && g_dev->IsOpen() && _wcsicmp(g_devName.c_str(), g_ports[pi].name.c_str()) == 0) return;
     StartJob(TR("Anschluss öffnen", "Open port"), [](mbus::Master&) { return Result::Ok; }, nullptr, false, true);
 }
@@ -1530,8 +1691,31 @@ int BaudIndex(int baud)
 }
 
 // Baudrate des Zaehlers an der Adresse oben suchen und oben einstellen
+// Ueber ein transparentes Gateway laesst sich die Baudrate weder suchen noch umstellen (sie ist im Gateway fest eingestellt)
+bool RefuseOnTransparentGateway(bool search)
+{
+    const int pi = ComboSel(u.port);
+    port::NetAddress a;
+    if (pi < 0 || pi >= (int)g_ports.size() || !port::ParseNetworkName(g_ports[pi].name, a) || a.rfc2217) return false;
+    MsgBox(search ? std::wstring(TR("Über ein transparentes Gateway lässt sich die Baudrate nicht suchen: Das Gateway sendet immer mit der Baudrate, "
+                        "die in ihm eingestellt ist.\n\nAbhilfe: im Gateway eine andere Baudrate einstellen und erneut lesen, das Gateway "
+                        "mit RFC 2217 anlegen (Seite „Netzwerk-Gateways“) oder einen Pegelwandler direkt am PC verwenden.",
+                        "The baud rate cannot be searched through a transparent gateway: it always sends at the baud rate set in the "
+                        "gateway.\n\nRemedy: set another baud rate in the gateway and read again, add the gateway with RFC 2217 "
+                        "(page “Network gateways”) or use a level converter on the PC."))
+                  : std::wstring(TR("Über ein transparentes Gateway wird die Baudrate des Zählers nicht umgestellt: Danach wäre er nicht mehr "
+                        "erreichbar, weil das Gateway weiter mit der alten Baudrate sendet.\n\nAbhilfe: das Gateway mit RFC 2217 "
+                        "anlegen (Seite „Netzwerk-Gateways“) oder einen Pegelwandler direkt am PC verwenden.",
+                        "The meter's baud rate is not changed through a transparent gateway: the meter would then be unreachable "
+                        "because the gateway keeps sending at the old baud rate.\n\nRemedy: add the gateway with RFC 2217 (page "
+                        "“Network gateways”) or use a level converter on the PC.")),
+           MB_OK | MB_ICONINFORMATION);
+    return true;
+}
+
 void StartBaudSearch()
 {
+    if (RefuseOnTransparentGateway(true)) return;
     mbus::Target t;
     if (!CollectTarget(t, true)) return;
     auto found = std::make_shared<int>(0);
@@ -1635,22 +1819,25 @@ void WriteBaud()
     int bi = ComboSel(u.idBaud);
     if (bi < 0) return;
     int nb = kBauds[bi];
+    if (RefuseOnTransparentGateway(false)) return;
     mbus::Target t;
     if (!CollectTarget(t, false)) return;
     StartJob(Fmt(TR("Baudrate %d einstellen", "Set baud rate %d"), nb), [t, nb](mbus::Master& m) { return m.ChangeBaud(t, nb); },
              [bi] { SendMessageW(u.baud, CB_SETCURSEL, bi, 0); });
 }
 
+std::wstring ProtectWarning()
+{
+    return TR("Schreibschutz setzen (0F 55)?\n\nDanach nimmt das Gerät keine Einstellungen mehr an. Aufheben lässt sich der Schutz nur mit "
+              "der Unprotect-Taste im verplombten Gehäuse (Plombe öffnen).",
+              "Set write protection (0F 55)?\n\nAfterwards the device no longer accepts settings. The protection can only be removed with "
+              "the Unprotect button inside the sealed housing (break the seal).");
+}
+
 void RelayCommand(int which)
 {
     // 0 einfrieren, 1 langes Telegramm, 2 kurzes Telegramm, 3 Schreibschutz
-    if (which == 3 &&
-        MsgBox(TR("Schreibschutz setzen (0F 55)?\n\nDanach nimmt das Gerät keine Einstellungen mehr an. Ob und wie sich der Schutz "
-                  "wieder aufheben lässt, ist nicht bekannt.",
-                  "Set write protection (0F 55)?\n\nAfterwards the device no longer accepts settings. Whether and how the protection "
-                  "can be removed again is not known."),
-               MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES)
-        return;
+    if (which == 3 && MsgBox(ProtectWarning(), MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES) return;
     const wchar_t* titles[] = { TR("Werte einfrieren", "Freeze values"), TR("Langes Telegramm", "Long telegram"),
                                 TR("Kurzes Telegramm", "Short telegram"), TR("Schreibschutz", "Write protection") };
     StartWrite(titles[which], [which](mbus::Master& m, uint8_t a) {
@@ -2776,7 +2963,13 @@ void Help()
               "installiert ihn über Windows Update. Dort lässt sich auch das Energiesparen des Adapters abschalten, damit die Busspannung "
               "eingeschaltet bleibt.\n"
               "7. Findet die Zentrale einen Zähler nicht oder ist die Leitung gestört, hilft die Seite „Fehlersuche“: ein Assistent, "
-              "der Schritt für Schritt die Ursache sucht, ein Leitungstest, ein Verbindungstest mit Antwortzeiten und die Baudraten am Bus.\n\n"
+              "der Schritt für Schritt die Ursache sucht, ein Leitungstest, ein Verbindungstest mit Antwortzeiten und die Baudraten am Bus.\n"
+              "8. Pegelwandler mit Netzwerkanschluss trägt man unter „Netzwerk-Gateways“ ein; danach stehen sie oben unter „Anschluss“. "
+              "Bei transparenten Gateways stellt man Baudrate und Parität (8E1) im Gateway ein, mit RFC 2217 stellt MBusConfBox sie selbst ein.\n"
+              "9. „Impulsadapter (Relay)“ liest und stellt PadPuls M1, M2 und M4 ein: Impulswert, Zählerstand, Tarif, Pulsabtastung, "
+              "Uhrzeit und Stichtag.\n"
+              "10. „Funkzähler (wM-Bus)“ empfängt Funkzähler über einen USB-Stick (iM871A, AMB8465 oder CUL). Verschlüsselte Zähler brauchen "
+              "ihren AES-Schlüssel; MBusConfBox speichert ihn im Klartext in MBusConfBox-wmbus.csv neben dem Programm.\n\n"
               "Alle gesendeten und empfangenen Telegramme stehen unten im Protokoll.",
               "How it works:\n\n"
               "1. Connect a level converter (M-Bus master) or an optical head and choose the COM port above. "
@@ -2793,7 +2986,13 @@ void Help()
               "installs it via Windows Update. There you can also turn off the adapter’s power saving so that the bus voltage "
               "stays on.\n"
               "7. If the central unit does not find a meter or the line is disturbed, the page “Troubleshooting” helps: an assistant that "
-              "looks for the cause step by step, a line test, a connection test with reply times and the baud rates on the bus.\n\n"
+              "looks for the cause step by step, a line test, a connection test with reply times and the baud rates on the bus.\n"
+              "8. Level converters with a network port are entered under “Network gateways”; they then appear above under “Port”. "
+              "With transparent gateways you set baud rate and parity (8E1) in the gateway, with RFC 2217 MBusConfBox sets them itself.\n"
+              "9. “Pulse adapters (Relay)” reads and configures PadPuls M1, M2 and M4: pulse value, counter, tariff, pulse sampling, "
+              "time and due date.\n"
+              "10. “Radio meters (wM-Bus)” receives radio meters via a USB stick (iM871A, AMB8465 or CUL). Encrypted meters need "
+              "their AES key; MBusConfBox stores it in plain text in MBusConfBox-wmbus.csv next to the program.\n\n"
               "All sent and received telegrams are listed in the log at the bottom."),
            MB_OK | MB_ICONINFORMATION);
 }
@@ -2803,19 +3002,21 @@ void About()
     MsgBox(Fmt(TR("%s %s (Build %d)\n\nM-Bus-Zähler nach EN 13757 auslesen und einstellen: Datensätze im Klartext, Bus-Suche über "
                   "Primär- und Sekundäradressen und Baudrate, Zählerliste mit Stichtagsablesung als CSV, zyklisches Auslesen mit Verlaufsdatei, "
                   "Adresse, Kennnummer, Medium und Baudrate ändern, eigene Telegramme, Fehlersuche (Assistent, Leitungstest, "
-                  "Verbindungsqualität, Baudraten am Bus, Diagnosebericht).\n\n"
+                  "Verbindungsqualität, Baudraten am Bus, Diagnosebericht), Netzwerk-Gateways (TCP und RFC 2217), Relay-Impulsadapter "
+                  "PadPuls M1/M2/M4 und Funkzähler (wM-Bus mit AES-Entschlüsselung).\n\n"
                   "Eigene Entwicklung (Clean-Room); Abläufe und Zeitverhalten nach einer Analyse von MBConf.\n\n"
-                  "Portabel: Einstellungen (MBusConfBox.ini), Zählerliste (MBusConfBox-meters.csv) und Verlauf (MBusConfBox-history.csv) "
-                  "liegen neben dem Programm. "
+                  "Portabel: Einstellungen (MBusConfBox.ini), Zählerliste (MBusConfBox-meters.csv), Verlauf (MBusConfBox-history.csv) "
+                  "und die AES-Schlüssel der Funkzähler (MBusConfBox-wmbus.csv, Klartext) liegen neben dem Programm. "
                   "Keine Aktualisierungsprüfung; ins "
                   "Internet geht nur die Treibersuche über Windows Update, und nur auf Knopfdruck.\n\n\u00A9 2026 justbox, MIT-Lizenz",
                   "%s %s (build %d)\n\nRead and configure M-Bus meters according to EN 13757: records in plain text, bus scan via "
                   "primary and secondary addresses and baud rate, meter list with due-date reading as CSV, cyclic reading with a history "
                   "file, change address, ID, medium and baud rate, own telegrams, troubleshooting (assistant, line test, "
-                  "connection quality, baud rates on the bus, diagnosis report).\n\n"
+                  "connection quality, baud rates on the bus, diagnosis report), network gateways (TCP and RFC 2217), Relay pulse adapters "
+                  "PadPuls M1/M2/M4 and radio meters (wM-Bus with AES decryption).\n\n"
                   "Own development (clean room); procedures and timing based on an analysis of MBConf.\n\n"
-                  "Portable: settings (MBusConfBox.ini), meter list (MBusConfBox-meters.csv) and history (MBusConfBox-history.csv) "
-                  "are stored next to the program. "
+                  "Portable: settings (MBusConfBox.ini), meter list (MBusConfBox-meters.csv), history (MBusConfBox-history.csv) "
+                  "and the AES keys of radio meters (MBusConfBox-wmbus.csv, plain text) are stored next to the program. "
                   "No update check; only the "
                   "driver search via Windows Update goes online, and only when you click it.\n\n\u00A9 2026 justbox, MIT license"),
                APP_NAME, APP_VERSION, APP_BUILD),
@@ -3249,6 +3450,1122 @@ void ClearFindings()
 
 // ----------------------------------------------------------------------- Anordnung
 
+// ----------------------------------------------------------------------- Netzwerk-Gateways
+
+void LoadGateways()
+{
+    g_gws.clear();
+    const std::wstring ini = IniPath();
+    const int n = std::clamp((int)GetPrivateProfileIntW(L"Gateways", L"Count", 0, ini.c_str()), 0, 200);
+    for (int i = 1; i <= n; ++i) {
+        wchar_t b[1024];
+        GetPrivateProfileStringW(L"Gateways", (L"Address" + std::to_wstring(i)).c_str(), L"", b, _countof(b), ini.c_str());
+        Gateway g;
+        if (!port::ParseNetworkName(b, g.a)) continue;
+        GetPrivateProfileStringW(L"Gateways", (L"Name" + std::to_wstring(i)).c_str(), L"", b, _countof(b), ini.c_str());
+        g.name = Trim(b);
+        g_gws.push_back(std::move(g));
+    }
+}
+
+void SaveGateways()
+{
+    const std::wstring ini = IniPath();
+    WritePrivateProfileStringW(L"Gateways", nullptr, nullptr, ini.c_str());          // Abschnitt neu schreiben
+    WritePrivateProfileStringW(L"Gateways", L"Count", std::to_wstring(g_gws.size()).c_str(), ini.c_str());
+    for (size_t i = 0; i < g_gws.size(); ++i) {
+        const std::wstring n = std::to_wstring(i + 1);
+        WritePrivateProfileStringW(L"Gateways", (L"Name" + n).c_str(), g_gws[i].name.c_str(), ini.c_str());
+        WritePrivateProfileStringW(L"Gateways", (L"Address" + n).c_str(), port::NetworkName(g_gws[i].a).c_str(), ini.c_str());
+    }
+}
+
+std::wstring FirstLine(const std::wstring& s)
+{
+    const size_t n = s.find_first_of(L"\r\n");
+    return n == std::wstring::npos ? s : s.substr(0, n);
+}
+
+// Liste neu fuellen (ohne Auswahl: die Felder darunter behalten, was gerade eingetippt ist)
+void FillGateways()
+{
+    if (!u.gwList) return;
+    SendMessageW(u.gwList, WM_SETREDRAW, FALSE, 0);
+    ListView_DeleteAllItems(u.gwList);
+    for (int i = 0; i < (int)g_gws.size(); ++i) {
+        const Gateway& g = g_gws[i];
+        SetCell(u.gwList, i, 0, g.name.empty() ? g.a.host : g.name);
+        SetCell(u.gwList, i, 1, g.a.host);
+        SetCell(u.gwList, i, 2, std::to_wstring(g.a.port));
+        SetCell(u.gwList, i, 3, g.a.rfc2217 ? std::wstring(L"RFC 2217") : std::wstring(TR("transparent", "transparent")));
+        SetCell(u.gwList, i, 4, FirstLine(g.result));
+    }
+    SendMessageW(u.gwList, WM_SETREDRAW, TRUE, 0);
+    InvalidateRect(u.gwList, nullptr, TRUE);
+}
+
+int SelectedGateway()
+{
+    const int i = ListView_GetNextItem(u.gwList, -1, LVNI_SELECTED);
+    return i >= 0 && i < (int)g_gws.size() ? i : -1;
+}
+
+void SelectGatewayRow(int i)
+{
+    ListView_SetItemState(u.gwList, -1, 0, LVIS_SELECTED);
+    if (i < 0) return;
+    ListView_SetItemState(u.gwList, i, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
+    ListView_EnsureVisible(u.gwList, i, FALSE);
+}
+
+void ShowGatewayFields()
+{
+    const int i = SelectedGateway();
+    if (i < 0) return;
+    const Gateway& g = g_gws[i];
+    SetWindowTextW(u.gwName, g.name.c_str());
+    SetWindowTextW(u.gwHost, g.a.host.c_str());
+    SetWindowTextW(u.gwPort, std::to_wstring(g.a.port).c_str());
+    SendMessageW(u.gwMode, CB_SETCURSEL, g.a.rfc2217 ? 1 : 0, 0);
+    SetWindowTextW(u.gwResult, Crlf(g.result).c_str());
+}
+
+bool CollectGatewayFields(Gateway& g)
+{
+    g = Gateway{};
+    g.name = Trim(GetText(u.gwName));
+    std::wstring host = Trim(GetText(u.gwHost));
+    if (host.size() > 2 && host.front() == L'[' && host.back() == L']') host = host.substr(1, host.size() - 2);
+    unsigned long long p = 0;
+    if (!ParseUInt(GetText(u.gwPort), p, 65535) || p == 0) {
+        MsgBox(TR("TCP-Port des Gateways: 1 bis 65535. Er steht in den Einstellungen des Gateways (oft 10001, 4001 oder 23).",
+                  "TCP port of the gateway: 1 to 65535. It is listed in the gateway's settings (often 10001, 4001 or 23)."),
+               MB_OK | MB_ICONWARNING);
+        SetFocus(u.gwPort);
+        return false;
+    }
+    port::NetAddress a;
+    a.host = host;
+    a.port = (int)p;
+    a.rfc2217 = ComboSel(u.gwMode) == 1;
+    if (host.empty() || !port::ParseNetworkName(port::NetworkName(a), g.a)) {
+        MsgBox(TR("Adresse: IP-Adresse oder Rechnername des Gateways, z. B. 192.168.1.50.", "Address: IP address or host name of the gateway, e.g. 192.168.1.50."),
+               MB_OK | MB_ICONWARNING);
+        SetFocus(u.gwHost);
+        return false;
+    }
+    return true;
+}
+
+int FindGateway(const std::wstring& name, int skip = -1)
+{
+    for (int i = 0; i < (int)g_gws.size(); ++i)
+        if (i != skip && _wcsicmp(port::NetworkName(g_gws[i].a).c_str(), name.c_str()) == 0) return i;
+    return -1;
+}
+
+// Gateway geaendert oder entfernt (oder wird getestet): eine noch offene Verbindung trennen
+void DropGatewayPort(const std::wstring& name)
+{
+    if (g_thread || !g_dev || _wcsicmp(g_devName.c_str(), name.c_str()) != 0) return;
+    g_dev->Close();
+    g_dev.reset();
+    g_devName.clear();
+}
+
+void GatewaysChanged()
+{
+    SaveGateways();
+    FillPorts();
+    if (int pi = ComboSel(u.port); pi >= 0 && pi < (int)g_ports.size()) g_set.port = g_ports[pi].name;
+    UpdatePortStatus();
+    UpdateDiagSim();
+}
+
+void AddGateway()
+{
+    Gateway g;
+    if (!CollectGatewayFields(g)) return;
+    if (FindGateway(port::NetworkName(g.a)) >= 0) {
+        MsgBox(TR("Dieses Gateway steht schon in der Liste.", "This gateway is already in the list."), MB_OK | MB_ICONINFORMATION);
+        return;
+    }
+    g_gws.push_back(g);
+    FillGateways();
+    SelectGatewayRow((int)g_gws.size() - 1);
+    GatewaysChanged();
+    SetStatus(0, TR("Gateway hinzugefügt – oben unter „Anschluss“ wählbar", "Gateway added – selectable above under “Port”"));
+    LogUi(mbus::LogKind::Info, TR("Gateway hinzugefügt: ", "Gateway added: ") + GatewayLabel(g));
+}
+
+void ChangeGateway()
+{
+    const int i = SelectedGateway();
+    if (i < 0) {
+        MsgBox(TR("Bitte zuerst ein Gateway in der Liste markieren.", "Please select a gateway in the list first."), MB_OK | MB_ICONINFORMATION);
+        return;
+    }
+    Gateway g;
+    if (!CollectGatewayFields(g)) return;
+    const std::wstring oldName = port::NetworkName(g_gws[i].a), name = port::NetworkName(g.a);
+    if (FindGateway(name, i) >= 0) {
+        MsgBox(TR("Ein anderes Gateway der Liste hat schon diese Adresse.", "Another gateway in the list already has this address."), MB_OK | MB_ICONINFORMATION);
+        return;
+    }
+    if (_wcsicmp(oldName.c_str(), name.c_str()) == 0) g.result = g_gws[i].result;
+    DropGatewayPort(oldName);
+    if (_wcsicmp(g_set.port.c_str(), oldName.c_str()) == 0) g_set.port = name;      // oben gewaehlt: bleibt gewaehlt
+    g_gws[i] = g;
+    FillGateways();
+    SelectGatewayRow(i);
+    GatewaysChanged();
+    SetStatus(0, TR("Gateway geändert", "Gateway changed"));
+}
+
+void RemoveGateway()
+{
+    const int i = SelectedGateway();
+    if (i < 0 || g_thread) return;
+    if (MsgBox(Fmt(TR("Gateway „%s“ aus der Liste entfernen?", "Remove gateway “%s” from the list?"), GatewayLabel(g_gws[i]).c_str()),
+               MB_YESNO | MB_ICONQUESTION) != IDYES)
+        return;
+    DropGatewayPort(port::NetworkName(g_gws[i].a));
+    g_gws.erase(g_gws.begin() + i);
+    FillGateways();
+    GatewaysChanged();
+    SetStatus(0, TR("Gateway entfernt", "Gateway removed"));
+}
+
+void UseGateway()
+{
+    const int i = SelectedGateway();
+    if (i < 0 || g_thread) return;
+    const std::wstring name = port::NetworkName(g_gws[i].a);
+    for (int k = 0; k < (int)g_ports.size(); ++k)
+        if (_wcsicmp(g_ports[k].name.c_str(), name.c_str()) == 0) {
+            SendMessageW(u.port, CB_SETCURSEL, k, 0);
+            g_set.port = name;
+            UpdatePortStatus();
+            UpdateDiagSim();
+            SetStatus(0, TR("Oben gewählt: ", "Selected above: ") + GatewayLabel(g_gws[i]));
+            return;
+        }
+}
+
+struct GwTest {
+    std::wstring name, text;
+    int baud = 2400;
+    bool de = true, ok = false;
+};
+
+DWORD WINAPI GwTestProc(void* p)
+{
+    GwTest* t = (GwTest*)p;
+    t->ok = port::TestNetwork(t->name, t->baud, t->text, t->de);
+    if (!PostMessageW(g_wnd, WM_APP_GWTEST, 0, (LPARAM)t)) delete t;
+    return 0;
+}
+
+// Verbindung zum Gateway in den Feldern pruefen (auch vor dem Hinzufuegen)
+void TestGateway()
+{
+    if (g_gwTesting || g_thread) return;
+    Gateway g;
+    if (!CollectGatewayFields(g)) return;
+    const std::wstring name = port::NetworkName(g.a);
+    DropGatewayPort(name);                              // viele Gateways nehmen nur eine Verbindung gleichzeitig an
+    auto* t = new GwTest;
+    t->name = name;
+    t->baud = TopBaud();
+    t->de = g_de;
+    HANDLE th = CreateThread(nullptr, 0, GwTestProc, t, 0, nullptr);
+    if (!th) {
+        delete t;
+        return;
+    }
+    CloseHandle(th);
+    g_gwTesting = true;
+    EnableWindow(u.gwTest, FALSE);
+    SetWindowTextW(u.gwResult, (TR("Verbinde mit ", "Connecting to ") + name + L" …").c_str());
+    SetStatus(0, TR("Gateway prüfen …", "Testing gateway …"));
+    LogUi(mbus::LogKind::Info, TR("Gateway prüfen: ", "Testing gateway: ") + name);
+}
+
+void OnGatewayTested(const GwTest& t)
+{
+    g_gwTesting = false;
+    if (!g_thread) EnableWindow(u.gwTest, TRUE);
+    SetWindowTextW(u.gwResult, Crlf(t.text).c_str());
+    LogUi(t.ok ? mbus::LogKind::Info : mbus::LogKind::Error, t.name + L": " + t.text);
+    SetStatus(0, t.ok ? TR("Gateway erreichbar", "Gateway reachable") : TR("Gateway nicht erreichbar", "Gateway not reachable"));
+    const int i = FindGateway(t.name);
+    if (i >= 0) {
+        g_gws[i].result = t.text;
+        const std::wstring c = FirstLine(t.text);
+        ListView_SetItemText(u.gwList, i, 4, (LPWSTR)c.c_str());
+    }
+}
+
+// ----------------------------------------------------------------------- Impulsadapter (Relay PadPuls)
+
+std::wstring NowStamp()
+{
+    SYSTEMTIME t;
+    GetLocalTime(&t);
+    return Fmt(L"%02d.%02d.%04d %02d:%02d", t.wDay, t.wMonth, t.wYear, t.wHour, t.wMinute);
+}
+
+std::wstring DefaultDueText()
+{
+    SYSTEMTIME t;
+    GetLocalTime(&t);
+    return Fmt(L"31.12.%04d", t.wYear);
+}
+
+// "TT.MM.JJJJ" bzw. "TT.MM.JJJJ hh:mm"; Jahre 2000 bis 2127 (Datentyp F/G)
+bool ParseDateText(const std::wstring& s, relay::Date& d, bool withTime)
+{
+    d = relay::Date{};
+    int dd = 0, mm = 0, yy = 0, hh = 0, mi = 0;
+    const std::wstring t = Trim(s);
+    const int n = withTime ? swscanf_s(t.c_str(), L"%d.%d.%d %d:%d", &dd, &mm, &yy, &hh, &mi) : swscanf_s(t.c_str(), L"%d.%d.%d", &dd, &mm, &yy);
+    if (n != (withTime ? 5 : 3)) return false;
+    if (yy < 100) yy += 2000;
+    static const int dim[] = { 31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31 };
+    if (yy < 2000 || yy > 2127 || mm < 1 || mm > 12 || dd < 1 || dd > dim[mm - 1] || hh < 0 || hh > 23 || mi < 0 || mi > 59) return false;
+    if (mm == 2 && dd == 29 && !((yy % 4 == 0 && yy % 100 != 0) || yy % 400 == 0)) return false;
+    d.year = yy;
+    d.month = mm;
+    d.day = dd;
+    d.hour = hh;
+    d.minute = mi;
+    d.valid = true;
+    return true;
+}
+
+int RelayUnitIndex(uint8_t vif)
+{
+    const auto& us = relay::Units();
+    for (int i = 0; i < (int)us.size(); ++i)
+        if (us[i].vif == vif) return i;
+    return -1;
+}
+
+int RelayMedIndex(uint8_t med)
+{
+    for (int i = 0; i < (int)g_rlMed.size(); ++i)
+        if (g_rlMed[i] == med) return i;
+    return -1;
+}
+
+uint8_t RelayVif()
+{
+    const int i = ComboSel(u.rlUnit);
+    const auto& us = relay::Units();
+    return i >= 0 && i < (int)us.size() ? us[i].vif : 0x13;
+}
+
+void UpdateRelayPreview()
+{
+    if (!u.rlPulseTxt) return;
+    const uint8_t vif = RelayVif();
+    unsigned long long num = 0, den = 0, cnt = 0;
+    std::wstring pt;
+    if (ParseUInt(GetText(u.rlNum), num, 999) && ParseUInt(GetText(u.rlDen), den, 999) && den > 0)
+        pt = relay::PulseText((int)num, (int)den, vif, g_de);
+    SetWindowTextW(u.rlPulseTxt, pt.c_str());
+    std::wstring ct;
+    if (ParseUInt(GetText(u.rlCount), cnt, ~0ULL)) ct = TR("Stand: ", "Reading: ") + relay::CounterText(cnt, vif, g_de);
+    SetWindowTextW(u.rlCountTxt, ct.c_str());
+}
+
+void UpdateRelayButtons(bool busy)
+{
+    if (!u.rlWrite) return;
+    const bool idle = !busy;
+    const relay::Model m = g_rlHave ? g_rl.model : relay::Model::Unknown;
+    const bool m24 = m == relay::Model::M2 || m == relay::Model::M4, notM1 = m != relay::Model::M1;
+    EnableWindow(u.rlRead, idle);
+    const bool prot = g_rlHave && g_rl.WriteProtected();                // nimmt keine Einstellungen mehr an
+    EnableWindow(u.rlWrite, idle && g_rlHave && !prot);
+    for (HWND h : { u.rlFreeze, u.rlShort, u.rlLong }) EnableWindow(h, idle && m24);
+    EnableWindow(u.rlErase, idle && m24 && !prot);
+    EnableWindow(u.rlProt, idle && g_rlHave && !g_rl.WriteProtected());
+    EnableWindow(u.rlTarA, notM1);
+    EnableWindow(u.rlTarB, m == relay::Model::M4 || m == relay::Model::Unknown);
+    EnableWindow(u.rlSample, notM1);
+    EnableWindow(u.rlTime, notM1);
+    const bool t = notM1 && Checked(u.rlTime);
+    EnableWindow(u.rlNow, t);
+    EnableWindow(u.rlPcClock, idle && t);
+    EnableWindow(u.rlDue, t);
+}
+
+void ShowRelayState()
+{
+    if (!u.rlDev) return;
+    if (!g_rlHave) {
+        SetWindowTextW(u.rlDev, g_rlWhy.empty() ? TR("Noch nicht gelesen", "Not read yet") : g_rlWhy.c_str());
+        SetWindowTextW(u.rlInfo, !g_rlHint.empty() ? g_rlHint.c_str()
+                                 : TR("Oben Anschluss und Adresse des Impulsadapters wählen und „Lesen“ drücken. Schreiben geht erst danach: Hersteller, "
+                                      "Version und Eingang übernimmt MBusConfBox aus der Antwort des Geräts.",
+                                      "Choose the port and address of the pulse adapter above and press “Read”. Writing is possible only afterwards: "
+                                      "MBusConfBox takes the manufacturer, version and input from the device's reply."));
+        return;
+    }
+    const relay::State& s = g_rl;
+    std::wstring dev = Fmt(TR("%s · Version %02X · Kennnummer %s", "%s · version %02X · ID %s"), relay::ModelName(s.model).c_str(), s.version,
+                           mbus::BcdId(s.id).c_str());
+    if (relay::Ports(s.model) > 1) dev += Fmt(TR(" · Eingang %d von %d", " · input %d of %d"), s.port + 1, relay::Ports(s.model));
+    SetWindowTextW(u.rlDev, dev.c_str());
+    std::wstring t;
+    if (s.EepromError()) t += TR("EEPROM-Fehler – das Gerät muss neu eingestellt werden.  ", "EEPROM error – the device must be configured again.  ");
+    t += s.WriteProtected() ? TR("Schreibschutz gesetzt – das Gerät nimmt keine Einstellungen an.", "Write protection set – the device accepts no settings.")
+                            : TR("Kein Schreibschutz.", "No write protection.");
+    if (s.model != relay::Model::M1) {
+        t += L"  ·  ";
+        if (s.longMode) {
+            t += TR("Langes Telegramm", "Long telegram");
+            if (!s.fabNo.empty()) t += Fmt(TR(" · Fabriknummer %s", " · serial number %s"), s.fabNo.c_str());
+            if (s.monthly) t += Fmt(TR(" · %d Monatswerte", " · %d monthly values"), s.monthly);
+            if (!s.software.empty()) t += Fmt(TR(" · Software %s", " · software %s"), s.software.c_str());
+            if (s.errFlags > 0) t += Fmt(TR(" · Fehlerbits %02X", " · error bits %02X"), s.errFlags);
+        } else {
+            t += TR("Kurzes Telegramm (ohne Fabriknummer und Monatswerte)", "Short telegram (without serial number and monthly values)");
+        }
+        t += L"\n" + Fmt(TR("Uhr im Gerät %s", "Device clock %s"), relay::DateText(s.now, true).c_str());
+        if (s.haveDue)
+            t += Fmt(TR("  ·  Stichtag %s: %s", "  ·  due date %s: %s"), relay::DateText(s.lastDue, false).c_str(),
+                     relay::CounterText(s.dueValue, s.vif, g_de).c_str());
+        t += Fmt(TR("  ·  nächster Stichtag %s", "  ·  next due date %s"), relay::DateText(s.nextDue, false).c_str());
+    }
+    SetWindowTextW(u.rlInfo, t.c_str());
+}
+
+void OnRelayRead(Result r, const std::vector<mbus::Telegram>& ts, const std::wstring& addr, const std::wstring& portName)
+{
+    g_rlHave = false;
+    g_rlWhy.clear();
+    g_rlHint.clear();
+    relay::State s;
+    if (r != Result::Ok) {
+        g_rlWhy = std::wstring(TR("Lesen fehlgeschlagen: ", "Reading failed: ")) + mbus::ResultText(r, g_de);
+        if (addr == L"254" && (r == Result::Invalid || r == Result::Collision))
+            g_rlHint = TR("An Adresse 254 antworten alle Geräte am Bus gleichzeitig. 254 nur verwenden, wenn der Impulsadapter allein am "
+                          "Pegelwandler hängt – sonst seine Primär- oder Sekundäradresse eintragen (Seite „Bus durchsuchen“).",
+                          "All devices on the bus answer at address 254 at once. Use 254 only when the pulse adapter is the only device on "
+                          "the level converter – otherwise enter its primary or secondary address (page “Scan bus”).");
+    } else if (!relay::Parse(ts, s, g_rlWhy, g_de)) {
+        LogUi(mbus::LogKind::Warn, g_rlWhy);
+        SetStatus(0, g_rlWhy);
+    } else {
+        g_rl = s;
+        g_rlHave = true;
+        g_rlAddr = addr;
+        g_rlPort = portName;
+        SetWindowTextW(u.rlPrim, std::to_wstring(ts[0].address).c_str());
+        SetWindowTextW(u.rlId, mbus::BcdId(s.id).c_str());
+        SendMessageW(u.rlMed, CB_SETCURSEL, RelayMedIndex(s.medium), 0);
+        SendMessageW(u.rlUnit, CB_SETCURSEL, RelayUnitIndex(s.vif), 0);
+        SetWindowTextW(u.rlCount, std::to_wstring(s.counter).c_str());
+        if (s.haveInfo) {
+            SetWindowTextW(u.rlNum, std::to_wstring(s.numerator).c_str());
+            SetWindowTextW(u.rlDen, std::to_wstring(s.denominator).c_str());
+        }
+        SetCheck(u.rlTarA, s.tariffA);
+        SetCheck(u.rlTarB, s.tariffB);
+        SetCheck(u.rlSample, s.sampleLong);
+        SetWindowTextW(u.rlNow, NowStamp().c_str());
+        g_rlNowAuto = true;
+        const std::wstring due = s.nextDue.valid ? relay::DateText(s.nextDue, false) : DefaultDueText();
+        SetWindowTextW(u.rlDue, due.c_str());
+        SetStatus(0, Fmt(TR("Gelesen: %s, Kennnummer %s", "Read: %s, ID %s"), relay::ModelName(s.model).c_str(), mbus::BcdId(s.id).c_str()));
+    }
+    ShowRelayState();
+    UpdateRelayButtons(g_thread != nullptr);
+    UpdateRelayPreview();
+}
+
+std::wstring TopPortName()
+{
+    const int pi = ComboSel(u.port);
+    return pi >= 0 && pi < (int)g_ports.size() ? g_ports[pi].name : std::wstring();
+}
+
+void RelayRead()
+{
+    if (g_thread) return;
+    mbus::Target t;
+    if (!CollectTarget(t, true)) return;
+    const int chan = ComboSel(u.rlChan) - 1;                         // -1 = automatisch
+    const bool select = chan >= 0 && !t.secondary && t.primary == mbus::ADDR_TEST;
+    const std::wstring portName = TopPortName(), addr = Trim(GetText(u.addr));
+    auto res = std::make_shared<std::vector<mbus::Telegram>>();
+    StartJob(TR("Impulsadapter lesen", "Read pulse adapter"), [t, chan, select, res](mbus::Master& m) {
+        if (select) {
+            // Adresse 254: der Kanal-Datensatz 01 7F bestimmt, welcher Eingang antwortet
+            m.Log(mbus::LogKind::Info, Fmt(m.De() ? L"Eingang %d wählen (01 7F)" : L"Selecting input %d (01 7F)", chan + 1));
+            Result r = m.SndUd(mbus::ADDR_TEST, mbus::CI_DATA_SEND, relay::CmdSelectPort(chan));
+            if (r != Result::Ok) return r;
+        }
+        Result r = m.ReadAll(t, !select, true, *res);
+        if (!res->empty()) PostMessageW(g_wnd, WM_APP_READ, 0, (LPARAM) new std::vector<mbus::Telegram>(*res));
+        return r;
+    });
+    if (g_thread && g_job) g_job->onDone = [res, addr, portName](Result r) { OnRelayRead(r, *res, addr, portName); };
+}
+
+// Schreiben nur an das Geraet, das zuletzt gelesen wurde
+bool RelaySameTarget()
+{
+    if (g_rlHave && Trim(GetText(u.addr)) == g_rlAddr && _wcsicmp(TopPortName().c_str(), g_rlPort.c_str()) == 0) return true;
+    MsgBox(TR("Anschluss oder Adresse oben haben sich seit dem Lesen geändert. Bitte den Impulsadapter zuerst neu lesen.",
+              "The port or address above changed since reading. Please read the pulse adapter again first."),
+           MB_OK | MB_ICONINFORMATION);
+    return false;
+}
+
+void RelayWrite()
+{
+    if (g_thread || !RelaySameTarget()) return;
+    relay::Settings w;
+    w.model = g_rl.model;
+    w.port = g_rl.port;
+    w.man = g_rl.man;
+    w.version = g_rl.version;
+    unsigned long long v = 0;
+    if (!ParseUInt(GetText(u.rlPrim), v, 250)) {
+        MsgBox(TR("Primäradresse: 0 bis 250.", "Primary address: 0 to 250."), MB_OK | MB_ICONWARNING);
+        SetFocus(u.rlPrim);
+        return;
+    }
+    w.primary = (int)v;
+    const std::wstring id = Trim(GetText(u.rlId));
+    if (id.size() != 8 || !mbus::ParseBcdId(id, w.id, false)) {
+        MsgBox(TR("Kennnummer: genau 8 Ziffern.", "ID: exactly 8 digits."), MB_OK | MB_ICONWARNING);
+        SetFocus(u.rlId);
+        return;
+    }
+    const int mi = ComboSel(u.rlMed);
+    w.medium = mi >= 0 && mi < (int)g_rlMed.size() ? g_rlMed[mi] : g_rl.medium;
+    w.vif = RelayVif();
+    if (!ParseUInt(GetText(u.rlCount), v, ~0ULL)) {
+        MsgBox(TR("Zählerstand: ganze Zahl ab 0.", "Counter reading: whole number from 0."), MB_OK | MB_ICONWARNING);
+        SetFocus(u.rlCount);
+        return;
+    }
+    w.counter = v;
+    unsigned long long num = 0, den = 0;
+    if (!ParseUInt(GetText(u.rlNum), num, 999) || !ParseUInt(GetText(u.rlDen), den, 999)) {
+        MsgBox(TR("Impulswert: Zähler und Nenner als ganze Zahlen eingeben.", "Pulse value: enter numerator and denominator as whole numbers."),
+               MB_OK | MB_ICONWARNING);
+        SetFocus(u.rlNum);
+        return;
+    }
+    w.numerator = (int)num;
+    w.denominator = (int)den;
+    w.tariffA = Checked(u.rlTarA);
+    w.tariffB = Checked(u.rlTarB);
+    w.sampleLong = Checked(u.rlSample);
+    w.writeTime = w.model != relay::Model::M1 && Checked(u.rlTime);
+    if (w.writeTime) {
+        if (g_rlNowAuto) {
+            SetWindowTextW(u.rlNow, NowStamp().c_str());             // PC-Uhr: jetzt, nicht beim Lesen
+            g_rlNowAuto = true;
+        }
+        if (!ParseDateText(GetText(u.rlNow), w.now, true)) {
+            MsgBox(TR("Uhrzeit bitte als TT.MM.JJJJ hh:mm eingeben.", "Please enter the time as DD.MM.YYYY hh:mm."), MB_OK | MB_ICONWARNING);
+            SetFocus(u.rlNow);
+            return;
+        }
+        if (!ParseDateText(GetText(u.rlDue), w.nextDue, false)) {
+            MsgBox(TR("Nächsten Stichtag bitte als TT.MM.JJJJ eingeben.", "Please enter the next due date as DD.MM.YYYY."), MB_OK | MB_ICONWARNING);
+            SetFocus(u.rlDue);
+            return;
+        }
+    }
+    Bytes data;
+    std::wstring err;
+    if (!relay::BuildWrite(w, data, err, g_de)) {
+        MsgBox(err, MB_OK | MB_ICONWARNING);
+        return;
+    }
+    std::wstring sum = Fmt(TR("Primäradresse %d · Kennnummer %s · Medium %02X (%s)\n", "Primary address %d · ID %s · medium %02X (%s)\n"), w.primary,
+                           id.c_str(), w.medium, mbus::MediumName(w.medium, g_de).c_str());
+    sum += TR("Zählerstand ", "Counter reading ") + relay::CounterText(w.counter, w.vif, g_de) + L"\n";
+    sum += relay::PulseText(w.numerator, w.denominator, w.vif, g_de) + L"\n";
+    if (w.writeTime)
+        sum += Fmt(TR("Uhrzeit %s · nächster Stichtag %s\n", "Time %s · next due date %s\n"), relay::DateText(w.now, true).c_str(),
+                   relay::DateText(w.nextDue, false).c_str());
+    if (MsgBox(TR("Diese Einstellungen in den Impulsadapter schreiben?\n\n", "Write these settings to the pulse adapter?\n\n") + sum +
+                   L"\nSND_UD CI 51: " + mbus::HexString(data),
+               MB_YESNO | MB_ICONQUESTION) != IDYES)
+        return;
+    // Nachlesen unter der neuen Adresse, wenn oben mit Primaeradresse bzw. Kennnummer adressiert wird
+    mbus::Target t;
+    std::wstring perr;
+    const bool parsed = mbus::ParseTarget(GetText(u.addr), t, perr, g_de);
+    const bool primTarget = parsed && !t.secondary && t.primary <= 250, secTarget = parsed && t.secondary;
+    const int newPrim = w.primary;
+    StartWrite(TR("Impulsadapter schreiben", "Write pulse adapter"),
+               [data](mbus::Master& m, uint8_t a) { return m.SndUd(a, mbus::CI_DATA_SEND, data); },
+               [primTarget, secTarget, newPrim, id] {
+                   if (primTarget) SetWindowTextW(u.addr, std::to_wstring(newPrim).c_str());
+                   if (secTarget) SetWindowTextW(u.addr, id.c_str());
+                   RelayRead();
+               },
+               false, true);
+}
+
+// 0 einfrieren, 1 kurzes Telegramm, 2 langes Telegramm, 3 Monatswerte loeschen, 4 Schreibschutz
+void RelayCmd(int which)
+{
+    if (g_thread || !RelaySameTarget()) return;
+    if (which == 3 &&
+        MsgBox(TR("Alle gespeicherten Monatswerte im Impulsadapter löschen?\n\nDas lässt sich nicht rückgängig machen.",
+                  "Erase all stored monthly values in the pulse adapter?\n\nThis cannot be undone."),
+               MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES)
+        return;
+    if (which == 4 && MsgBox(ProtectWarning(), MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES) return;
+    const wchar_t* titles[] = { TR("Werte einfrieren", "Freeze values"), TR("Kurzes Telegramm", "Short telegram"), TR("Langes Telegramm", "Long telegram"),
+                                TR("Monatswerte löschen", "Erase monthly values"), TR("Schreibschutz", "Write protection") };
+    StartWrite(titles[which], [which](mbus::Master& m, uint8_t a) {
+        if (which == 0) return m.SndUd(a, 0x54, {});
+        if (which == 4) return m.SndUd(a, mbus::CI_DATA_SEND, { 0x0F, 0x55 });
+        // wie im Vorbild: erst Eingang 1 waehlen, dann Application Reset mit Subcode
+        Result r = m.SndUd(a, mbus::CI_DATA_SEND, relay::CmdSelectPort(0));
+        if (r != Result::Ok) return r;
+        return m.SndUd(a, mbus::CI_APP_RESET, { (uint8_t)(which == 1 ? 0x20 : which == 2 ? 0x30 : 0x80) });
+    }, [] { RelayRead(); }, false, true);
+}
+
+// ----------------------------------------------------------------------- Funkzaehler (wM-Bus)
+
+std::wstring KeysPath()
+{
+    wchar_t p[1024];
+    GetModuleFileNameW(nullptr, p, _countof(p));
+    PathRemoveFileSpecW(p);
+    return std::wstring(p) + L"\\MBusConfBox-wmbus.csv";
+}
+
+std::wstring ClockText()
+{
+    SYSTEMTIME t;
+    GetLocalTime(&t);
+    return Fmt(L"%02d:%02d:%02d", t.wHour, t.wMinute, t.wSecond);
+}
+
+// Telegramm auswerten: erst ohne Schluessel (Kennnummer lesen), dann mit dem gespeicherten oder dem mitgegebenen
+void DecodeRadio(RadioMeter& r, const aes::Key* extra = nullptr)
+{
+    r.info = g_rdec.Decode(r.frame, nullptr, g_de);
+    if (!r.info.ok || r.info.crypt != wmbus::Crypt::NoKey) return;
+    aes::Key k;
+    const wmbus::KeyEntry* ke = wmbus::FindKey(g_keys, r.info.idText, mbus::ManufacturerString(r.info.man));
+    if (ke && aes::ParseKey(ke->key, k)) r.info = g_rdec.Decode(r.frame, &k, g_de);
+    else if (extra) r.info = g_rdec.Decode(r.frame, extra, g_de);
+}
+
+// alle gemerkten Telegramme neu auswerten (der Decoder lernt dabei aus vollstaendigen Telegrammen den Aufbau
+// der Kompakttelegramme); Ergebnis ist das letzte Telegramm
+void DecodeRadioAll(RadioMeter& r)
+{
+    for (size_t k = 0; k + 1 < r.recent.size(); ++k) {
+        RadioMeter tmp;
+        tmp.frame = r.recent[k];
+        DecodeRadio(tmp);
+    }
+    DecodeRadio(r);
+}
+
+int FindRadioMeter(const std::wstring& id, const std::wstring& man)
+{
+    for (int i = 0; i < (int)g_rm.size(); ++i)
+        if (g_rm[i].id == id && g_rm[i].man == man) return i;
+    return -1;
+}
+
+int SelectedRadio()
+{
+    const int i = ListView_GetNextItem(u.wmList, -1, LVNI_SELECTED);
+    return i >= 0 && i < (int)g_rm.size() ? i : -1;
+}
+
+std::wstring RadioValue(const RadioMeter& r)
+{
+    if (!r.info.decoded)
+        return r.info.crypt == wmbus::Crypt::NoKey ? std::wstring(TR("verschlüsselt", "encrypted")) : std::wstring(TR("(siehe Hinweis)", "(see note)"));
+    const meters::Summary s = meters::Summarize({ r.info.tele });
+    if (s.value.empty()) return TR("(kein Zählerstand erkannt)", "(no reading found)");
+    return s.value + (s.unit.empty() ? std::wstring() : L" " + s.unit);
+}
+
+std::wstring RadioCrypt(const RadioMeter& r)
+{
+    if (r.info.mode == 0 && r.info.crypt == wmbus::Crypt::None) return TR("keine", "none");
+    return wmbus::ModeText(r.info, g_de) + L" – " + wmbus::CryptText(r.info.crypt, g_de);
+}
+
+std::wstring RssiText(int dbm)
+{
+    const wchar_t* q = dbm >= -80 ? TR("gut", "good") : dbm >= -95 ? TR("mittel", "fair") : TR("schwach", "weak");
+    return Fmt(L"%d dBm (%s)", dbm, q);
+}
+
+std::wstring RadioCell(const RadioMeter& r, int col)
+{
+    switch (col) {
+    case 0: return r.id;
+    case 1: return ManText(r.info.man);
+    case 2: return mbus::MediumName(r.info.type, g_de);
+    case 3: return RadioValue(r);
+    case 4: return RadioCrypt(r);
+    case 5: return r.haveRssi ? RssiText(r.rssi) : std::wstring();
+    case 6: return std::to_wstring(r.count);
+    default: return r.when;
+    }
+}
+
+void SetRadioRow(int i, bool insert)
+{
+    for (int c = 0; c < 8; ++c) {
+        const std::wstring s = RadioCell(g_rm[i], c);
+        if (c == 0 && insert) SetCell(u.wmList, i, 0, s);
+        else ListView_SetItemText(u.wmList, i, c, (LPWSTR)s.c_str());
+    }
+}
+
+void SelectRadioRow(int i)
+{
+    ListView_SetItemState(u.wmList, -1, 0, LVIS_SELECTED);
+    if (i < 0) return;
+    ListView_SetItemState(u.wmList, i, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
+    ListView_EnsureVisible(u.wmList, i, FALSE);
+}
+
+// Datensaetze des markierten Zaehlers; setKey: auch das Schluesselfeld fuellen (nur beim Markieren, nicht bei jedem Telegramm)
+void ShowRadioMeter(bool setKey)
+{
+    if (!u.wmRecs) return;
+    const int i = SelectedRadio();
+    SendMessageW(u.wmRecs, WM_SETREDRAW, FALSE, 0);
+    ListView_DeleteAllItems(u.wmRecs);
+    std::wstring key;
+    bool simKey = false;
+    if (i >= 0) {
+        const RadioMeter& r = g_rm[i];
+        int row = 0;
+        auto add = [&row](const std::wstring& nr, const std::wstring& name, const std::wstring& value, const std::wstring& unit, const std::wstring& fn,
+                          const std::wstring& stor, const std::wstring& tar, const std::wstring& note) {
+            const std::wstring c[8] = { nr, name, value, unit, fn, stor, tar, note };
+            for (int k = 0; k < 8; ++k) SetCell(u.wmRecs, row, k, c[k]);
+            ++row;
+        };
+        const std::wstring none;
+        add(none, TR("Telegramm", "Telegram"), Fmt(L"C %02X – %s", r.info.c, wmbus::CFieldText(r.info.c, g_de).c_str()), none, none, none, none,
+            Fmt(TR("Zugriffsnummer %u, Status %02X", "access number %u, status %02X"), r.info.access, r.info.status));
+        add(none, TR("Aufbau", "Layers"), r.info.layers, none, none, none, none, r.source.empty() ? none : TR("Quelle: ", "Source: ") + r.source);
+        add(none, TR("Verschlüsselung", "Encryption"), RadioCrypt(r), none, none, none, none, none);
+        if (!r.info.note.empty()) add(none, TR("Hinweis", "Note"), r.info.note, none, none, none, none, none);
+        int n = 0;
+        if (r.info.decoded)
+            for (const mbus::Record& rec : r.info.tele.records)
+                add(std::to_wstring(++n), rec.name, rec.value, rec.unit, mbus::FunctionName(rec.function, g_de), std::to_wstring(rec.storage),
+                    std::to_wstring(rec.tariff), rec.note);
+        add(none, TR("Rohdaten", "Raw data"), mbus::HexString(r.frame), none, none, none, none, Fmt(TR("%u Byte", "%u bytes"), (unsigned)r.frame.size()));
+        if (const wmbus::KeyEntry* ke = wmbus::FindKey(g_keys, r.id, r.man)) {
+            key = ke->key;
+        } else if (_wcsicmp(r.source.c_str(), L"SIM") == 0) {
+            for (const auto& sm : wmbus::SimMeters())
+                if (r.id == sm.id && sm.key && *sm.key) {
+                    key = sm.key;
+                    simKey = true;
+                }
+        }
+    }
+    SendMessageW(u.wmRecs, WM_SETREDRAW, TRUE, 0);
+    InvalidateRect(u.wmRecs, nullptr, TRUE);
+    EnableWindow(u.wmKeySave, i >= 0);
+    EnableWindow(u.wmKeyDel, i >= 0 && wmbus::FindKey(g_keys, g_rm[i].id, g_rm[i].man) != nullptr);
+    if (setKey) {
+        SetWindowTextW(u.wmKey, key.c_str());
+        if (simKey)
+            SetStatus(0, TR("Simulator: Der Schlüssel steht im Feld – „Schlüssel speichern“ entschlüsselt den Zähler",
+                            "Simulator: the key is in the field – “Save key” decrypts the meter"));
+    }
+}
+
+void FillRadioList()
+{
+    if (!u.wmList) return;
+    const int sel = SelectedRadio();
+    SendMessageW(u.wmList, WM_SETREDRAW, FALSE, 0);
+    ListView_DeleteAllItems(u.wmList);
+    for (int i = 0; i < (int)g_rm.size(); ++i) SetRadioRow(i, true);
+    if (sel >= 0 && sel < (int)g_rm.size()) ListView_SetItemState(u.wmList, sel, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
+    SendMessageW(u.wmList, WM_SETREDRAW, TRUE, 0);
+    InvalidateRect(u.wmList, nullptr, TRUE);
+}
+
+// Sprachwechsel: Datensaetze in der neuen Sprache
+void RedecodeRadio()
+{
+    for (RadioMeter& r : g_rm) DecodeRadioAll(r);
+    FillRadioList();
+    ShowRadioMeter(false);
+}
+
+std::wstring RadioIdleText()
+{
+    return TR("Empfang aus – Funkstick anstecken, Anschluss, Stick und Modus wählen. „SIM“ empfängt Beispielzähler ohne Stick.",
+              "Reception off – plug in the radio stick, choose port, stick and mode. “SIM” receives sample meters without a stick.");
+}
+
+void UpdateRadioStatus()
+{
+    if (!g_radio || g_radio->stop) return;
+    std::wstring s = TR("Empfang läuft", "Receiving");
+    s += Fmt(TR(" · %d Telegramme, %d Zähler", " · %d telegrams, %d meters"), g_radioCount, (int)g_rm.size());
+    if (!g_radioInfo.empty()) s += L" · " + g_radioInfo;
+    SetWindowTextW(u.wmStatus, s.c_str());
+}
+
+// ein Telegramm in die Liste; Ergebnis: Zeile des Zaehlers oder -1 (unlesbar)
+int OnRadioTelegram(const wmbus::Received& rx, const std::wstring& when, const std::wstring& source, const aes::Key* extra = nullptr)
+{
+    RadioMeter tmp;
+    tmp.frame = rx.frame;
+    DecodeRadio(tmp, extra);
+    if (!tmp.info.ok) {
+        LogUi(mbus::LogKind::Warn, TR("Funk: unlesbares Telegramm – ", "Radio: unreadable telegram – ") + tmp.info.note + L"  " + mbus::HexString(rx.frame));
+        return -1;
+    }
+    const std::wstring id = tmp.info.idText, man = mbus::ManufacturerString(tmp.info.man);
+    int i = FindRadioMeter(id, man);
+    const bool isNew = i < 0;
+    if (isNew) {
+        g_rm.emplace_back();
+        i = (int)g_rm.size() - 1;
+        g_rm[i].id = id;
+        g_rm[i].man = man;
+    }
+    RadioMeter& r = g_rm[i];
+    r.info = std::move(tmp.info);
+    r.frame = rx.frame;
+    r.recent.push_back(rx.frame);
+    if (r.recent.size() > 8) r.recent.erase(r.recent.begin());
+    r.haveRssi = rx.haveRssi;
+    r.rssi = rx.rssi;
+    ++r.count;
+    r.when = when;
+    r.source = source;
+    SetRadioRow(i, isNew);
+    if (isNew)
+        LogUi(mbus::LogKind::Info, Fmt(TR("Funkzähler %s %s (%s): %s – %s", "Radio meter %s %s (%s): %s – %s"), id.c_str(), man.c_str(),
+                                       mbus::MediumName(r.info.type, g_de).c_str(),
+                                       (!r.info.decoded && r.info.crypt != wmbus::Crypt::NoKey ? r.info.note : RadioValue(r)).c_str(),
+                                       RadioCrypt(r).c_str()));
+    if (i == SelectedRadio()) ShowRadioMeter(false);
+    return i;
+}
+
+void UpdateRadioButtons()
+{
+    if (!u.wmStart) return;
+    const bool on = g_radio != nullptr;
+    SetWindowTextW(u.wmStart, on ? TR("Empfang beenden", "Stop receiving") : TR("Empfang starten", "Start receiving"));
+    EnableWindow(u.wmStart, !(on && g_radio->stop));
+    for (HWND h : { u.wmPort, u.wmStick, u.wmMode }) EnableWindow(h, !on);
+}
+
+void PostRadio(int kind, const std::wstring& text, const wmbus::Received* rx)
+{
+    auto* m = new RadioMsg;
+    m->kind = kind;
+    m->text = text;
+    m->when = ClockText();
+    if (rx) m->rx = *rx;
+    if (!PostMessageW(g_wnd, WM_APP_RADIO, 0, (LPARAM)m)) delete m;
+}
+
+// Empfangs-Thread: Stick einstellen, dann alle 200 ms abfragen, bis stop gesetzt ist
+DWORD WINAPI RadioProc(void* p)
+{
+    RadioJob* j = (RadioJob*)p;
+    const bool de = j->de;
+    const int baud = wmbus::StickBaud(j->type);
+    std::unique_ptr<port::Port> pt = port::IsSimulator(j->port) ? wmbus::CreateRadioSimulator(j->type) : port::CreateSerial(j->port);
+    std::wstring err, info;
+    if (!pt || !pt->Open(baud, err) || !pt->Configure(baud, port::Parity::None, err)) {
+        if (pt) pt->Close();
+        PostRadio(2, err.empty() ? std::wstring(de ? L"Der Anschluss lässt sich nicht öffnen." : L"The port cannot be opened.") : err, nullptr);
+        return 0;
+    }
+    pt->SetLines(true, true);
+    pt->Purge();
+    std::unique_ptr<wmbus::Stick> stick = wmbus::CreateStick(j->type, *pt, de);
+    if (!stick->Start(j->mode, info, err)) {
+        stick.reset();
+        pt->Close();
+        PostRadio(2, err, nullptr);
+        return 0;
+    }
+    PostRadio(0, info, nullptr);
+    while (!j->stop) {
+        std::vector<wmbus::Received> rx;
+        if (!stick->Poll(rx, 200)) {
+            stick.reset();
+            pt->Close();
+            PostRadio(2, de ? L"Verbindung zum Funkstick unterbrochen (abgezogen?)" : L"Connection to the radio stick lost (unplugged?)", nullptr);
+            return 0;
+        }
+        for (const wmbus::Received& r : rx) PostRadio(1, L"", &r);
+    }
+    stick.reset();
+    pt->Close();
+    PostRadio(3, L"", nullptr);
+    return 0;
+}
+
+void StartRadio()
+{
+    if (g_radio) return;
+    const int pi = ComboSel(u.wmPort);
+    if (pi < 0 || pi >= (int)g_radioPorts.size()) {
+        MsgBox(TR("Bitte den Anschluss des Funksticks wählen.", "Please choose the port of the radio stick."), MB_OK | MB_ICONWARNING);
+        return;
+    }
+    const std::wstring portName = g_radioPorts[pi].name;
+    if (!port::IsSimulator(portName)) {
+        if (_wcsicmp(TopPortName().c_str(), portName.c_str()) == 0 &&
+            MsgBox(Fmt(TR("%s ist oben als M-Bus-Anschluss gewählt. Steckt dort wirklich der Funkstick?\n\nAn einem M-Bus-Pegelwandler gingen die "
+                          "Befehle für den Stick auf den Bus.",
+                          "%s is selected above as the M-Bus port. Is the radio stick really connected there?\n\nOn an M-Bus level converter the "
+                          "commands for the stick would go onto the bus."),
+                       portName.c_str()),
+                   MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES)
+            return;
+        if (g_dev && _wcsicmp(g_devName.c_str(), portName.c_str()) == 0) {
+            if (g_thread) {
+                MsgBox(Fmt(TR("%s ist gerade für einen M-Bus-Auftrag belegt.", "%s is busy with an M-Bus job right now."), portName.c_str()),
+                       MB_OK | MB_ICONWARNING);
+                return;
+            }
+            g_dev->Close();                             // oben noch offen gehalten: freigeben
+            UpdatePortStatus();
+        }
+    }
+    auto j = std::make_unique<RadioJob>();
+    j->port = portName;
+    j->type = (wmbus::StickType)std::clamp(ComboSel(u.wmStick), 0, (int)wmbus::StickType::Count - 1);
+    j->mode = (wmbus::LinkMode)std::clamp(ComboSel(u.wmMode), 0, (int)wmbus::LinkMode::Count - 1);
+    j->de = g_de;
+    g_radio = std::move(j);
+    g_radioInfo.clear();
+    g_radioCount = 0;
+    g_radioThread = CreateThread(nullptr, 0, RadioProc, g_radio.get(), 0, nullptr);
+    if (!g_radioThread) {
+        g_radio.reset();
+        UpdateRadioButtons();
+        return;
+    }
+    g_set.wmPort = portName;
+    SetWindowTextW(u.wmStatus, Fmt(TR("Verbinde mit dem Funkstick an %s …", "Connecting to the radio stick on %s …"), portName.c_str()).c_str());
+    LogUi(mbus::LogKind::Info, Fmt(TR("Funkempfang starten: %s an %s, %s", "Starting radio reception: %s on %s, %s"), wmbus::StickName(g_radio->type).c_str(),
+                                   portName.c_str(), wmbus::LinkModeName(g_radio->mode, g_de).c_str()));
+    UpdateRadioButtons();
+}
+
+void StopRadio()
+{
+    if (!g_radio || g_radio->stop) return;
+    g_radio->stop = true;
+    SetWindowTextW(u.wmStatus, TR("Empfang wird beendet …", "Stopping reception …"));
+    UpdateRadioButtons();
+}
+
+void OnRadioEnded(const RadioMsg& m)
+{
+    bool done = true;
+    if (g_radioThread) {
+        done = WaitForSingleObject(g_radioThread, 5000) == WAIT_OBJECT_0;
+        CloseHandle(g_radioThread);
+        g_radioThread = nullptr;
+    }
+    const bool asked = g_radio && g_radio->stop;
+    if (done) g_radio.reset();
+    else (void)g_radio.release();                       // Thread haengt noch: Auftrag nicht freigeben
+    UpdateRadioButtons();
+    if (m.kind == 2) {
+        const std::wstring s = TR("Funkempfang beendet: ", "Radio reception ended: ") + m.text;
+        SetWindowTextW(u.wmStatus, s.c_str());
+        LogUi(mbus::LogKind::Error, s);
+        SetStatus(0, s);
+        if (!asked && !g_closing)
+            MsgBox(TR("Der Funkempfang ließ sich nicht starten oder wurde unterbrochen:\n\n", "Radio reception could not be started or was interrupted:\n\n") +
+                       m.text,
+                   MB_OK | MB_ICONERROR);
+    } else {
+        const std::wstring s = Fmt(TR("Funkempfang beendet – %d Telegramme, %d Zähler in der Liste", "Radio reception stopped – %d telegrams, %d meters in the list"),
+                                   g_radioCount, (int)g_rm.size());
+        SetWindowTextW(u.wmStatus, s.c_str());
+        LogUi(mbus::LogKind::Info, s);
+    }
+}
+
+void OnRadioMsg(const RadioMsg& m)
+{
+    switch (m.kind) {
+    case 0:
+        if (g_radio) g_radioInfo = m.text + L" · " + wmbus::LinkModeName(g_radio->mode, g_de) + L" · " + g_radio->port;
+        LogUi(mbus::LogKind::Info, TR("Funkstick bereit: ", "Radio stick ready: ") + m.text);
+        UpdateRadioStatus();
+        UpdateRadioButtons();
+        return;
+    case 1:
+        ++g_radioCount;
+        OnRadioTelegram(m.rx, m.when, g_radio ? g_radio->port : std::wstring());
+        UpdateRadioStatus();
+        return;
+    default:
+        OnRadioEnded(m);
+        return;
+    }
+}
+
+bool KeyMatches(const wmbus::KeyEntry& e, const RadioMeter& r)
+{
+    return e.id == r.id && (e.man.empty() || _wcsicmp(e.man.c_str(), r.man.c_str()) == 0);
+}
+
+void SaveRadioKey()
+{
+    const int i = SelectedRadio();
+    if (i < 0) {
+        MsgBox(TR("Bitte zuerst einen Zähler in der Liste markieren.", "Please select a meter in the list first."), MB_OK | MB_ICONINFORMATION);
+        return;
+    }
+    aes::Key k;
+    if (!aes::ParseKey(GetText(u.wmKey), k)) {
+        MsgBox(TR("Der AES-Schlüssel hat 32 Hexziffern (16 Byte), z. B. 00112233445566778899AABBCCDDEEFF.",
+                  "The AES key has 32 hex digits (16 bytes), e.g. 00112233445566778899AABBCCDDEEFF."),
+               MB_OK | MB_ICONWARNING);
+        SetFocus(u.wmKey);
+        return;
+    }
+    RadioMeter& r = g_rm[i];
+    const std::wstring kt = aes::KeyText(k);
+    bool found = false;
+    for (auto& e : g_keys)
+        if (KeyMatches(e, r)) {
+            e.key = kt;
+            found = true;
+        }
+    if (!found) g_keys.push_back({ r.id, r.man, kt, mbus::MediumName(r.info.type, g_de) });
+    if (!wmbus::SaveKeys(KeysPath(), g_keys)) {
+        MsgBox(TR("Die Schlüsseldatei ließ sich nicht schreiben:\n", "The key file could not be written:\n") + KeysPath(), MB_OK | MB_ICONERROR);
+        return;
+    }
+    DecodeRadioAll(r);
+    SetRadioRow(i, false);
+    ShowRadioMeter(true);
+    const std::wstring s = Fmt(TR("Schlüssel für %s gespeichert – %s", "Key for %s saved – %s"), r.id.c_str(), wmbus::CryptText(r.info.crypt, g_de).c_str());
+    SetStatus(0, s);
+    LogUi(r.info.crypt == wmbus::Crypt::WrongKey ? mbus::LogKind::Warn : mbus::LogKind::Info, s);
+}
+
+void RemoveRadioKey()
+{
+    const int i = SelectedRadio();
+    if (i < 0) return;
+    RadioMeter& r = g_rm[i];
+    const size_t before = g_keys.size();
+    g_keys.erase(std::remove_if(g_keys.begin(), g_keys.end(), [&r](const wmbus::KeyEntry& e) { return KeyMatches(e, r); }), g_keys.end());
+    if (g_keys.size() == before) {
+        SetStatus(0, TR("Für diesen Zähler ist kein Schlüssel gespeichert", "No key is stored for this meter"));
+        return;
+    }
+    if (!wmbus::SaveKeys(KeysPath(), g_keys)) {
+        MsgBox(TR("Die Schlüsseldatei ließ sich nicht schreiben:\n", "The key file could not be written:\n") + KeysPath(), MB_OK | MB_ICONERROR);
+        return;
+    }
+    DecodeRadioAll(r);
+    SetRadioRow(i, false);
+    ShowRadioMeter(true);
+    SetStatus(0, Fmt(TR("Schlüssel für %s entfernt", "Key for %s removed"), r.id.c_str()));
+}
+
+// Telegramm aus einem anderen Programm auswerten
+void DecodePasted()
+{
+    Bytes b;
+    if (!mbus::ParseHex(GetText(u.wmHex), b) || b.size() < 12) {
+        MsgBox(TR("Bitte ein Funktelegramm als Hexbytes einfügen – es beginnt mit dem Längenfeld, z. B. 2E 44 2D 2C …",
+                  "Please paste a radio telegram as hex bytes – it starts with the length field, e.g. 2E 44 2D 2C …"),
+               MB_OK | MB_ICONWARNING);
+        SetFocus(u.wmHex);
+        return;
+    }
+    wmbus::Crc kind;
+    if (!wmbus::StripCrc(b, kind)) {
+        MsgBox(TR("Die Prüfsummen im Telegramm stimmen nicht – ist es vollständig kopiert?", "The checksums in the telegram do not match – was it copied completely?"),
+               MB_OK | MB_ICONWARNING);
+        return;
+    }
+    const std::wstring fieldKey = GetText(u.wmKey);
+    aes::Key k;
+    const bool haveField = aes::ParseKey(fieldKey, k);
+    wmbus::Received rx;
+    rx.frame = b;
+    const int i = OnRadioTelegram(rx, ClockText(), TR("eingefügt", "pasted"), haveField ? &k : nullptr);
+    if (i < 0) {
+        MsgBox(TR("Das Telegramm ist nicht lesbar – Einzelheiten stehen im Protokoll.", "The telegram cannot be read – details are in the log."), MB_OK | MB_ICONWARNING);
+        return;
+    }
+    SelectRadioRow(i);
+    const bool stored = wmbus::FindKey(g_keys, g_rm[i].id, g_rm[i].man) != nullptr;
+    if (haveField && !stored) SetWindowTextW(u.wmKey, fieldKey.c_str());      // Schluessel aus dem Feld: stehen lassen (noch nicht gespeichert)
+    std::wstring s = Fmt(TR("Ausgewertet: %s %s – %s", "Decoded: %s %s – %s"), g_rm[i].id.c_str(), g_rm[i].man.c_str(), RadioCrypt(g_rm[i]).c_str());
+    if (haveField && !stored && g_rm[i].info.crypt == wmbus::Crypt::Decrypted)
+        s += TR(" (Schlüssel aus dem Feld, noch nicht gespeichert)", " (key from the field, not saved yet)");
+    SetStatus(0, s);
+}
+
+void ClearRadio()
+{
+    g_rm.clear();
+    g_rdec.Forget();
+    FillRadioList();
+    ShowRadioMeter(true);
+    UpdateRadioStatus();
+}
+
+void SaveRadioCsv()
+{
+    if (g_rm.empty()) {
+        MsgBox(TR("Die Liste der Funkzähler ist leer.", "The list of radio meters is empty."), MB_OK | MB_ICONINFORMATION);
+        return;
+    }
+    SYSTEMTIME st;
+    GetLocalTime(&st);
+    std::wstring path = Fmt(TR("Funkzaehler_%04d-%02d-%02d_%02d%02d.csv", "Radio-meters_%04d-%02d-%02d_%02d%02d.csv"), st.wYear, st.wMonth, st.wDay, st.wHour,
+                            st.wMinute);
+    if (!AskSavePath(path, TR("CSV-Datei (*.csv)\0*.csv\0Alle Dateien\0*.*\0", "CSV file (*.csv)\0*.csv\0All files\0*.*\0"), L"csv")) return;
+    const wchar_t sep = L';';
+    std::wstring text = CsvLine(sep, { TR("Kennnummer", "ID"), TR("Hersteller", "Manufacturer"), L"Medium", TR("Größe", "Quantity"), TR("Zählerstand", "Reading"),
+                                       TR("Einheit", "Unit"), TR("Stichtagswert", "Due-date value"), TR("Stichtag", "Due date"), TR("Zählerzeit", "Meter time"),
+                                       TR("Verschlüsselung", "Encryption"), TR("Empfang (dBm)", "Signal (dBm)"), TR("Anzahl", "Count"), TR("Zuletzt", "Last") });
+    for (const RadioMeter& r : g_rm) {
+        meters::Summary s;
+        if (r.info.decoded) s = meters::Summarize({ r.info.tele });
+        text += CsvLine(sep, { r.id, r.man, mbus::MediumName(r.info.type, g_de), s.quantity, s.value, s.unit, s.dueValue, s.dueDate, s.meterTime,
+                               RadioCrypt(r), r.haveRssi ? std::to_wstring(r.rssi) : std::wstring(), std::to_wstring(r.count), r.when });
+    }
+    if (!SaveUtf8(path, text)) MsgBox(TR("Die Datei ließ sich nicht schreiben.", "The file could not be written."), MB_OK | MB_ICONERROR);
+    else SetStatus(0, TR("Gespeichert: ", "Saved: ") + path);
+}
+
 void CreateFonts()
 {
     for (HFONT* f : { &g_fUi, &g_fBold, &g_fHead, &g_fMono })
@@ -3268,7 +4585,7 @@ void CreateFonts()
     ReleaseDC(g_wnd, dc);
     g_rowH = tm.tmHeight + S(8);
     if (g_navImg) ImageList_Destroy(g_navImg);
-    g_navImg = ImageList_Create(1, S(30), ILC_COLOR32, 1, 0);
+    g_navImg = ImageList_Create(1, S(28), ILC_COLOR32, 1, 0);      // 12 Seiten passen in die Mindesthoehe
 }
 
 void Place(HWND h, int x, int y, int w, int hgt) { SetWindowPos(h, nullptr, x, y, std::max(0, w), std::max(0, hgt), SWP_NOZORDER | SWP_NOACTIVATE); }
@@ -3277,10 +4594,12 @@ void Layout()
 {
     if (!u.status) return;
     for (const Ctl& c : g_ctl) SendMessageW(c.h, WM_SETFONT, (WPARAM)g_fUi, FALSE);
-    for (HWND h : { u.read, u.idHead1, u.idHead2, u.idHead3, u.cmHead1, u.cmHead2, u.rcHead, u.rwHead, u.drHead, u.mtHead, u.dgHead })
+    for (HWND h : { u.read, u.idHead1, u.idHead2, u.idHead3, u.cmHead1, u.cmHead2, u.rcHead, u.rwHead, u.drHead, u.mtHead, u.dgHead, u.gwHead,
+                    u.rlHead })
         SendMessageW(h, WM_SETFONT, (WPARAM)g_fHead, FALSE);
     SendMessageW(u.read, WM_SETFONT, (WPARAM)g_fBold, FALSE);
     SendMessageW(u.mtCycLbl, WM_SETFONT, (WPARAM)g_fBold, FALSE);
+    SendMessageW(u.rlDev, WM_SETFONT, (WPARAM)g_fBold, FALSE);
     for (HWND h : { u.log, u.rcPrev }) SendMessageW(h, WM_SETFONT, (WPARAM)g_fMono, FALSE);
     SendMessageW(u.status, WM_SETFONT, (WPARAM)g_fUi, FALSE);
     ListView_SetImageList(u.nav, g_navImg, LVSIL_SMALL);
@@ -3291,7 +4610,7 @@ void Layout()
     RECT sr;
     GetWindowRect(u.status, &sr);
     const int statusH = sr.bottom - sr.top;
-    int parts[2] = { std::max(S(200), (int)rc.right - S(280)), -1 };
+    int parts[2] = { std::max(S(200), (int)rc.right - S(380)), -1 };
     SendMessageW(u.status, SB_SETPARTS, 2, (LPARAM)parts);
 
     const int m = S(10), R = g_rowH, B = R + S(4), cw = rc.right, ch = rc.bottom - statusH;
@@ -3305,8 +4624,10 @@ void Layout()
     Place(u.baud, x + S(62), y, S(80), S(300));
     x += S(156);
     Place(u.lblAddr, x, y, S(58), R);
-    Place(u.addr, x + S(60), y, S(190), R);
-    x += S(262);
+    // Das Adressfeld gibt im kleinsten Fenster nach, damit „Abbrechen“ ganz sichtbar bleibt
+    const int addrW = std::clamp(cw - m - S(218) - (x + S(60)), S(110), S(190));
+    Place(u.addr, x + S(60), y, addrW, R);
+    x += S(60) + addrW + S(12);
     Place(u.read, x, y - S(2), S(100), B);
     Place(u.cancel, x + S(106), y - S(2), S(100), B);
     y += R + S(8);
@@ -3572,6 +4893,115 @@ void Layout()
         Place(u.dgReport, px + S(338), by, S(170), B);
         Place(u.dgClear, px + S(516), by, S(120), B);
     }
+
+    // --- Netzwerk-Gateways
+    {
+        int yy = py;
+        Place(u.gwHead, px, yy, pw, S(22));
+        yy += S(26);
+        Place(u.gwText, px, yy, pw, S(36));
+        yy += S(42);
+        Place(u.gwNameLbl, px, yy, S(50), R);
+        Place(u.gwName, px + S(52), yy, S(170), R);
+        Place(u.gwHostLbl, px + S(234), yy, S(60), R);
+        Place(u.gwHost, px + S(296), yy, S(200), R);
+        Place(u.gwPortLbl, px + S(508), yy, S(40), R);
+        Place(u.gwPort, px + S(550), yy, S(70), R);
+        yy += R + S(8);
+        Place(u.gwModeLbl, px, yy, S(90), R);
+        Place(u.gwMode, px + S(92), yy, S(330), S(200));
+        yy += R + S(8);
+        Place(u.gwAdd, px, yy, S(110), B);
+        Place(u.gwChange, px + S(118), yy, S(100), B);
+        Place(u.gwRemove, px + S(226), yy, S(100), B);
+        Place(u.gwTest, px + S(342), yy, S(160), B);
+        Place(u.gwUse, px + S(510), yy, S(190), B);
+        yy += B + S(8);
+        const int resH = S(54), ry = py + ph - resH;
+        Place(u.gwList, px, yy, pw, std::max(S(50), ry - S(8) - yy));
+        ListView_SetColumnWidth(u.gwList, 4, std::max(S(200), pw - S(150 + 160 + 60 + 110) - S(24)));
+        Place(u.gwResult, px, ry, pw, resH);
+    }
+
+    // --- Impulsadapter (Relay PadPuls)
+    {
+        int yy = py;
+        Place(u.rlHead, px, yy, pw - S(330), S(22));
+        Place(u.rlChanLbl, px + pw - S(324), yy, S(66), R);
+        Place(u.rlChan, px + pw - S(250), yy, S(130), S(300));
+        Place(u.rlRead, px + pw - S(110), yy - S(2), S(110), B);
+        yy += B + S(4);
+        Place(u.rlDev, px, yy, pw, R);
+        yy += R + S(2);
+        Place(u.rlInfo, px, yy, pw, S(54));
+        yy += S(58);
+        const int lw = S(110), fx = px + lw + S(4), cx = px + S(380), cl = S(110), cfx = cx + cl + S(4), tx = cfx + S(118), tw = px + pw - tx;
+        Place(u.rlPrimLbl, px, yy, lw, R);
+        Place(u.rlPrim, fx, yy, S(60), R);
+        Place(u.rlCountLbl, cx, yy, cl, R);
+        Place(u.rlCount, cfx, yy, S(110), R);
+        Place(u.rlCountTxt, tx, yy, tw, R);
+        yy += R + S(6);
+        Place(u.rlIdLbl, px, yy, lw, R);
+        Place(u.rlId, fx, yy, S(100), R);
+        Place(u.rlPulseLbl, cx, yy, cl, R);
+        Place(u.rlNum, cfx, yy, S(46), R);
+        Place(u.rlSlash, cfx + S(46), yy, S(18), R);
+        Place(u.rlDen, cfx + S(64), yy, S(46), R);
+        Place(u.rlPulseTxt, tx, yy, tw, R);
+        yy += R + S(6);
+        Place(u.rlMedLbl, px, yy, lw, R);
+        Place(u.rlMed, fx, yy, S(250), S(400));
+        Place(u.rlTarA, cx, yy, px + pw - cx, R);
+        yy += R + S(6);
+        Place(u.rlUnitLbl, px, yy, lw, R);
+        Place(u.rlUnit, fx, yy, S(170), S(400));
+        Place(u.rlTarB, cx, yy, px + pw - cx, R);
+        yy += R + S(6);
+        Place(u.rlSample, cx, yy, px + pw - cx, R);
+        yy += R + S(10);
+        Place(u.rlTime, px, yy, S(290), R);
+        Place(u.rlNow, px + S(296), yy, S(130), R);
+        Place(u.rlPcClock, px + S(432), yy - S(2), S(80), B);
+        Place(u.rlDueLbl, px + S(518), yy, S(112), R);
+        Place(u.rlDue, px + S(634), yy, S(100), R);
+        yy += R + S(12);
+        Place(u.rlWrite, px, yy, S(100), B);
+        int bx = px + S(116);
+        for (auto [h, w] : { std::pair{ u.rlFreeze, 90 }, std::pair{ u.rlShort, 125 }, std::pair{ u.rlLong, 125 }, std::pair{ u.rlErase, 160 },
+                             std::pair{ u.rlProt, 115 } }) {
+            Place(h, bx, yy, S(w), B);
+            bx += S(w + 6);
+        }
+    }
+
+    // --- Funkzaehler (wM-Bus)
+    {
+        int yy = py;
+        Place(u.wmPortLbl, px, yy, S(66), R);
+        Place(u.wmPort, px + S(68), yy, S(220), S(300));
+        Place(u.wmStickLbl, px + S(298), yy, S(36), R);
+        Place(u.wmStick, px + S(336), yy, S(160), S(300));
+        Place(u.wmModeLbl, px + S(506), yy, S(48), R);
+        Place(u.wmMode, px + S(556), yy, S(170), S(300));
+        yy += R + S(8);
+        Place(u.wmStart, px, yy, S(150), B);
+        Place(u.wmStatus, px + S(158), yy, pw - S(158) - S(244), B);
+        Place(u.wmClear, px + pw - S(236), yy, S(110), B);
+        Place(u.wmCsv, px + pw - S(120), yy, S(120), B);
+        yy += B + S(8);
+        const int hy = py + ph - B, ky = hy - S(6) - B;
+        const int listsH = std::max(S(100), ky - S(8) - yy), l1 = listsH * 45 / 100;
+        Place(u.wmList, px, yy, pw, l1);
+        Place(u.wmRecs, px, yy + l1 + S(6), pw, listsH - l1 - S(6));
+        Place(u.wmKeyLbl, px, ky, S(110), B);
+        Place(u.wmKey, px + S(112), ky + S(2), S(300), R);
+        Place(u.wmKeySave, px + S(420), ky, S(150), B);
+        Place(u.wmKeyDel, px + S(576), ky, S(150), B);
+        Place(u.wmHexLbl, px, hy, S(110), B);
+        Place(u.wmHex, px + S(112), hy + S(2), pw - S(112) - S(128), R);
+        Place(u.wmDecode, px + pw - S(120), hy, S(120), B);
+    }
     InvalidateRect(g_wnd, nullptr, TRUE);
 }
 
@@ -3579,6 +5009,11 @@ void Layout()
 
 void CreateControls()
 {
+    // Tooltips zuerst anlegen: AddTip meldet die Steuerelemente sofort an
+    u.tip = CreateWindowExW(WS_EX_TOPMOST, TOOLTIPS_CLASSW, nullptr, WS_POPUP | TTS_ALWAYSTIP | TTS_NOPREFIX, 0, 0, 0, 0, g_wnd, nullptr, g_inst, nullptr);
+    SendMessageW(u.tip, TTM_SETMAXTIPWIDTH, 0, 420);
+    SendMessageW(u.tip, TTM_SETDELAYTIME, TTDT_AUTOPOP, 20000);
+
     // Kopf (immer sichtbar)
     u.lblPort = Label(-1, TXT("Anschluss", "Port"));
     u.port = Combo(-1, ID_PORT);
@@ -3852,15 +5287,163 @@ void CreateControls()
     AddTip(u.dgReport, TXT("Speichert alle Ergebnisse mit Erklärungen, Einstellungen, Adapter und dem Protokoll als Textdatei – z. B. für den Installateur.",
                            "Saves all results with explanations, settings, adapter and the log as a text file – e.g. for the installer."));
 
+    // Netzwerk-Gateways
+    u.gwHead = Label(PgGateways, TXT("Netzwerk-Gateways (M-Bus über TCP/IP)", "Network gateways (M-Bus over TCP/IP)"));
+    u.gwText = Label(PgGateways, TXT("Pegelwandler mit Netzwerkanschluss (M-Bus-Gateways, Seriell-Server) hier eintragen; danach stehen sie oben unter "
+                                     "„Anschluss“. Transparent: Baudrate und Parität (8E1) stellt man im Gateway ein. RFC 2217: MBusConfBox stellt sie selbst ein.",
+                                     "Enter level converters with a network port (M-Bus gateways, serial servers) here; they then appear above under “Port”. "
+                                     "Transparent: baud rate and parity (8E1) are set in the gateway. RFC 2217: MBusConfBox sets them itself."), 0);
+    u.gwNameLbl = Label(PgGateways, TXT("Name", "Name"));
+    u.gwName = Edit(PgGateways, ID_GW_NAME);
+    u.gwHostLbl = Label(PgGateways, TXT("Adresse", "Address"));
+    u.gwHost = Edit(PgGateways, ID_GW_HOST);
+    u.gwPortLbl = Label(PgGateways, TXT("Port", "Port"));
+    u.gwPort = Edit(PgGateways, ID_GW_PORT, ES_NUMBER);
+    u.gwModeLbl = Label(PgGateways, TXT("Betriebsart", "Mode"));
+    u.gwMode = Combo(PgGateways, ID_GW_MODE);
+    u.gwAdd = Button(PgGateways, ID_GW_ADD, TXT("Hinzufügen", "Add"));
+    u.gwChange = Button(PgGateways, ID_GW_CHANGE, TXT("Ändern", "Change"));
+    u.gwRemove = Button(PgGateways, ID_GW_REMOVE, TXT("Entfernen", "Remove"));
+    u.gwTest = Button(PgGateways, ID_GW_TEST, TXT("Verbindung testen", "Test connection"));
+    u.gwUse = Button(PgGateways, ID_GW_USE, TXT("Als Anschluss wählen", "Use as port"));
+    u.gwList = List(PgGateways, ID_GW_LIST, LVS_SINGLESEL);
+    int w5[] = { 150, 160, 60, 110, 400 };
+    for (int i = 0; i < 5; ++i) AddColumn(u.gwList, i, w5[i]);
+    u.gwResult = Make(WC_EDITW, WS_VSCROLL | ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL, 0, PgGateways, nullptr, WS_EX_CLIENTEDGE);
+    AddTip(u.gwHost, TXT("IP-Adresse oder Rechnername des Gateways, z. B. 192.168.1.50", "IP address or host name of the gateway, e.g. 192.168.1.50"));
+    AddTip(u.gwPort, TXT("TCP-Port des seriellen Anschlusses im Gateway (oft 10001, 4001 oder 23)",
+                         "TCP port of the serial port in the gateway (often 10001, 4001 or 23)"));
+    AddTip(u.gwMode, TXT("Transparent: Das Gateway reicht die Bytes nur durch – Baudrate und Parität (8E1) im Gateway einstellen; "
+                         "Baudrate umstellen und Baudrate suchen gehen dann nicht.\n"
+                         "RFC 2217 (Telnet mit COM-Port-Steuerung): MBusConfBox stellt Baudrate und Parität selbst ein, wie an einem COM-Anschluss.",
+                         "Transparent: the gateway only passes the bytes through – set baud rate and parity (8E1) in the gateway; "
+                         "changing and searching the baud rate are not possible then.\n"
+                         "RFC 2217 (Telnet with COM port control): MBusConfBox sets baud rate and parity itself, as on a COM port."));
+    AddTip(u.gwTest, TXT("Baut die Verbindung zum Gateway in den Feldern auf (bei RFC 2217 mit Aushandlung) und trennt sie wieder. "
+                         "Fragt keinen Zähler ab.",
+                         "Connects to the gateway in the fields (with negotiation for RFC 2217) and disconnects again. Asks no meter."));
+    AddTip(u.gwList, TXT("Doppelklick wählt das Gateway oben als Anschluss. Entf entfernt.", "Double-click selects the gateway above as port. Del removes."));
+
+    // Impulsadapter (Relay PadPuls)
+    u.rlHead = Label(PgRelay, TXT("Impulsadapter PadPuls M1, M2 und M4 (Relay)", "Pulse adapters PadPuls M1, M2 and M4 (Relay)"));
+    u.rlChanLbl = Label(PgRelay, TXT("Eingang", "Input"), SS_CENTERIMAGE | SS_RIGHT);
+    u.rlChan = Combo(PgRelay, ID_RL_CHAN);
+    u.rlRead = Button(PgRelay, ID_RL_READ, TXT("Lesen", "Read"));
+    u.rlDev = Label(PgRelay, nullptr);
+    u.rlInfo = Label(PgRelay, nullptr, 0);
+    u.rlPrimLbl = Label(PgRelay, TXT("Primäradresse", "Primary address"));
+    u.rlPrim = Edit(PgRelay, ID_RL_PRIM, ES_NUMBER);
+    u.rlIdLbl = Label(PgRelay, TXT("Kennnummer", "ID"));
+    u.rlId = Edit(PgRelay, ID_RL_ID, ES_NUMBER);
+    u.rlMedLbl = Label(PgRelay, TXT("Medium", "Medium"));
+    u.rlMed = Combo(PgRelay, ID_RL_MED);
+    u.rlUnitLbl = Label(PgRelay, TXT("Einheit", "Unit"));
+    u.rlUnit = Combo(PgRelay, ID_RL_UNIT);
+    u.rlCountLbl = Label(PgRelay, TXT("Zählerstand", "Counter"));
+    u.rlCount = Edit(PgRelay, ID_RL_COUNT, ES_NUMBER);
+    u.rlCountTxt = Label(PgRelay, nullptr);
+    u.rlPulseLbl = Label(PgRelay, TXT("Impulswert", "Pulse value"));
+    u.rlNum = Edit(PgRelay, ID_RL_NUM, ES_NUMBER);
+    u.rlSlash = Label(PgRelay, [] { return std::wstring(L"/"); }, SS_CENTERIMAGE | SS_CENTER);
+    u.rlDen = Edit(PgRelay, ID_RL_DEN, ES_NUMBER);
+    u.rlPulseTxt = Label(PgRelay, nullptr);
+    u.rlTarA = Check(PgRelay, ID_RL_TARA, TXT("Tarif A (Eingang 1 und 2)", "Tariff A (inputs 1 and 2)"));
+    u.rlTarB = Check(PgRelay, ID_RL_TARB, TXT("Tarif B (Eingang 3 und 4, nur M4)", "Tariff B (inputs 3 and 4, M4 only)"));
+    u.rlSample = Check(PgRelay, ID_RL_SAMPLE, TXT("Verlängerte Pulsabtastung", "Extended pulse sampling"));
+    u.rlTime = Check(PgRelay, ID_RL_TIME, TXT("Uhrzeit und nächsten Stichtag schreiben:", "Write time and next due date:"));
+    u.rlNow = Edit(PgRelay, ID_RL_NOW);
+    u.rlPcClock = Button(PgRelay, ID_RL_PCCLOCK, TXT("PC-Uhr", "PC clock"));
+    u.rlDueLbl = Label(PgRelay, TXT("nächster Stichtag", "next due date"), SS_CENTERIMAGE | SS_RIGHT);
+    u.rlDue = Edit(PgRelay, ID_RL_DUE);
+    u.rlWrite = Button(PgRelay, ID_RL_WRITE, TXT("Schreiben …", "Write …"));
+    u.rlFreeze = Button(PgRelay, ID_RL_FREEZE, TXT("Einfrieren", "Freeze"));
+    u.rlShort = Button(PgRelay, ID_RL_SHORT, TXT("Kurzes Telegramm", "Short telegram"));
+    u.rlLong = Button(PgRelay, ID_RL_LONG, TXT("Langes Telegramm", "Long telegram"));
+    u.rlErase = Button(PgRelay, ID_RL_ERASE, TXT("Monatswerte löschen …", "Erase monthly values …"));
+    u.rlProt = Button(PgRelay, ID_RL_PROT, TXT("Schreibschutz …", "Write-protect …"));
+    AddTip(u.rlChan, TXT("Nur für Adresse 254: Welcher Eingang eines PadPuls M2/M4 antworten soll (vorher 01 7F an 254). "
+                         "Mit einer Primär- oder Sekundäradresse antwortet der Eingang mit dieser Adresse.",
+                         "Only for address 254: which input of a PadPuls M2/M4 should answer (01 7F to 254 first). "
+                         "With a primary or secondary address, the input with that address answers."));
+    AddTip(u.rlRead, TXT("Liest den Impulsadapter an Anschluss und Adresse oben. Die Telegramme stehen danach auch auf der Seite „Auslesen“.",
+                         "Reads the pulse adapter at the port and address above. The telegrams also appear on the page “Read”."));
+    AddTip(u.rlCount, TXT("Zählerstand in der gewählten Einheit, z. B. 4512 mit „10 l“ = 45120 l. Beim Schreiben übernimmt der Adapter ihn als neuen Stand.",
+                          "Counter in the chosen unit, e.g. 4512 with “10 l” = 45120 l. Writing sets it as the adapter's new reading."));
+    AddTip(u.rlNum, TXT("Impulswert als Bruch: 1 Impuls = Zähler/Nenner × Einheit. Beispiel: Wasserzähler mit 1 Impuls je 2,5 l und Einheit „1 l“ = 5/2.",
+                        "Pulse value as a fraction: 1 pulse = numerator/denominator × unit. Example: water meter with 1 pulse per 2.5 l and unit “1 l” = 5/2."));
+    AddTip(u.rlDen, TXT("Nenner des Impulswerts", "Denominator of the pulse value"));
+    AddTip(u.rlTarA, TXT("Eingang 1 zählt die Impulse, Eingang 2 (bzw. die Klemme N/L) schaltet den Tarif: Kontakt offen – Haupttarif auf Eingang 1, "
+                         "Kontakt geschlossen – Nebentarif auf Eingang 2.",
+                         "Input 1 counts the pulses, input 2 (or terminal N/L) switches the tariff: contact open – main tariff on input 1, "
+                         "contact closed – secondary tariff on input 2."));
+    AddTip(u.rlTarB, TXT("Wie Tarif A für die Eingänge 3 und 4 (nur PadPuls M4).", "Like tariff A for inputs 3 and 4 (PadPuls M4 only)."));
+    AddTip(u.rlSample, TXT("Bestromt die Kontakteingänge länger, z. B. für Optokoppler-Ausgänge oder größere Kapazitäten. Ab Werk an; "
+                           "aus bringt etwa 10 % mehr Batterielaufzeit.",
+                           "Energizes the contact inputs longer, e.g. for optocoupler outputs or larger capacitances. On by default; "
+                           "off gives about 10 % more battery life."));
+    AddTip(u.rlTime, TXT("Stellt die Uhr des Geräts und den nächsten Stichtag, an dem es den Zählerstand speichert. Die Uhrzeit folgt der PC-Uhr, "
+                         "solange das Feld nicht von Hand geändert wird.",
+                         "Sets the device clock and the next due date on which it stores the counter. The time follows the PC clock "
+                         "unless the field is changed by hand."));
+    AddTip(u.rlFreeze, TXT("Speichert die aktuellen Zählerstände (CI 54).", "Stores the current counter values (CI 54)."));
+    AddTip(u.rlShort, TXT("Nur die wichtigsten Werte senden (01 7F 00, danach Application Reset 20).", "Send only the main values (01 7F 00, then application reset 20)."));
+    AddTip(u.rlLong, TXT("Alle Werte mit Fabriknummer und Monatswerten senden (01 7F 00, danach Application Reset 30).",
+                         "Send all values with serial number and monthly values (01 7F 00, then application reset 30)."));
+    AddTip(u.rlErase, TXT("Löscht die gespeicherten Monatswerte (01 7F 00, danach Application Reset 80).", "Erases the stored monthly values (01 7F 00, then application reset 80)."));
+    AddTip(u.rlProt, TXT("0F 55 – danach nimmt das Gerät keine Einstellungen mehr an. Aufheben nur mit der Unprotect-Taste im verplombten Gehäuse.",
+                         "0F 55 – afterwards the device no longer accepts settings. Can only be removed with the Unprotect button in the sealed housing."));
+
+    // Funkzaehler (wM-Bus)
+    u.wmPortLbl = Label(PgWmbus, TXT("Anschluss", "Port"));
+    u.wmPort = Combo(PgWmbus, ID_WM_PORT);
+    u.wmStickLbl = Label(PgWmbus, TXT("Stick", "Stick"));
+    u.wmStick = Combo(PgWmbus, ID_WM_STICK);
+    u.wmModeLbl = Label(PgWmbus, TXT("Modus", "Mode"));
+    u.wmMode = Combo(PgWmbus, ID_WM_MODE);
+    u.wmStart = Button(PgWmbus, ID_WM_START, [] { return std::wstring(g_radio ? TR("Empfang beenden", "Stop receiving") : TR("Empfang starten", "Start receiving")); });
+    u.wmStatus = Label(PgWmbus, nullptr, SS_CENTERIMAGE | SS_ENDELLIPSIS);
+    u.wmClear = Button(PgWmbus, ID_WM_CLEAR, TXT("Liste leeren", "Clear list"));
+    u.wmCsv = Button(PgWmbus, ID_WM_CSV, TXT("Als CSV …", "As CSV …"));
+    u.wmList = List(PgWmbus, ID_WM_LIST, LVS_SINGLESEL);
+    int w6[] = { 80, 150, 120, 140, 200, 120, 60, 70 };
+    for (int i = 0; i < 8; ++i) AddColumn(u.wmList, i, w6[i], i == 3 || i == 6 ? LVCFMT_RIGHT : LVCFMT_LEFT);
+    u.wmRecs = List(PgWmbus, ID_WM_RECS, 0);
+    int w7[] = { 36, 190, 220, 70, 90, 60, 45, 200 };
+    for (int i = 0; i < 8; ++i) AddColumn(u.wmRecs, i, w7[i]);
+    u.wmKeyLbl = Label(PgWmbus, TXT("AES-Schlüssel", "AES key"));
+    u.wmKey = Edit(PgWmbus, ID_WM_KEY, ES_UPPERCASE);
+    u.wmKeySave = Button(PgWmbus, ID_WM_KEYSAVE, TXT("Schlüssel speichern", "Save key"));
+    u.wmKeyDel = Button(PgWmbus, ID_WM_KEYDEL, TXT("Schlüssel entfernen", "Remove key"));
+    u.wmHexLbl = Label(PgWmbus, TXT("Telegramm (hex)", "Telegram (hex)"));
+    u.wmHex = Edit(PgWmbus, ID_WM_HEX, ES_UPPERCASE);
+    u.wmDecode = Button(PgWmbus, ID_WM_DECODE, TXT("Auswerten", "Decode"));
+    AddTip(u.wmPort, TXT("COM-Anschluss des USB-Funksticks. „SIM“ empfängt Beispieltelegramme ohne Stick.",
+                         "COM port of the USB radio stick. “SIM” receives sample telegrams without a stick."));
+    AddTip(u.wmStick, TXT("IMST iM871A (57600 Baud), Amber AMB8465 (9600 Baud) oder CUL mit culfw (38400 Baud)",
+                          "IMST iM871A (57600 baud), Amber AMB8465 (9600 baud) or CUL with culfw (38400 baud)"));
+    AddTip(u.wmMode, TXT("Funkmodus der Zähler: T1 (viele Wasser- und Wärmezähler), C1 (neuere OMS-Zähler), S1 (selten). „C1 und T1“ empfängt beide.",
+                         "Radio mode of the meters: T1 (many water and heat meters), C1 (newer OMS meters), S1 (rare). “C1 and T1” receives both."));
+    AddTip(u.wmList, TXT("Jeder Zähler steht einmal in der Liste, mit seinem letzten Telegramm. Orange: verschlüsselt, Schlüssel fehlt; "
+                         "rot: Schlüssel falsch oder Verschlüsselung nicht unterstützt.",
+                         "Every meter appears once, with its latest telegram. Orange: encrypted, key missing; "
+                         "red: wrong key or encryption not supported."));
+    AddTip(u.wmKey, TXT("AES-Schlüssel des markierten Zählers: 32 Hexziffern, vom Zählerhersteller oder Messdienst. Gespeichert wird er im Klartext "
+                        "in MBusConfBox-wmbus.csv neben dem Programm.",
+                        "AES key of the selected meter: 32 hex digits, from the meter maker or metering service. It is stored in plain text "
+                        "in MBusConfBox-wmbus.csv next to the program."));
+    AddTip(u.wmHex, TXT("Funktelegramm aus einem anderen Programm einfügen (L-Feld zuerst, mit oder ohne Blockprüfsummen). Ist für den Zähler "
+                        "kein Schlüssel gespeichert, gilt der im Feld „AES-Schlüssel“.",
+                        "Paste a radio telegram from another program (L field first, with or without block checksums). If no key is stored "
+                        "for the meter, the one in the field “AES key” is used."));
+    AddTip(u.wmCsv, TXT("Eine Zeile je Funkzähler: Zählerstand, Stichtag, Verschlüsselung, Empfang. Trennzeichen Semikolon, UTF-8.",
+                        "One row per radio meter: reading, due date, encryption, signal. Separator semicolon, UTF-8."));
+
     // Protokoll, Statuszeile
     u.lblLog = Label(-1, TXT("Protokoll", "Log"));
     u.log = Make(WC_EDITW, WS_VSCROLL | ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL | ES_NOHIDESEL, ID_LOG, -1, nullptr, WS_EX_CLIENTEDGE);
     SendMessageW(u.log, EM_SETLIMITTEXT, 0, 0);
     u.status = CreateWindowExW(0, STATUSCLASSNAMEW, nullptr, WS_CHILD | WS_VISIBLE | SBARS_SIZEGRIP, 0, 0, 0, 0, g_wnd, (HMENU)(INT_PTR)ID_STATUS, g_inst, nullptr);
 
-    u.tip = CreateWindowExW(WS_EX_TOPMOST, TOOLTIPS_CLASSW, nullptr, WS_POPUP | TTS_ALWAYSTIP | TTS_NOPREFIX, 0, 0, 0, 0, g_wnd, nullptr, g_inst, nullptr);
-    SendMessageW(u.tip, TTM_SETMAXTIPWIDTH, 0, 420);
-    SendMessageW(u.tip, TTM_SETDELAYTIME, TTDT_AUTOPOP, 20000);
     AddTip(u.addr, TXT("0–250: Primäradresse\n254: Testadresse – antwortet jeder Zähler, nur mit einem Gerät am Bus verwenden\n"
                        "255: Rundruf ohne Antwort (nur für Befehle)\n8 Ziffern: Sekundäradresse (Kennnummer), optional mit Hersteller, Version, Medium",
                        "0–250: primary address\n254: test address – every meter answers, use with one device on the bus only\n"
@@ -3875,6 +5458,8 @@ void CreateControls()
 
 void InitValues()
 {
+    LoadGateways();
+    wmbus::LoadKeys(KeysPath(), g_keys);
     FillPorts();
     FillCombos();
     auto selIdx = [](const int* list, int n, int v) {
@@ -3937,6 +5522,34 @@ void InitValues()
     SendMessageW(u.scTo, EM_SETLIMITTEXT, 3, 0);
     EnableWindow(u.cancel, FALSE);
     UpdatePreview();
+    // Netzwerk-Gateways, Impulsadapter, Funkzaehler
+    SetWindowTextW(u.gwPort, L"10001");
+    SendMessageW(u.gwMode, CB_SETCURSEL, 0, 0);
+    SendMessageW(u.gwPort, EM_SETLIMITTEXT, 5, 0);
+    FillGateways();
+    SendMessageW(u.rlChan, CB_SETCURSEL, g_set.rlChan, 0);
+    SendMessageW(u.rlMed, CB_SETCURSEL, RelayMedIndex(0x07), 0);
+    SendMessageW(u.rlUnit, CB_SETCURSEL, RelayUnitIndex(0x13), 0);
+    SetWindowTextW(u.rlNum, L"1");
+    SetWindowTextW(u.rlDen, L"1");
+    SetWindowTextW(u.rlCount, L"0");
+    SetCheck(u.rlSample, true);
+    SetWindowTextW(u.rlNow, NowStamp().c_str());
+    g_rlNowAuto = true;
+    SetWindowTextW(u.rlDue, DefaultDueText().c_str());
+    SendMessageW(u.rlPrim, EM_SETLIMITTEXT, 3, 0);
+    SendMessageW(u.rlId, EM_SETLIMITTEXT, 8, 0);
+    SendMessageW(u.rlNum, EM_SETLIMITTEXT, 3, 0);
+    SendMessageW(u.rlDen, EM_SETLIMITTEXT, 3, 0);
+    SendMessageW(u.rlCount, EM_SETLIMITTEXT, 15, 0);
+    SendMessageW(u.wmStick, CB_SETCURSEL, g_set.wmStick, 0);
+    SendMessageW(u.wmMode, CB_SETCURSEL, g_set.wmMode, 0);
+    SendMessageW(u.wmKey, EM_SETLIMITTEXT, 64, 0);
+    ShowRelayState();
+    UpdateRelayButtons(false);
+    UpdateRelayPreview();
+    UpdateRadioButtons();
+    SetWindowTextW(u.wmStatus, RadioIdleText().c_str());
 }
 
 void CollectSettings()
@@ -3981,6 +5594,10 @@ void CollectSettings()
     s.dgDur = std::max(0, ComboSel(u.dgDur));
     s.dgCount = std::max(0, ComboSel(u.dgCount));
     s.dgCompare = Checked(u.dgCompare);
+    if (int ri = ComboSel(u.wmPort); ri >= 0 && ri < (int)g_radioPorts.size()) s.wmPort = g_radioPorts[ri].name;
+    s.wmStick = std::max(0, ComboSel(u.wmStick));
+    s.wmMode = std::max(0, ComboSel(u.wmMode));
+    s.rlChan = std::max(0, ComboSel(u.rlChan));
 }
 
 void UpdatePortStatus()
@@ -3988,9 +5605,18 @@ void UpdatePortStatus()
     int pi = ComboSel(u.port);
     int bi = ComboSel(u.baud);
     if (pi < 0 || pi >= (int)g_ports.size()) return;
-    std::wstring s = port::IsSimulator(g_ports[pi].name) ? std::wstring(TR("Simulator", "Simulator")) : g_ports[pi].name;
-    s += Fmt(L" · %d Baud 8E1", kBauds[bi < 0 ? 3 : bi]);
-    if (!port::IsSimulator(g_ports[pi].name)) {
+    const int baud = kBauds[bi < 0 ? 3 : bi];
+    port::NetAddress na;
+    std::wstring s;
+    if (port::ParseNetworkName(g_ports[pi].name, na)) {
+        // Gateway: Verbindung nur waehrend eines Auftrags
+        s = (na.host.find(L':') != std::wstring::npos ? L"[" + na.host + L"]" : na.host) + L":" + std::to_wstring(na.port);
+        s += na.rfc2217 ? Fmt(L" · RFC 2217, %d Baud 8E1", baud) : Fmt(TR(" · transparent, %d Baud im Gateway", " · transparent, %d baud in the gateway"), baud);
+    } else {
+        s = port::IsSimulator(g_ports[pi].name) ? std::wstring(TR("Simulator", "Simulator")) : g_ports[pi].name;
+        s += Fmt(L" · %d Baud 8E1", baud);
+    }
+    if (!port::IsSimulator(g_ports[pi].name) && !port::IsNetwork(g_ports[pi].name)) {
         bool open = g_dev && g_dev->IsOpen() && _wcsicmp(g_devName.c_str(), g_ports[pi].name.c_str()) == 0;
         s += open ? TR(" · geöffnet", " · open") : TR(" · geschlossen", " · closed");
     }
@@ -4212,6 +5838,75 @@ void OnCommand(int id, int code, HWND ctl)
     case ID_RW_SEND:
         SendRaw();
         return;
+    case ID_GW_ADD:
+        AddGateway();
+        return;
+    case ID_GW_CHANGE:
+        ChangeGateway();
+        return;
+    case ID_GW_REMOVE:
+        RemoveGateway();
+        return;
+    case ID_GW_TEST:
+        TestGateway();
+        return;
+    case ID_GW_USE:
+        UseGateway();
+        return;
+    case ID_RL_READ:
+        RelayRead();
+        return;
+    case ID_RL_WRITE:
+        RelayWrite();
+        return;
+    case ID_RL_FREEZE:
+    case ID_RL_SHORT:
+    case ID_RL_LONG:
+    case ID_RL_ERASE:
+    case ID_RL_PROT:
+        RelayCmd(id - ID_RL_FREEZE);
+        return;
+    case ID_RL_UNIT:
+        if (code == CBN_SELCHANGE) UpdateRelayPreview();
+        return;
+    case ID_RL_COUNT:
+    case ID_RL_NUM:
+    case ID_RL_DEN:
+        if (code == EN_CHANGE) UpdateRelayPreview();
+        return;
+    case ID_RL_TIME:
+        if (code == BN_CLICKED) UpdateRelayButtons(g_thread != nullptr);
+        return;
+    case ID_RL_NOW:
+        if (code == EN_CHANGE) g_rlNowAuto = false;            // von Hand geaendert: nicht mehr der PC-Uhr folgen
+        return;
+    case ID_RL_PCCLOCK:
+        SetWindowTextW(u.rlNow, NowStamp().c_str());
+        g_rlNowAuto = true;
+        return;
+    case ID_WM_START:
+        if (g_radio) StopRadio();
+        else StartRadio();
+        return;
+    case ID_WM_PORT:
+        if (code == CBN_SELCHANGE)
+            if (int ri = ComboSel(u.wmPort); ri >= 0 && ri < (int)g_radioPorts.size()) g_set.wmPort = g_radioPorts[ri].name;
+        return;
+    case ID_WM_KEYSAVE:
+        SaveRadioKey();
+        return;
+    case ID_WM_KEYDEL:
+        RemoveRadioKey();
+        return;
+    case ID_WM_DECODE:
+        DecodePasted();
+        return;
+    case ID_WM_CLEAR:
+        ClearRadio();
+        return;
+    case ID_WM_CSV:
+        SaveRadioCsv();
+        return;
     }
     if (id >= IDM_LANG0 && id <= IDM_LANG0 + 2) {
         static const wchar_t* l[] = { L"auto", L"de", L"en" };
@@ -4239,15 +5934,17 @@ LRESULT OnNotify(NMHDR* nh)
 {
     if (nh->hwndFrom == u.nav && nh->code == LVN_ITEMCHANGED) {
         NMLISTVIEW* lv = (NMLISTVIEW*)nh;
-        if ((lv->uNewState & LVIS_SELECTED) && !(lv->uOldState & LVIS_SELECTED)) ShowPage(lv->iItem);
+        if ((lv->uNewState & LVIS_SELECTED) && !(lv->uOldState & LVIS_SELECTED) && lv->iItem >= 0 && lv->iItem < PgCount)
+            ShowPage(kNavOrder[lv->iItem]);
     } else if (nh->hwndFrom == u.nav && (nh->code == NM_CLICK || nh->code == NM_DBLCLK)) {
         // Klick ins Leere: Auswahl behalten
-        if (ListView_GetNextItem(u.nav, -1, LVNI_SELECTED) < 0) ListView_SetItemState(u.nav, g_page, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
+        if (ListView_GetNextItem(u.nav, -1, LVNI_SELECTED) < 0)
+            ListView_SetItemState(u.nav, NavRow(g_page), LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
     } else if (nh->hwndFrom == u.nav && nh->code == NM_CUSTOMDRAW) {
         // aktuelle Seite deutlich hervorheben, auch ohne Fokus und im Dunkelmodus
         NMLVCUSTOMDRAW* cd = (NMLVCUSTOMDRAW*)nh;
         if (cd->nmcd.dwDrawStage == CDDS_PREPAINT) return CDRF_NOTIFYITEMDRAW;
-        if (cd->nmcd.dwDrawStage == CDDS_ITEMPREPAINT && (int)cd->nmcd.dwItemSpec == g_page) {
+        if (cd->nmcd.dwDrawStage == CDDS_ITEMPREPAINT && (int)cd->nmcd.dwItemSpec == NavRow(g_page)) {
             cd->nmcd.uItemState &= ~(CDIS_SELECTED | CDIS_FOCUS | CDIS_HOT);
             cd->clrTextBk = IsDark() ? RGB(52, 82, 112) : RGB(204, 228, 247);
             cd->clrText = IsDark() ? RGB(255, 255, 255) : RGB(0, 0, 0);
@@ -4282,6 +5979,30 @@ LRESULT OnNotify(NMHDR* nh)
             case diag::Level::Ok: cd->clrText = dark ? RGB(120, 210, 120) : RGB(0, 120, 0); break;
             case diag::Level::Warn: cd->clrText = dark ? RGB(240, 190, 90) : RGB(165, 90, 0); break;
             case diag::Level::Error: cd->clrText = dark ? RGB(255, 125, 115) : RGB(190, 0, 0); break;
+            default: break;
+            }
+        }
+        return CDRF_DODEFAULT;
+    } else if (nh->hwndFrom == u.gwList && nh->code == LVN_ITEMCHANGED) {
+        NMLISTVIEW* lv = (NMLISTVIEW*)nh;
+        if ((lv->uChanged & LVIF_STATE) && (lv->uNewState & LVIS_SELECTED) && !(lv->uOldState & LVIS_SELECTED)) ShowGatewayFields();
+    } else if (nh->hwndFrom == u.gwList && nh->code == NM_DBLCLK) {
+        UseGateway();
+    } else if (nh->hwndFrom == u.gwList && nh->code == LVN_KEYDOWN) {
+        if (((NMLVKEYDOWN*)nh)->wVKey == VK_DELETE) RemoveGateway();
+    } else if (nh->hwndFrom == u.wmList && nh->code == LVN_ITEMCHANGED) {
+        NMLISTVIEW* lv = (NMLISTVIEW*)nh;
+        if ((lv->uChanged & LVIF_STATE) && ((lv->uNewState ^ lv->uOldState) & LVIS_SELECTED)) ShowRadioMeter(true);
+    } else if (nh->hwndFrom == u.wmList && nh->code == NM_CUSTOMDRAW) {
+        // Verschluesselung farbig: Schluessel fehlt orange, falsch oder nicht unterstuetzt rot
+        NMLVCUSTOMDRAW* cd = (NMLVCUSTOMDRAW*)nh;
+        if (cd->nmcd.dwDrawStage == CDDS_PREPAINT) return CDRF_NOTIFYITEMDRAW;
+        if (cd->nmcd.dwDrawStage == CDDS_ITEMPREPAINT && cd->nmcd.dwItemSpec < g_rm.size()) {
+            const bool dark = IsDark();
+            switch (g_rm[cd->nmcd.dwItemSpec].info.crypt) {
+            case wmbus::Crypt::NoKey: cd->clrText = dark ? RGB(240, 190, 90) : RGB(165, 90, 0); break;
+            case wmbus::Crypt::WrongKey:
+            case wmbus::Crypt::Unsupported: cd->clrText = dark ? RGB(255, 125, 115) : RGB(190, 0, 0); break;
             default: break;
             }
         }
@@ -4418,6 +6139,16 @@ LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
         AddFinding(*f, false);
         return 0;
     }
+    case WM_APP_GWTEST: {
+        std::unique_ptr<GwTest> t((GwTest*)lp);
+        OnGatewayTested(*t);
+        return 0;
+    }
+    case WM_APP_RADIO: {
+        std::unique_ptr<RadioMsg> m((RadioMsg*)lp);
+        OnRadioMsg(*m);
+        return 0;
+    }
     case WM_APP_DONE: {
         if (g_thread) {
             WaitForSingleObject(g_thread, INFINITE);
@@ -4499,6 +6230,17 @@ LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
         SaveSettings();
         if (!g_cyc.pending.empty()) FinishHistoryPending(false);
         if (g_dev) g_dev->Close();
+        if (g_radio) {
+            // Funkempfang beenden: hoechstens 3 s warten, sonst den Auftrag dem Thread ueberlassen
+            g_radio->stop = true;
+            if (g_radioThread && WaitForSingleObject(g_radioThread, 3000) == WAIT_OBJECT_0) {
+                CloseHandle(g_radioThread);
+                g_radioThread = nullptr;
+                g_radio.reset();
+            } else {
+                (void)g_radio.release();
+            }
+        }
         if (g_drvThread) (void)g_drvJob.release();      // Suche/Installation laeuft noch: Auftrag nicht freigeben
         for (const Ctl& c : g_ctl)
             if (auto* fn = (std::function<std::wstring()>*)RemovePropW(c.h, L"MBCB.Tip")) delete fn;
@@ -4585,8 +6327,9 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show)
             OnCommand(ID_READ, 0, nullptr);
             continue;
         }
-        if (m.message == WM_KEYDOWN && m.wParam == VK_RETURN && (m.hwnd == u.mtList || m.hwnd == u.scList)) {     // Enter = Doppelklick
+        if (m.message == WM_KEYDOWN && m.wParam == VK_RETURN && (m.hwnd == u.mtList || m.hwnd == u.scList || m.hwnd == u.gwList)) {   // Enter = Doppelklick
             if (m.hwnd == u.mtList) UseMeter();
+            else if (m.hwnd == u.gwList) UseGateway();
             else UseFound();
             continue;
         }

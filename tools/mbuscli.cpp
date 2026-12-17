@@ -13,6 +13,10 @@
 //   mbuscli line  <port> <sekunden>          Leitungstest: lauschen, ohne zu senden
 //   mbuscli quality <port> <baud> <adresse> [anzahl] [vergleich]   Verbindungstest
 //   mbuscli bauds <port>                     welche Baudraten am Bus antworten
+//   mbuscli serve <port> [rfc2217] [tcp-port] [alle]   Anschluss als Netzwerk-Gateway anbieten (Test)
+//   mbuscli wmbus <port|SIM> <im871a|amb8465|cul> [c1t1|t1|c1|s1] [sek]   Funkzaehler empfangen
+//   mbuscli wdecode <hex> [key=<schluessel>] Funktelegramm entschluesseln
+//   port: COM3, SIM, tcp://host:port (transparent) oder rfc2217://host:port
 //   Simulator-Fehlerbild fuer diag/line/quality/bauds: --fault <0..7>
 #include <windows.h>
 #include <fcntl.h>
@@ -26,6 +30,9 @@
 #include "../src/meters.h"
 #include "../src/drivers.h"
 #include "../src/diag.h"
+#include "../src/aes.h"
+#include "../src/relay.h"
+#include "../src/wmbus.h"
 
 using namespace mbus;
 
@@ -57,6 +64,23 @@ void PrintTelegram(const Telegram& t)
     if (!t.error.empty()) wprintf(L"  Fehler: %s\n", t.error.c_str());
 }
 
+void PrintRadio(const wmbus::Info& i, const wmbus::Received* rx)
+{
+    wprintf(L"%s %s  v%02X  %s  C %02X  %s%s%s  %s\n", i.idText.c_str(), ManufacturerString(i.man).c_str(), i.version,
+            MediumName(i.type, true).c_str(), i.c, i.layers.c_str(), i.mode ? (L", " + wmbus::ModeText(i, true)).c_str() : L"",
+            rx && rx->haveRssi ? (L", " + std::to_wstring(rx->rssi) + L" dBm").c_str() : L"", wmbus::CryptText(i.crypt, true).c_str());
+    if (i.decoded) PrintTelegram(i.tele);
+    if (!i.note.empty() && (!i.decoded || i.note != i.tele.error)) wprintf(L"  Hinweis: %s\n", i.note.c_str());
+}
+
+std::wstring ExeDir()
+{
+    wchar_t p[MAX_PATH];
+    DWORD n = GetModuleFileNameW(nullptr, p, MAX_PATH);
+    std::wstring s(p, n);
+    return s.substr(0, s.find_last_of(L'\\'));
+}
+
 struct Session {
     std::unique_ptr<port::Port> p;
     std::unique_ptr<Master> m;
@@ -66,7 +90,7 @@ struct Session {
 
     Session(const std::wstring& name, int baud, int retries = 1)
     {
-        p = port::IsSimulator(name) ? port::CreateSimulator() : port::CreateSerial(name);
+        p = port::Create(name);
         Options o;
         o.baud = baud;
         o.retries = retries;
@@ -238,14 +262,19 @@ int SelfTest()
         std::sort(ids.begin(), ids.end());
         std::wstring all;
         for (auto& i : ids) all += i + L" ";
-        Check(r == Result::Ok && ids.size() == 6 && ids[0] == L"10203040" && ids[1] == L"12345601" && ids[2] == L"12345602",
-              L"Sekundärsuche: 6 Zähler gefunden (" + all + L")");
+        Check(r == Result::Ok && ids.size() == 9 && ids[0] == L"10203040" && ids[1] == L"12345601" && ids[2] == L"12345602" &&
+                  ids[8] == L"76543202",
+              L"Sekundärsuche: 9 Zähler gefunden (" + all + L")");
 
         f.clear();
         SecondaryAddress flt;
         ManufacturerCode(L"REL", flt.man);
         r = ScanSecondary(*s.m, L"FFFFFFFF", flt, [&](const Found& x) { f.push_back(x); }, nullptr);
-        Check(r == Result::Ok && f.size() == 1 && BcdId(f[0].sec.id) == L"30405060", L"Sekundärsuche nur Hersteller REL");
+        ids.clear();
+        for (const Found& x : f) ids.push_back(BcdId(x.sec.id));
+        std::sort(ids.begin(), ids.end());
+        Check(r == Result::Ok && ids.size() == 4 && ids[0] == L"24681301" && ids[1] == L"30405060" && ids[3] == L"76543202",
+              L"Sekundärsuche nur Hersteller REL: 4 Geräte");
     }
 
     // ---- Schreiben
@@ -563,6 +592,312 @@ int SelfTest()
         Check(s2.m->SndNke(1) == Result::Ok, L"Fehlerbild aus: Zähler 1 wieder auf 2400 Baud");
     }
 
+
+    // ---- AES, CMAC und Pruefsumme der Funk-Sicherungsschicht (Pruefwerte aus FIPS-197, SP 800-38A, RFC 4493)
+    {
+        auto hex = [](const wchar_t* h) {
+            Bytes b;
+            ParseHex(h, b);
+            return b;
+        };
+        aes::Key k;
+        Check(aes::ParseKey(L"00:01:02:03 04-05-06-07 08090A0B0C0D0E0F", k) && aes::KeyText(k) == L"000102030405060708090A0B0C0D0E0F",
+              L"AES-Schlüssel mit Trennzeichen lesen");
+        Check(!aes::ParseKey(L"0001020304", k), L"AES-Schlüssel zu kurz abgelehnt");
+        aes::ParseKey(L"000102030405060708090A0B0C0D0E0F", k);
+        Bytes pt = hex(L"00112233445566778899AABBCCDDEEFF"), ct(16), back(16);
+        Check(aes::EncryptBlock(k, pt.data(), ct.data()) && ct == hex(L"69C4E0D86A7B0430D8CDB78070B4C55A"), L"AES-128 (FIPS-197)");
+        Check(aes::DecryptBlock(k, ct.data(), back.data()) && back == pt, L"AES-128 rückwärts");
+        aes::ParseKey(L"2B7E151628AED2A6ABF7158809CF4F3C", k);
+        Bytes iv = hex(L"000102030405060708090A0B0C0D0E0F");
+        pt = hex(L"6BC1BEE22E409F96E93D7E117393172A");
+        Check(aes::CbcEncrypt(k, iv.data(), pt.data(), 16, ct.data()) && ct == hex(L"7649ABAC8119B246CEE98E9B12E9197D"), L"AES-CBC (SP 800-38A)");
+        Check(aes::CbcDecrypt(k, iv.data(), ct.data(), 16, back.data()) && back == pt, L"AES-CBC rückwärts");
+        uint8_t mac[16];
+        Check(aes::Cmac(k, nullptr, 0, mac) && Bytes(mac, mac + 16) == hex(L"BB1D6929E95937287FA37D129B756746"), L"AES-CMAC, leere Nachricht (RFC 4493)");
+        Check(aes::Cmac(k, pt.data(), 16, mac) && Bytes(mac, mac + 16) == hex(L"070A16B46B4D4144F79BDD9DD04A287C"), L"AES-CMAC, 16 Byte (RFC 4493)");
+        const char* nine = "123456789";
+        Check(wmbus::Crc16((const uint8_t*)nine, 9) == 0xC2B7, L"CRC der Funk-Sicherungsschicht (Prüfwert C2B7)");
+    }
+
+    // ---- Funktelegramme entschluesseln und auswerten
+    {
+        auto hex = [](const wchar_t* h) {
+            Bytes b;
+            ParseHex(h, b);
+            return b;
+        };
+        auto key = [](const wchar_t* t) {
+            aes::Key k;
+            aes::ParseKey(t, k);
+            return k;
+        };
+        auto rec = [](const wmbus::Info& i, const wchar_t* name, uint64_t storage = 0) -> const Record* {
+            for (const Record& r : i.tele.records)
+                if (r.name == name && r.storage == storage && r.function == 0) return &r;
+            return nullptr;
+        };
+        const aes::Key kam = key(L"28F64A24988064A079AA2C807D6102AE");
+        const Bytes full = hex(L"2A442D2C998734761B168D2091D37CAC21E1D68CDAFFCD3DC452BD802913FF7B1706CA9E355D6C2701CC24");
+        const Bytes compact = hex(L"23442D2C998734761B168D20983081B2227A6FA1F10E1B79B5EB4B17E81F930E937EE06C");
+        wmbus::Decoder dec;
+        wmbus::Info i = dec.Decode(compact, &kam, true);
+        Check(i.ok && !i.decoded && i.compact && i.crypt == wmbus::Crypt::Decrypted, L"Kompakttelegramm ohne bekannten Aufbau: Hinweis – " + i.note);
+        i = dec.Decode(full, nullptr, true);
+        Check(i.ok && i.ell && i.crypt == wmbus::Crypt::NoKey && !i.decoded, L"ELL-verschlüsselt ohne Schlüssel erkannt");
+        aes::Key wrong = key(L"28F64A24988064A079AA2C807D6102AF");
+        i = dec.Decode(full, &wrong, true);
+        Check(i.crypt == wmbus::Crypt::WrongKey, L"Falscher Schlüssel erkannt (Prüfsumme der Nutzdaten)");
+        i = dec.Decode(full, &kam, true);
+        const Record* v = rec(i, L"Volumen");
+        const Record* t = rec(i, L"Volumen", 1);
+        Check(i.decoded && i.crypt == wmbus::Crypt::Decrypted && i.idText == L"76348799" && ManufacturerString(i.man) == L"KAM" && v &&
+                  v->value == L"6,408" && t && t->value == L"6,408",
+              L"Kamstrup (ELL, AES-CTR): Stand " + (v ? v->value : L"-") + L" m³, Stichtag " + (t ? t->value : L"-"));
+        i = dec.Decode(compact, &kam, true);
+        v = rec(i, L"Volumen");
+        Check(i.decoded && i.compact && v && v->value == L"6,409", L"Kompakttelegramm mit gemerktem Aufbau: " + (v ? v->value : L"-") + L" m³");
+
+        i = dec.Decode(hex(L"2044AE4C0621050038377216711119AE4C0B076C0000000413B1F30200023B0000"), nullptr, true);
+        v = rec(i, L"Volumen");
+        Check(i.decoded && i.crypt == wmbus::Crypt::None && i.idText == L"19117116" && v && v->value == L"193,457",
+              L"Unverschlüsselt (langer TPL-Kopf): " + (v ? v->value : L"-") + L" m³");
+
+        Bytes apator = hex(L"6E4401068888888805077A85006085BC2630713819512EB4CD87FBA554FB43F67CF9654A68EE8E194088160DF752E716238292E8AF1AC2"
+                           L"0986202EE561D743602466915E42F1105D9C6782A54504E4F099E65A7656B930C73A30775122D2FDF074B5035CFAA7E0050BF32FAAE03A77");
+        aes::Key zero{};
+        i = dec.Decode(apator, &zero, true);
+        Check(i.mode == 5 && i.crypt == wmbus::Crypt::Decrypted && i.encBytes == 96, L"Apator (Modus 5, Schlüssel 0): entschlüsselt");
+
+        // Telegramme des Funk-Simulators: Modus 5 und Modus 7 mit eigenen Schluesseln
+        std::vector<Bytes> sim = wmbus::SimTelegrams();
+        const auto& meters = wmbus::SimMeters();
+        int okCount = 0;
+        for (const Bytes& f : sim) {
+            wmbus::Info x = dec.Decode(f, nullptr, true);
+            const wmbus::KeyEntry* ke = nullptr;
+            std::vector<wmbus::KeyEntry> keys;
+            for (const auto& m : meters) keys.push_back({ m.id, m.man, m.key, m.what });
+            ke = wmbus::FindKey(keys, x.idText, ManufacturerString(x.man));
+            aes::Key kk;
+            const bool have = ke && aes::ParseKey(ke->key, kk);
+            x = dec.Decode(f, have ? &kk : nullptr, true);
+            if (x.decoded && x.tele.error.empty() && (x.crypt == wmbus::Crypt::Decrypted || x.crypt == wmbus::Crypt::None)) ++okCount;
+            if (x.mode == 5 && x.idText == L"64646464") {
+                const Record* vv = rec(x, L"Volumen");
+                Check(x.crypt == wmbus::Crypt::Decrypted && vv && vv->value == L"1,174", L"Modus 5 (AES-CBC) hin und zurück: " + (vv ? vv->value : L"-") + L" m³");
+            }
+            if (x.mode == 7) {
+                const Record* vv = rec(x, L"Volumen");
+                Check(x.afl && x.crypt == wmbus::Crypt::Decrypted && vv && vv->value == L"3,456",
+                      L"Modus 7 (abgeleiteter Schlüssel, AFL) hin und zurück: " + (vv ? vv->value : L"-") + L" m³");
+            }
+        }
+        Check(okCount == (int)sim.size(), L"Alle Telegramme des Funk-Simulators lesbar (" + std::to_wstring(okCount) + L"/" + std::to_wstring(sim.size()) + L")");
+
+        // Pruefsummen Format A und B
+        for (const Bytes& f : sim) {
+            Bytes a = wmbus::AddCrcA(f), b = wmbus::AddCrcB(f), plain = f;
+            wmbus::Crc ka, kb, kn;
+            bool okA = wmbus::StripCrc(a, ka) && ka == wmbus::Crc::FormatA && a == f;
+            bool okB = wmbus::StripCrc(b, kb) && kb == wmbus::Crc::FormatB && b == f;
+            bool okN = wmbus::StripCrc(plain, kn) && plain == f;
+            if (!okA || !okB || !okN) {
+                Check(false, L"Prüfsummen Format A/B: " + HexString(f));
+                break;
+            }
+            if (&f == &sim.back()) Check(true, L"Prüfsummen Format A und B einfügen und wieder entfernen");
+        }
+        Bytes bad = wmbus::AddCrcA(sim[1]);
+        bad[5] ^= 1;
+        wmbus::Crc kb;
+        Check(!wmbus::StripCrc(bad, kb), L"Gekipptes Bit: Prüfsumme falsch erkannt");
+
+        // Schluesselliste
+        wchar_t tmp[MAX_PATH], file[MAX_PATH];
+        GetTempPathW(MAX_PATH, tmp);
+        GetTempFileNameW(tmp, L"mbk", 0, file);
+        std::vector<wmbus::KeyEntry> keys = { { L"76348799", L"KAM", L"28F64A24988064A079AA2C807D6102AE", L"Küche; Wasser" } }, back;
+        Check(wmbus::SaveKeys(file, keys) && wmbus::LoadKeys(file, back) && back.size() == 1 && back[0].name == L"Küche; Wasser" &&
+                  wmbus::FindKey(back, L"76348799", L"KAM") && !wmbus::FindKey(back, L"76348799", L"JBX"),
+              L"Schlüsselliste speichern und lesen");
+        DeleteFileW(file);
+    }
+
+    // ---- USB-Funksticks (gegen den Funk-Simulator)
+    for (int st = 0; st < (int)wmbus::StickType::Count; ++st) {
+        const auto type = (wmbus::StickType)st;
+        auto port = wmbus::CreateRadioSimulator(type, 40);
+        std::wstring err, info;
+        port->Open(wmbus::StickBaud(type), err);
+        auto stick = wmbus::CreateStick(type, *port, true);
+        bool started = stick->Start(wmbus::LinkMode::C1T1, info, err);
+        std::vector<wmbus::Received> got;
+        const DWORD t0 = GetTickCount();
+        while (started && got.size() < 6 && GetTickCount() - t0 < 4000) {
+            std::vector<wmbus::Received> r;
+            if (!stick->Poll(r, 100)) break;
+            got.insert(got.end(), r.begin(), r.end());
+        }
+        std::vector<Bytes> sim = wmbus::SimTelegrams();
+        bool same = got.size() >= 6;
+        for (size_t k = 0; same && k < 6; ++k) same = got[k].frame == sim[k] && got[k].haveRssi && got[k].rssi < 0 && got[k].rssi > -120;
+        Check(started && same, wmbus::StickName(type) + L": Empfang eingestellt (" + info + L"), " + std::to_wstring(got.size()) +
+                                   L" Telegramme unverändert mit RSSI" + (err.empty() ? L"" : L" – " + err));
+        port->Close();
+    }
+
+    // ---- Netzwerk-Gateway (ueber eine Bruecke zum Simulator, nur auf diesem PC)
+    {
+        port::Bridge tr, rfc;
+        std::wstring err;
+        bool okT = tr.Start(0, false, false, [] { return port::CreateSimulator(); }, err);
+        bool okR = rfc.Start(0, true, false, [] { return port::CreateSimulator(); }, err);
+        Check(okT && okR, L"Brücken für den Test gestartet" + (err.empty() ? L"" : L": " + err));
+        if (okT && okR) {
+            const std::wstring tn = L"tcp://127.0.0.1:" + std::to_wstring(tr.LocalPort());
+            const std::wstring rn = L"rfc2217://127.0.0.1:" + std::to_wstring(rfc.LocalPort());
+            port::NetAddress na;
+            Check(port::ParseNetworkName(L"tcp://[fe80::1]:10001", na) && na.host == L"fe80::1" && na.port == 10001 && !na.rfc2217 &&
+                      port::ParseNetworkName(L"RFC2217://gw.local:4001", na) && na.rfc2217 && na.host == L"gw.local" &&
+                      !port::ParseNetworkName(L"tcp://host", na) && !port::ParseNetworkName(L"tcp://host:70000", na),
+                  L"Gateway-Adressen lesen");
+            {
+                Session s(tn, 2400);
+                std::vector<Telegram> ts;
+                Check(s.ok && s.m->ReadAll(Prim(1), true, true, ts) == Result::Ok && ts.size() == 1 && ts[0].h.idText == L"10203040",
+                      L"Gateway transparent: Zähler 1 gelesen");
+                std::vector<Found> f;
+                Result r = ScanPrimary(*s.m, 1, 4, true, [&](const Found& x) { f.push_back(x); }, nullptr);
+                Check(r == Result::Ok && f.size() == 4, L"Gateway transparent: Primärsuche 1–4");
+                Check(!ts.empty() && ts[0].address == 1, L"Antwort trägt die Primäradresse im A-Feld");
+                // transparentes Gateway: Baudrate nur im Gateway einstellbar, der Zaehler darf nicht unerreichbar werden
+                Check(s.m->FixedBaud() && s.m->SetBaud(2400) && !s.m->SetBaud(9600) && s.m->Baud() == 2400,
+                      L"Gateway transparent: Schnittstelle bleibt auf 2400 Baud");
+                Check(s.m->ChangeBaud(Prim(1), 9600) == Result::Invalid, L"Gateway transparent: Zähler wird nicht umgestellt");
+                int fb = 0;
+                Check(FindBaud(*s.m, Prim(1), fb, nullptr) == Result::NoReply && fb == 0, L"Gateway transparent: Baudrate-Suche übersprungen");
+                ts.clear();
+                Check(s.m->ReadAll(Prim(1), true, true, ts) == Result::Ok, L"Gateway transparent: Zähler 1 danach weiter erreichbar");
+            }
+            {
+                std::wstring text;
+                bool ok = port::TestNetwork(rn, 2400, text, true) && text.find(L"2400 Baud") != std::wstring::npos;
+                Check(ok, L"Gateway-Test RFC 2217: " + text);
+                ok = port::TestNetwork(tn, 2400, text, true) && text.find(L"Transparent") != std::wstring::npos;
+                Check(ok, L"Gateway-Test transparent: " + text);
+                ok = !port::TestNetwork(L"rfc2217://127.0.0.1:" + std::to_wstring(tr.LocalPort()), 2400, text, true) &&
+                     text.find(L"transparent") != std::wstring::npos;
+                Check(ok, L"RFC 2217 an einem transparenten Gateway: verständlicher Fehler – " + text);
+            }
+            {
+                Session s(rn, 2400);
+                std::vector<Telegram> ts;
+                Check(s.ok && s.m->ReadAll(Prim(4), true, true, ts) == Result::Ok && ts.size() == 2, L"Gateway RFC 2217: Zähler 4 (zwei Telegramme)");
+                Check(s.m->ChangeBaud(Prim(1), 9600) == Result::Ok && s.m->Baud() == 9600, L"Gateway RFC 2217: Zähler 1 auf 9600 Baud, Gateway folgt");
+                ts.clear();
+                Check(s.m->ReadAll(Prim(1), true, true, ts) == Result::Ok, L"Gateway RFC 2217: Zähler 1 mit 9600 Baud gelesen");
+                Check(s.m->ChangeBaud(Prim(1), 2400) == Result::Ok && s.m->Baud() == 2400, L"Gateway RFC 2217: zurück auf 2400 Baud");
+            }
+            {
+                // Verbindung bricht ab: der naechste Zugriff meldet einen Portfehler statt zu haengen
+                Session s(tn, 2400);
+                tr.Stop();
+                std::vector<Telegram> ts;
+                Result r = s.m->ReadAll(Prim(1), true, true, ts);
+                Check(r == Result::PortError || r == Result::NoReply, std::wstring(L"Gateway weg: ") + ResultText(r, true));
+            }
+            Session dead(L"tcp://127.0.0.1:" + std::to_wstring(tr.LocalPort()), 2400);
+            Check(!dead.ok, L"Gateway nicht erreichbar: Fehlermeldung beim Öffnen");
+        }
+        rfc.Stop();
+    }
+
+    // ---- Relay-Impulsadapter PadPuls (Simulator: M2 an 11/12, M1 an 13)
+    {
+        Session s(L"SIM", 2400);
+        auto read = [&](uint8_t a, relay::State& st, std::wstring& why) {
+            std::vector<Telegram> ts;
+            Result r = s.m->ReadAll(Prim(a), true, true, ts);
+            return r == Result::Ok && relay::Parse(ts, st, why, true);
+        };
+        relay::State st;
+        std::wstring why;
+        bool ok = read(11, st, why) && st.model == relay::Model::M2 && st.counter == 4512 && st.vif == 0x14 && st.numerator == 1 &&
+                  st.denominator == 1 && st.port == 0 && st.sampleLong && st.haveDue && st.dueValue == 4100 && st.nextDue.valid && !st.WriteProtected();
+        Check(ok, L"PadPuls M2 Kanal 1 gelesen: " + relay::CounterText(st.counter, st.vif, true) + L", " +
+                      relay::PulseText(st.numerator, st.denominator, st.vif, true));
+        Check(relay::PulseText(1, 1, 0x14, true) == L"1 Impuls = 10 l" && relay::CounterText(4512, 0x14, true) == L"4512 × 10 l = 45120 l",
+              L"Impulswertigkeit und Stand als Text (Beispiel aus dem Handbuch)");
+        relay::State st2;
+        ok = read(12, st2, why) && st2.port == 1 && st2.vif == 0x06 && st2.denominator == 64 &&
+             relay::PulseText(1, 64, 0x06, true) == L"1 Impuls = 1/64 × 1 kWh = 0,015625 kWh";
+        Check(ok, L"PadPuls M2 Kanal 2: " + relay::PulseText(st2.numerator, st2.denominator, st2.vif, true));
+        relay::State no;
+        ok = !read(3, no, why) && why.find(L"kein PadPuls") != std::wstring::npos;
+        Check(ok, L"Anderes Relay-Gerät abgelehnt: " + why);
+
+        relay::Settings w;
+        w.model = st.model;
+        w.port = st.port;
+        w.primary = 11;
+        memcpy(w.id, st.id, 4);
+        w.man = st.man;
+        w.version = st.version;
+        w.medium = st.medium;
+        w.vif = 0x13;
+        w.counter = 45120;
+        w.numerator = 10;
+        w.denominator = 1;
+        w.sampleLong = true;
+        Bytes d;
+        Check(relay::BuildWrite(w, d, why, true) && d.size() == 26 && d[0] == 0x01 && d[1] == 0x7F && d[16] == 0x0C && d[17] == 0x13 && d.back() == 0x01 &&
+                  d[d.size() - 4] == 0x0F,
+              L"Einstell-Telegramm M2: Zählerstand an Position 24, Anhang 0F");
+        Check(s.m->SndUd(11, CI_DATA_SEND, d) == Result::Ok && read(11, st, why) && st.counter == 45120 && st.vif == 0x13 && st.numerator == 10,
+              L"PadPuls M2: neue Einheit 1 l, Stand 45120, 10 Impulse = 1 l geschrieben und gelesen");
+        w.writeTime = true;
+        w.now = { 2026, 12, 17, 9, 30, true };
+        w.nextDue = { 2027, 6, 30, 0, 0, true };
+        ok = relay::BuildWrite(w, d, why, true) && d.size() == 36 && s.m->SndUd(11, CI_DATA_SEND, d) == Result::Ok && read(11, st, why) &&
+             st.nextDue.day == 30 && st.nextDue.month == 6 && st.nextDue.year == 2027 && st.now.year == 2026 && st.now.month == 12 && st.now.day == 17;
+        Check(ok, L"PadPuls M2: Uhrzeit und nächster Stichtag geschrieben (" + relay::DateText(st.now, true) + L", " + relay::DateText(st.nextDue, false) + L")");
+        Check(s.m->SndUd(11, CI_DATA_SEND, { 0x01, 0x7A, 0x21 }) == Result::Ok && read(11, st, why), L"Ohne Anhang 0F ändert der PadPuls nichts");
+        w.writeTime = false;
+        w.numerator = 0;
+        w.denominator = 300;
+        ok = !relay::BuildWrite(w, d, why, true);
+        Check(ok, L"Unzulässiger Nenner abgelehnt: " + why);
+        Check(s.m->SndUd(11, 0x54, {}) == Result::Ok && read(11, st, why) && st.dueValue == 45120, L"Einfrieren: Stichtagswert = aktueller Stand");
+        ok = s.m->SndUd(11, CI_APP_RESET, { 0x30 }) == Result::Ok && read(11, st, why) && st.longMode && st.monthly == 15 && st.fabNo == L"00765432" &&
+             st.software == L"2.2" && st.errFlags == 0;
+        Check(ok, L"Langtelegramm: Fabriknummer " + st.fabNo + L", " + std::to_wstring(st.monthly) + L" Monatswerte, Version " + st.software);
+        Check(s.m->SndUd(11, CI_APP_RESET, { 0x20 }) == Result::Ok && read(11, st, why) && !st.longMode, L"Zurück zum Kurztelegramm");
+
+        relay::State m1;
+        ok = read(13, m1, why) && m1.model == relay::Model::M1 && m1.counter == 1234567 && m1.vif == 0x14;
+        Check(ok, L"PadPuls M1 gelesen: " + relay::CounterText(m1.counter, m1.vif, true));
+        relay::Settings w1;
+        w1.model = relay::Model::M1;
+        w1.primary = 13;
+        memcpy(w1.id, m1.id, 4);
+        w1.man = m1.man;
+        w1.version = m1.version;
+        w1.medium = m1.medium;
+        w1.vif = 0x15;
+        w1.counter = 2000000;
+        w1.numerator = 2;
+        w1.denominator = 3;
+        Check(relay::BuildWrite(w1, d, why, true) && d.size() == 25 && s.m->SndUd(13, CI_DATA_SEND, d) == Result::Ok && read(13, m1, why) &&
+                  m1.counter == 2000000 && m1.vif == 0x15 && m1.numerator == 2 && m1.denominator == 3,
+              L"PadPuls M1: Stand, Einheit 100 l und Impulswertigkeit 2/3 geschrieben");
+        Check(s.m->SndUd(13, CI_DATA_SEND, { 0x0F, 0x55 }) == Result::Ok && read(13, m1, why) && m1.WriteProtected(), L"PadPuls M1: Schreibschutz gesetzt");
+        w1.counter = 5;
+        Check(relay::BuildWrite(w1, d, why, true) && s.m->SndUd(13, CI_DATA_SEND, d) == Result::Ok && read(13, m1, why) && m1.counter == 2000000,
+              L"PadPuls M1: geschützt, Schreiben wird ignoriert");
+        Check(s.m->SndUd(12, CI_DATA_SEND, { 0x0F, 0x55 }) == Result::Ok && read(11, st, why) && st.WriteProtected() && read(12, st2, why) && st2.WriteProtected(),
+              L"PadPuls M2: Schreibschutz gilt für beide Kanäle");
+    }
     wprintf(L"\n%d bestanden, %d fehlgeschlagen\n", g_pass, g_fail);
     return g_fail ? 1 : 0;
 }
@@ -580,6 +915,8 @@ int wmain(int argc, wchar_t** argv)
     if (a.empty()) {
         wprintf(L"mbuscli selftest | decode <hex> | ports | read <port> <baud> <adresse> | scan <port> <baud> [sek]\n"
                 L"        diag <port> <baud> <adresse> | line <port> [s] | quality <port> <baud> <adresse> [n] [vergleich] | bauds <port>\n"
+                L"        serve <port> [rfc2217] [tcp-port] [alle] | wmbus <port|SIM> <im871a|amb8465|cul> [c1t1|t1|c1|s1] [s]\n"
+                L"        wdecode <hex> [key=<schlüssel>]\n"
                 L"        Simulator-Fehlerbild: --fault 0..7\n");
         return 2;
     }
@@ -638,6 +975,107 @@ int wmain(int argc, wchar_t** argv)
         }
         wprintf(L"Ergebnis: %s\n", ResultText(r, true));
         return r == Result::Ok ? 0 : 1;
+    }
+    if (a[0] == L"serve" && a.size() >= 2) {
+        bool rfc = false, any = false;
+        int tcp = 10001;
+        for (size_t i = 2; i < a.size(); ++i) {
+            if (_wcsicmp(a[i].c_str(), L"rfc2217") == 0) rfc = true;
+            else if (_wcsicmp(a[i].c_str(), L"alle") == 0 || _wcsicmp(a[i].c_str(), L"any") == 0) any = true;
+            else tcp = _wtoi(a[i].c_str());
+        }
+        const std::wstring name = a[1];
+        std::wstring err;
+        port::Bridge b;
+        if (!b.Start(tcp, rfc, any, [name] { return port::Create(name); }, err)) {
+            wprintf(L"%s\n", err.c_str());
+            return 1;
+        }
+        wprintf(L"%s ist als Gateway erreichbar: %s://%s:%d  (Ende mit der Eingabetaste)\n", name.c_str(), rfc ? L"rfc2217" : L"tcp",
+                any ? L"<IP dieses PCs>" : L"127.0.0.1", b.LocalPort());
+        getwchar();
+        b.Stop();
+        return 0;
+    }
+    if (a[0] == L"wdecode" && a.size() >= 2) {
+        std::wstring hex, keyText;
+        for (size_t i = 1; i < a.size(); ++i) {
+            if (_wcsnicmp(a[i].c_str(), L"key=", 4) == 0) keyText = a[i].substr(4);
+            else hex += a[i] + L" ";
+        }
+        Bytes b;
+        if (!ParseHex(hex, b)) {
+            wprintf(L"Ungültige Hexzahlen\n");
+            return 2;
+        }
+        wmbus::Crc kind;
+        if (!wmbus::StripCrc(b, kind)) {
+            wprintf(L"Prüfsumme der Sicherungsschicht falsch\n");
+            return 1;
+        }
+        aes::Key k;
+        const bool haveKey = !keyText.empty() && aes::ParseKey(keyText, k);
+        if (!keyText.empty() && !haveKey) {
+            wprintf(L"Schlüssel: 32 Hexziffern\n");
+            return 2;
+        }
+        wmbus::Decoder dec;
+        wmbus::Info i = dec.Decode(b, haveKey ? &k : nullptr, true);
+        if (kind != wmbus::Crc::None) wprintf(L"Prüfsummen Format %s entfernt\n", kind == wmbus::Crc::FormatA ? L"A" : L"B");
+        PrintRadio(i, nullptr);
+        return i.decoded ? 0 : 1;
+    }
+    if (a[0] == L"wmbus" && a.size() >= 3) {
+        wmbus::StickType t = wmbus::StickType::Count;
+        if (_wcsicmp(a[2].c_str(), L"im871a") == 0) t = wmbus::StickType::IM871A;
+        else if (_wcsicmp(a[2].c_str(), L"amb8465") == 0 || _wcsicmp(a[2].c_str(), L"amber") == 0) t = wmbus::StickType::AMB8465;
+        else if (_wcsicmp(a[2].c_str(), L"cul") == 0) t = wmbus::StickType::CUL;
+        if (t == wmbus::StickType::Count) {
+            wprintf(L"Stick: im871a, amb8465 oder cul\n");
+            return 2;
+        }
+        wmbus::LinkMode m = wmbus::LinkMode::C1T1;
+        if (a.size() > 3) {
+            if (_wcsicmp(a[3].c_str(), L"t1") == 0) m = wmbus::LinkMode::T1;
+            else if (_wcsicmp(a[3].c_str(), L"c1") == 0) m = wmbus::LinkMode::C1;
+            else if (_wcsicmp(a[3].c_str(), L"s1") == 0) m = wmbus::LinkMode::S1;
+        }
+        const DWORD secs = (DWORD)std::max(1, a.size() > 4 ? _wtoi(a[4].c_str()) : 30);
+        const bool sim = port::IsSimulator(a[1]);
+        std::unique_ptr<port::Port> p = sim ? wmbus::CreateRadioSimulator(t) : port::CreateSerial(a[1]);
+        std::wstring err, info;
+        if (!p->Open(wmbus::StickBaud(t), err) || !p->Configure(wmbus::StickBaud(t), port::Parity::None, err)) {
+            wprintf(L"Port: %s\n", err.c_str());
+            return 1;
+        }
+        auto stick = wmbus::CreateStick(t, *p, true);
+        if (!stick->Start(m, info, err)) {
+            wprintf(L"%s\n", err.c_str());
+            return 1;
+        }
+        wprintf(L"%s, Empfang %s, %lu s\n", info.c_str(), wmbus::LinkModeName(m, true).c_str(), secs);
+        std::vector<wmbus::KeyEntry> keys;
+        if (sim)
+            for (const auto& sm : wmbus::SimMeters()) keys.push_back({ sm.id, sm.man, sm.key, sm.what });
+        else
+            wmbus::LoadKeys(ExeDir() + L"\\MBusConfBox-wmbus.csv", keys);
+        wmbus::Decoder dec;
+        const DWORD t0 = GetTickCount();
+        while (GetTickCount() - t0 < secs * 1000) {
+            std::vector<wmbus::Received> rx;
+            if (!stick->Poll(rx, 200)) {
+                wprintf(L"Anschluss getrennt\n");
+                return 1;
+            }
+            for (const auto& r : rx) {
+                wmbus::Info i = dec.Decode(r.frame, nullptr, true);
+                aes::Key k;
+                const wmbus::KeyEntry* ke = wmbus::FindKey(keys, i.idText, ManufacturerString(i.man));
+                if (ke && aes::ParseKey(ke->key, k)) i = dec.Decode(r.frame, &k, true);
+                PrintRadio(i, &r);
+            }
+        }
+        return 0;
     }
     if (a[0] == L"wudrivers") {
         CoInitializeEx(nullptr, COINIT_MULTITHREADED);

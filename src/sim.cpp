@@ -1,7 +1,7 @@
 // MBusConfBox - eingebauter M-Bus-Simulator ("SIM")
 //
-// Ein gedachter Strang mit sechs Zaehlern, damit sich die Oberflaeche ohne Pegelwandler ausprobieren
-// laesst. Der Zustand (Adressen, IDs, Baudraten, Zaehlerstaende) gilt fuer die ganze Programmsitzung.
+// Ein gedachter Strang mit sechs Zaehlern und zwei Relay-Impulsadaptern (PadPuls M2 mit zwei Kanaelen,
+// PadPuls M1), damit sich die Oberflaeche ohne Pegelwandler ausprobieren laesst. Der Zustand (Adressen, IDs, Baudraten, Zaehlerstaende) gilt fuer die ganze Programmsitzung.
 // Antworten mehrerer Zaehler werden wie auf dem echten Bus bitweise UND-verknuepft (Kollision).
 // Fuer die Fehlersuche lassen sich typische Fehlerbilder nachstellen (SetSimulatorFault).
 #include "port.h"
@@ -23,7 +23,8 @@ struct Device {
     uint8_t id[4];
     uint16_t man;
     uint8_t ver, med;
-    int kind;                   // 0 Waerme, 1 Wasser, 2 Impulsadapter, 3 Strom (zwei Telegramme)
+    int kind;                   // 0 Waerme, 1 Wasser, 2 Impulsadapter, 3 Strom (zwei Telegramme),
+                                // 4 PadPuls M2 (ein Eintrag je Kanal), 5 PadPuls M1
     int baud = 2400;
     bool selected = false;
     int lastFcb = -1, tele = 0;
@@ -31,10 +32,24 @@ struct Device {
     uint64_t counter1 = 0, counter2 = 0;
     uint8_t vif1 = 0x13, vif2 = 0x13;
     bool shortTele = false, writeProtected = false;
+    // PadPuls
+    int channel = 0;            // Kanal (0 = Port 1)
+    int num = 1, den = 1;       // Impulswertigkeit
+    uint64_t due = 0;           // Stichtagswert
+    uint64_t monthly[15]{};     // Monatswerte (Langtelegramm)
+};
+
+// Einstellungen, die fuer alle Kanaele des PadPuls M2 gemeinsam gelten
+struct RelayBox {
+    bool protect = false, longTele = false, tariffA = false, sampleLong = true;
+    int selPort = 0;            // Kanal, der an Adresse 254 antwortet
+    long long clockOffset = 0;  // Uhr des Geraets minus PC-Uhr, Sekunden
+    int lastDue[3] = { 31, 12, 2025 }, nextDue[3] = { 31, 12, 2026 };
 };
 
 std::mutex g_mx;
 std::vector<Device> g_dev;
+RelayBox g_rbox;
 std::atomic<int> g_fault{ 0 };
 uint32_t g_rng = 12345;                         // eigener Zufall: im Selbsttest wiederholbar (unter g_mx)
 
@@ -84,10 +99,30 @@ void InitBus()
     };
     add(1, 0x10203040, L"JBX", 0x01, 0x04, 0, 12345, 98765);        // Waermezaehler
     add(2, 0x20304050, L"JBX", 0x02, 0x07, 1, 456789, 0);           // Wasserzaehler
-    add(3, 0x30405060, L"REL", 0x01, 0x07, 2, 1500, 27);            // Impulsadapter mit zwei Eingaengen
+    add(3, 0x30405060, L"REL", 0x21, 0x07, 2, 1500, 27);            // Impulsadapter mit zwei Eingaengen (kein PadPuls)
     add(4, 0x40506070, L"JBX", 0x03, 0x02, 3, 12345678, 0);         // Stromzaehler, zwei Telegramme
     add(0, 0x12345601, L"JBX", 0x02, 0x07, 1, 1000, 0);             // zwei neue Zaehler ohne Primaeradresse
     add(0, 0x12345602, L"JBX", 0x02, 0x16, 1, 2000, 0);
+    // PadPuls M2: Kanal 1 Wasser (1 Impuls = 10 l), Kanal 2 Strom (64 Impulse je kWh); PadPuls M1: Gas
+    add(11, 0x76543201, L"REL", 0x42, 0x07, 4, 4512, 0);
+    add(12, 0x76543202, L"REL", 0x42, 0x02, 4, 78346, 0);
+    add(13, 0x24681301, L"REL", 0x08, 0x03, 5, 1234567, 0);
+    Device& c1 = g_dev[6];
+    Device& c2 = g_dev[7];
+    Device& m1 = g_dev[8];
+    c1.vif1 = 0x14;
+    c1.due = 4100;
+    c2.channel = 1;
+    c2.vif1 = 0x06;
+    c2.den = 64;
+    c2.due = 77001;
+    m1.vif1 = 0x14;
+    m1.num = 1;
+    m1.den = 1;
+    for (int k = 0; k < 15; ++k) {
+        c1.monthly[k] = 4100 - 25 * (uint64_t)k;
+        c2.monthly[k] = 77001 - 400 * (uint64_t)k;
+    }
 }
 
 void PutBcd(Bytes& b, uint64_t v, int bytes)
@@ -120,6 +155,36 @@ void PutDate(Bytes& b, int d, int m, int y)
     b.push_back((uint8_t)((m & 0x0F) | ((y >> 3) << 4)));
 }
 
+// Uhr des PadPuls (PC-Uhr plus Verschiebung) im Typ F
+void PutRelayClock(Bytes& b)
+{
+    __time64_t t = _time64(nullptr) + g_rbox.clockOffset;
+    tm l{};
+    _localtime64_s(&l, &t);
+    int y = l.tm_year % 100;
+    b.push_back((uint8_t)(l.tm_min & 0x3F));
+    b.push_back((uint8_t)(l.tm_hour & 0x1F));
+    b.push_back((uint8_t)((l.tm_mday & 0x1F) | ((y & 7) << 5)));
+    b.push_back((uint8_t)(((l.tm_mon + 1) & 0x0F) | ((y >> 3) << 4)));
+}
+
+void Today(int out[3])
+{
+    __time64_t t = _time64(nullptr) + g_rbox.clockOffset;
+    tm l{};
+    _localtime64_s(&l, &t);
+    out[0] = l.tm_mday;
+    out[1] = l.tm_mon + 1;
+    out[2] = 1900 + l.tm_year;
+}
+
+uint64_t ReadBcd(const uint8_t* p, int n)
+{
+    uint64_t v = 0;
+    for (int k = n - 1; k >= 0; --k) v = v * 100 + (p[k] >> 4) * 10 + (p[k] & 15);
+    return v;
+}
+
 bool Matches(const Device& d, const uint8_t* p)     // Auswahlmuster mit Platzhaltern
 {
     for (int i = 0; i < 4; ++i)
@@ -142,7 +207,10 @@ Bytes Response(Device& d)
     data.push_back(d.ver);
     data.push_back(d.med);
     data.push_back(d.access++);
-    data.push_back(0x00);           // Status
+    uint8_t status = 0x00;
+    if (d.kind == 4 && g_rbox.protect) status = 0x80;           // PadPuls: Bit 7 = schreibgeschuetzt
+    if (d.kind == 5 && d.writeProtected) status = 0x80;
+    data.push_back(status);
     data.push_back(0x00);           // Signatur
     data.push_back(0x00);
     switch (d.kind) {
@@ -186,6 +254,37 @@ Bytes Response(Device& d)
             data.insert(data.end(), { 0x0B, 0xFD, 0x5A }), PutBcd(data, 534, 3);
             data.insert(data.end(), { 0x04, 0x6D }), PutDateTime(data);
         }
+        break;
+    case 4: {                                                    // PadPuls M2, Aufbau nach Handbuch
+        data.insert(data.end(), { 0x0C, d.vif1 }), PutBcd(data, d.counter1, 4);
+        data.insert(data.end(), { 0x04, 0x6D }), PutRelayClock(data);
+        data.insert(data.end(), { 0x42, 0x6C }), PutDate(data, g_rbox.lastDue[0], g_rbox.lastDue[1], g_rbox.lastDue[2]);
+        data.insert(data.end(), { 0x4C, d.vif1 }), PutBcd(data, d.due, 4);
+        data.insert(data.end(), { 0x42, 0xEC, 0x7E }), PutDate(data, g_rbox.nextDue[0], g_rbox.nextDue[1], g_rbox.nextDue[2]);
+        if (g_rbox.longTele) {
+            data.insert(data.end(), { 0x0C, 0x78 }), PutBcd(data, 765432, 4);
+            for (int k = 0; k < 15; ++k) {                       // Speicher 8..22
+                int st = 8 + k;
+                data.insert(data.end(), { (uint8_t)((st & 1) ? 0xCC : 0x8C), (uint8_t)(st >> 1), d.vif1 });
+                PutBcd(data, d.monthly[k], 4);
+            }
+            data.insert(data.end(), { 0x0D, 0xFD, 0x0F, 0x03, '2', '.', '2' });
+            data.insert(data.end(), { 0x01, 0xFD, 0x17, 0x00 });
+        }
+        uint8_t info = (uint8_t)(d.channel & 3);
+        if (g_rbox.tariffA) info |= 0x10;
+        if (g_rbox.sampleLong) info |= 0x40;
+        data.push_back(0x0F);
+        data.push_back(info);
+        PutBcd(data, (uint64_t)d.num, 1);
+        data.push_back((uint8_t)(d.den == 256 ? 0 : d.den));
+        data.push_back(0x00);                                    // Portstatus
+        break;
+    }
+    case 5:                                                      // PadPuls M1: Stand binaer, 6 Byte
+        data.insert(data.end(), { 0x06, d.vif1 });
+        for (int k = 0; k < 6; ++k) data.push_back((uint8_t)(k < 5 ? d.counter1 >> (8 * k) : 0));
+        data.insert(data.end(), { 0x0F, 0x01, (uint8_t)d.num, (uint8_t)d.den });
         break;
     }
     return mbus::MakeLong(0x08, (uint8_t)(d.primary), 0x72, data);
@@ -233,6 +332,120 @@ void ApplyData(Device& d, const Bytes& b)
             return;                                               // Rest wird nicht ausgewertet, aber bestaetigt
         }
     }
+}
+
+// SND_UD an einen PadPuls M2 (Aufbau nach Handbuch). Ohne 0F-Anhang wird nichts uebernommen,
+// der Zaehlerstand nur an Telegrammposition 24 (Datenindex 16).
+void ApplyRelay(Device& d, const Bytes& b)
+{
+    if (b.size() == 2 && b[0] == 0x0F && b[1] == 0x55) {
+        g_rbox.protect = true;
+        return;
+    }
+    size_t i = 0;
+    if (b.size() >= 3 && b[0] == 0x01 && b[1] == 0x7F) {
+        g_rbox.selPort = b[2] & 1;
+        i = 3;
+    }
+    if (g_rbox.protect) return;
+    int primary = -1, vif = -1, num = -1, den = -1, opt = -1;
+    uint8_t id[4]{}, med = 0;
+    bool haveId = false, haveCounter = false, haveClock = false, haveDue = false;
+    uint64_t counter = 0;
+    uint8_t clock[4]{}, due[2]{};
+    while (i + 1 < b.size()) {
+        const uint8_t dif = b[i], vf = b[i + 1];
+        if (dif == 0x01 && vf == 0x7A && i + 2 < b.size()) {
+            primary = b[i + 2];
+            i += 3;
+        } else if (dif == 0x07 && vf == 0x79 && i + 9 < b.size()) {
+            std::copy(b.begin() + i + 2, b.begin() + i + 6, id);
+            med = b[i + 9];
+            haveId = true;
+            i += 10;
+        } else if (dif == 0x0C && (vf <= 0x1F || vf == 0x6E) && i + 5 < b.size()) {
+            if (i == 16) {
+                vif = vf;
+                counter = ReadBcd(&b[i + 2], 4);
+                haveCounter = true;
+            }
+            i += 6;
+        } else if (dif == 0x04 && vf == 0x6D && i + 5 < b.size()) {
+            std::copy(b.begin() + i + 2, b.begin() + i + 6, clock);
+            haveClock = true;
+            i += 6;
+        } else if (dif == 0x42 && vf == 0x6C && i + 3 < b.size()) {
+            due[0] = b[i + 2];
+            due[1] = b[i + 3];
+            haveDue = true;
+            i += 4;
+        } else if (dif == 0x0F && i + 3 < b.size()) {
+            opt = b[i + 1];
+            num = (int)ReadBcd(&b[i + 2], 1);
+            den = b[i + 3] ? b[i + 3] : 256;
+            break;
+        } else {
+            return;                                               // unbekannter Aufbau: nichts uebernehmen
+        }
+    }
+    if (opt < 0) return;
+    if (primary >= 0) d.primary = primary;
+    if (haveId) {
+        std::copy(id, id + 4, d.id);
+        d.med = med;
+    }
+    if (haveCounter) {
+        d.counter1 = counter;
+        d.vif1 = (uint8_t)vif;
+    }
+    if (haveClock) {
+        tm l{};
+        l.tm_min = clock[0] & 0x3F;
+        l.tm_hour = clock[1] & 0x1F;
+        l.tm_mday = clock[2] & 0x1F;
+        l.tm_mon = (clock[3] & 0x0F) - 1;
+        l.tm_year = 100 + (((clock[2] & 0xE0) >> 5) | ((clock[3] & 0xF0) >> 1));
+        l.tm_isdst = -1;
+        __time64_t t = _mktime64(&l);
+        if (t > 0) g_rbox.clockOffset = (long long)(t - _time64(nullptr));
+    }
+    if (haveDue) {
+        g_rbox.nextDue[0] = due[0] & 0x1F;
+        g_rbox.nextDue[1] = due[1] & 0x0F;
+        g_rbox.nextDue[2] = 2000 + (((due[0] & 0xE0) >> 5) | ((due[1] & 0xF0) >> 1));
+    }
+    g_rbox.tariffA = (opt & 0x10) != 0;
+    g_rbox.sampleLong = (opt & 0x40) != 0;
+    d.num = num;
+    d.den = den;
+}
+
+// SND_UD an einen PadPuls M1: immer das ganze Einstell-Telegramm
+void ApplyM1(Device& d, const Bytes& b)
+{
+    if (b.size() == 2 && b[0] == 0x0F && b[1] == 0x55) {
+        d.writeProtected = true;
+        return;
+    }
+    if (d.writeProtected || b.size() != 25) return;
+    if (b[0] != 0x01 || b[1] != 0x7A || b[3] != 0x07 || b[4] != 0x79 || b[13] != 0x06 || b[21] != 0x0F || b[22] != 0x01) return;
+    if (!b[23] || !b[24]) return;
+    d.primary = b[2];
+    std::copy(b.begin() + 5, b.begin() + 9, d.id);
+    d.med = b[12];
+    d.vif1 = b[14];
+    uint64_t v = 0;
+    for (int k = 5; k >= 0; --k) v = v << 8 | b[15 + k];
+    d.counter1 = v;
+    d.num = b[23];
+    d.den = b[24];
+}
+
+void FreezeRelay()
+{
+    for (Device& d : g_dev)
+        if (d.kind == 4) d.due = d.counter1;
+    Today(g_rbox.lastDue);
 }
 
 class Simulator : public Port {
@@ -355,7 +568,11 @@ private:
         std::vector<Device*> v;
         for (Device& d : g_dev) {
             if (d.baud != baud_ || !Present(d)) continue;
-            if (a == mbus::ADDR_NETWORK ? d.selected : (a >= 254 || d.primary == a)) v.push_back(&d);
+            bool hit;
+            if (a == mbus::ADDR_NETWORK) hit = d.selected;
+            else if (a == mbus::ADDR_TEST) hit = d.kind != 4 || d.channel == g_rbox.selPort;   // PadPuls: nur der gewaehlte Kanal
+            else hit = a == mbus::ADDR_BROADCAST || d.primary == a;
+            if (hit) v.push_back(&d);
         }
         return v;
     }
@@ -408,12 +625,28 @@ private:
                     if (d.selected) replies.push_back(ack);
                 }
             } else {
+                // PadPuls: der Kanal-Datensatz 01 7F waehlt, wer an Adresse 254 gemeint ist
+                if (f.ci == mbus::CI_DATA_SEND && f.data.size() >= 3 && f.data[0] == 0x01 && f.data[1] == 0x7F && f.a == mbus::ADDR_TEST)
+                    g_rbox.selPort = f.data[2] & 1;
                 auto devs = Addressed(f.a);
+                bool frozen = false;
                 for (Device* d : devs) {
-                    if (f.ci == mbus::CI_DATA_SEND) ApplyData(*d, f.data);
-                    else if (f.ci == mbus::CI_APP_RESET && !f.data.empty() && d->kind == 2) {
+                    if (f.ci == mbus::CI_DATA_SEND) {
+                        if (d->kind == 4) ApplyRelay(*d, f.data);
+                        else if (d->kind == 5) ApplyM1(*d, f.data);
+                        else ApplyData(*d, f.data);
+                    } else if (f.ci == mbus::CI_APP_RESET && !f.data.empty() && d->kind == 2) {
                         if (f.data[0] == 0x20) d->shortTele = true;
                         if (f.data[0] == 0x30) d->shortTele = false;
+                    } else if (f.ci == mbus::CI_APP_RESET && !f.data.empty() && d->kind == 4) {
+                        if (f.data[0] == 0x20) g_rbox.longTele = false;
+                        if (f.data[0] == 0x30) g_rbox.longTele = true;
+                        if (f.data[0] == 0x80 && !g_rbox.protect)
+                            for (Device& o : g_dev)
+                                if (o.kind == 4) std::fill(o.monthly, o.monthly + 15, 0);
+                    } else if (f.ci == 0x54 && d->kind == 4 && !frozen) {   // Einfrieren (Stichtag jetzt)
+                        FreezeRelay();
+                        frozen = true;
                     }
                     replies.push_back(ack);
                 }

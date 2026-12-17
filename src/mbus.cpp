@@ -553,6 +553,7 @@ long long IntLE(const uint8_t* p, size_t n)
 bool DecodeResponse(const Frame& f, Telegram& t, bool de_)
 {
     t = Telegram{};
+    t.address = f.a;
     if (f.type != FrameType::Long) {
         t.error = T("kein Antwort-Datentelegramm", "not a data response");
         return false;
@@ -674,6 +675,11 @@ bool DecodeResponse(const Frame& f, Telegram& t, bool de_)
                 u = PrimaryVif(vif, de_);
                 while ((l & 0x80) && i < d.size()) { l = d[i++]; r.vib.push_back(l); vifes.push_back(l); }
             }
+        }
+        if ((vif & 0x7F) == 0x7F && !vifes.empty()) {
+            // VIF 7F/FF: die folgenden VIFE sind herstellerspezifisch (EN 13757-3), nicht nach der Normtabelle deuten
+            r.note = T("herstellerspezifische VIFE ", "manufacturer-specific VIFE ") + HexString(vifes);
+            vifes.clear();
         }
         for (uint8_t e : vifes) {
             std::wstring s = VifeText(e, de_);

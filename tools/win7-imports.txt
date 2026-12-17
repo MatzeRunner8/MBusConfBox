@@ -4,11 +4,22 @@
 ; GetProcAddress laden (Beispiel: DpiForWindow in src\theme.cpp).
 ; COMCTL32 Ordinal 381 = LoadIconWithScaleDown, 410/412/413 = Set-/Remove-/DefSubclassProc;
 ; OLEAUT32 Ordinal 2/6/8/9 = SysAllocString/SysFreeString/VariantInit/VariantClear.
+; WS2_32 Ordinal 1/2/3/4/6/7/9/10/13/15/16/18/19/21/22/23 = accept/bind/closesocket/connect/getsockname/
+;   getsockopt/htons/ioctlsocket/listen/ntohs/recv/select/send/setsockopt/shutdown/socket,
+;   111/115/151 = WSAGetLastError/WSAStartup/__WSAFDIsSet (alle seit Windows NT); GetAddrInfoW/FreeAddrInfoW ab Vista.
+; BCRYPT (AES fuer Funk-M-Bus) und KERNEL32 InitOnce* (std::call_once) ab Windows Vista.
 ADVAPI32.DLL!RegCloseKey
 ADVAPI32.DLL!RegEnumValueW
 ADVAPI32.DLL!RegGetValueW
 ADVAPI32.DLL!RegOpenKeyExW
 ADVAPI32.DLL!RegQueryValueExW
+BCRYPT.DLL!BCryptCloseAlgorithmProvider
+BCRYPT.DLL!BCryptDecrypt
+BCRYPT.DLL!BCryptDestroyKey
+BCRYPT.DLL!BCryptEncrypt
+BCRYPT.DLL!BCryptGenerateSymmetricKey
+BCRYPT.DLL!BCryptOpenAlgorithmProvider
+BCRYPT.DLL!BCryptSetProperty
 COMCTL32.DLL!ImageList_Create
 COMCTL32.DLL!ImageList_Destroy
 COMCTL32.DLL!InitCommonControlsEx
@@ -58,12 +69,12 @@ KERNEL32.DLL!FormatMessageW
 KERNEL32.DLL!FreeEnvironmentStringsW
 KERNEL32.DLL!FreeLibrary
 KERNEL32.DLL!GetACP
-KERNEL32.DLL!GetCPInfo
-KERNEL32.DLL!GetCommState
 KERNEL32.DLL!GetCommandLineA
 KERNEL32.DLL!GetCommandLineW
+KERNEL32.DLL!GetCommState
 KERNEL32.DLL!GetConsoleMode
 KERNEL32.DLL!GetConsoleOutputCP
+KERNEL32.DLL!GetCPInfo
 KERNEL32.DLL!GetCurrentProcess
 KERNEL32.DLL!GetCurrentProcessId
 KERNEL32.DLL!GetCurrentThreadId
@@ -79,6 +90,7 @@ KERNEL32.DLL!GetModuleFileNameW
 KERNEL32.DLL!GetModuleHandleExW
 KERNEL32.DLL!GetModuleHandleW
 KERNEL32.DLL!GetOEMCP
+KERNEL32.DLL!GetPrivateProfileIntW
 KERNEL32.DLL!GetPrivateProfileStringW
 KERNEL32.DLL!GetProcAddress
 KERNEL32.DLL!GetProcessHeap
@@ -101,6 +113,8 @@ KERNEL32.DLL!HeapReAlloc
 KERNEL32.DLL!HeapSize
 KERNEL32.DLL!InitializeCriticalSectionEx
 KERNEL32.DLL!InitializeSListHead
+KERNEL32.DLL!InitOnceBeginInitialize
+KERNEL32.DLL!InitOnceComplete
 KERNEL32.DLL!IsDebuggerPresent
 KERNEL32.DLL!IsProcessorFeaturePresent
 KERNEL32.DLL!IsValidCodePage
@@ -260,3 +274,24 @@ UXTHEME.DLL!DrawThemeTextEx
 UXTHEME.DLL!GetThemePartSize
 UXTHEME.DLL!OpenThemeData
 UXTHEME.DLL!SetWindowTheme
+WS2_32.DLL!FreeAddrInfoW
+WS2_32.DLL!GetAddrInfoW
+WS2_32.DLL!Ordinal1
+WS2_32.DLL!Ordinal10
+WS2_32.DLL!Ordinal111
+WS2_32.DLL!Ordinal115
+WS2_32.DLL!Ordinal13
+WS2_32.DLL!Ordinal15
+WS2_32.DLL!Ordinal151
+WS2_32.DLL!Ordinal16
+WS2_32.DLL!Ordinal18
+WS2_32.DLL!Ordinal19
+WS2_32.DLL!Ordinal2
+WS2_32.DLL!Ordinal21
+WS2_32.DLL!Ordinal22
+WS2_32.DLL!Ordinal23
+WS2_32.DLL!Ordinal3
+WS2_32.DLL!Ordinal4
+WS2_32.DLL!Ordinal6
+WS2_32.DLL!Ordinal7
+WS2_32.DLL!Ordinal9

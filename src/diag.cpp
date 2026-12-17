@@ -482,6 +482,16 @@ Result QualityCompare(Master& m, const Target& t, int count, const FindingFn& ad
     if (r != Result::Ok) return r;
     qs.push_back(q0);
     add(QualityFinding(t, q0, de));
+    if (m.FixedBaud()) {
+        // transparentes Gateway: der Zaehler waere nach dem Umstellen nicht mehr erreichbar
+        Finding f;
+        f.check = T("Vergleich der Baudraten", "Baud rate comparison");
+        f.result = T("übersprungen – über ein transparentes Gateway nicht möglich", "skipped – not possible through a transparent gateway");
+        f.detail = T("Die Baudrate stellt man im Gateway selbst ein. Für den Vergleich das Gateway mit RFC 2217 anlegen oder einen Pegelwandler am PC verwenden.",
+                     "The baud rate is set in the gateway itself. For the comparison add the gateway with RFC 2217 or use a level converter at the PC.");
+        add(f);
+        return Result::Ok;
+    }
     if (q0.ok == 0) {
         Finding f;
         f.check = T("Vergleich der Baudraten", "Baud rate comparison");
@@ -553,6 +563,7 @@ Result BaudPresence(Master& m, std::vector<BaudSeen>& out, const ProgressFn& pro
     };
     int i = 0;
     for (int b : mbus::kBaudSearchOrder) {
+        if (m.FixedBaud() && b != orig) continue;                 // transparentes Gateway: nur die eingestellte Baudrate
         if (progress) progress(i++, 8, Fmt(T("Baudraten am Bus: %d Baud", "Baud rates on the bus: %d baud"), b));
         if (m.Cancelled() || !m.SetBaud(b)) {
             m.SetBaud(orig);

@@ -165,7 +165,13 @@ bool Master::OpenFresh(std::wstring& err)
     port_.SetLines(true, !opt_.mdk);          // Versorgung fuer Pegelwandler/Optokopf; MDK: RTS aus
     if (!port_.Open(opt_.baud, err)) return false;
     port_.SetLines(true, !opt_.mdk);
-    if (port_.FastTimeout() || opt_.settleMs <= 0) return true;
+    if (port_.FixedSettings())
+        Log(LogKind::Info, Fmt(TR("Gateway verbunden (transparent): Es muss selbst auf %d Baud, 8E1 eingestellt sein",
+                                  "Gateway connected (transparent): it must be set to %d baud, 8E1 itself"), opt_.baud));
+    else if (port_.IsNetwork())
+        Log(LogKind::Info, TR("Gateway verbunden (RFC 2217): Baudrate und Parität stellt MBusConfBox ein",
+                              "Gateway connected (RFC 2217): MBusConfBox sets baud rate and parity"));
+    if (port_.FastTimeout() || opt_.settleMs <= 0 || port_.IsNetwork()) return true;   // Gateway: Busspannung steht dauernd
     // USB-Pegelwandler schalten die Busspannung im Energiesparmodus ab und liefern nach dem Aufwachen
     // kurz Stoerbytes. Erst warten, dann alles Empfangene verwerfen.
     Log(LogKind::Info, Fmt(TR("Anschluss geöffnet – warte %d ms, bis die Busspannung steht",
@@ -518,6 +524,14 @@ Result Master::ChangeBaud(const Target& t, int newBaud)
 {
     uint8_t ci = BaudCI(newBaud);
     if (!ci) return Result::Invalid;
+    if (port_.FixedSettings()) {
+        // transparentes Gateway: der Zaehler waere danach nicht mehr erreichbar, bis jemand das Gateway umstellt
+        Log(LogKind::Error, TR("Baudrate nicht umgestellt: Über ein transparentes Gateway lässt sich der Zähler danach nicht mehr erreichen. "
+                               "Dafür das Gateway mit RFC 2217 anlegen oder einen Pegelwandler am PC verwenden.",
+                               "Baud rate not changed: through a transparent gateway the meter could not be reached afterwards. "
+                               "Add the gateway with RFC 2217 or use a level converter at the PC for this."));
+        return Result::Invalid;
+    }
     Result r = Address(t);
     if (r != Result::Ok) return r;
     r = SendAck(Addr(t), ci, {}, -1);
@@ -551,6 +565,14 @@ int Master::Listen(uint8_t* buf, size_t n, DWORD timeoutMs, DWORD& uartFlags)
 bool Master::SetBaud(int baud)
 {
     if (baud == opt_.baud && port_.Baud() == baud) return true;
+    if (port_.FixedSettings()) {
+        Log(LogKind::Error, Fmt(TR("Transparentes Gateway: Die Baudrate stellt man im Gateway ein – MBusConfBox kann nicht von %d auf %d Baud umstellen "
+                                   "(dafür das Gateway mit RFC 2217 anlegen).",
+                                   "Transparent gateway: the baud rate is set in the gateway – MBusConfBox cannot switch from %d to %d baud "
+                                   "(add the gateway with RFC 2217 for that)."),
+                                opt_.baud, baud));
+        return false;
+    }
     std::wstring err;
     if (!port_.Configure(baud, port::Parity::Even, err)) {
         Log(LogKind::Error, err);
@@ -701,6 +723,11 @@ Result FindBaud(Master& m, const Target& t, int& found, const ProgressFn& progre
     const bool isDe = m.De();
     found = 0;
     if (!t.secondary && t.primary == ADDR_BROADCAST) return Result::Invalid;     // Rundruf: niemand antwortet
+    if (m.FixedBaud()) {
+        m.Log(LogKind::Warn, TD("Baudrate-Suche übersprungen: Über ein transparentes Gateway lässt sich die Baudrate nicht durchprobieren.",
+                                "Baud rate search skipped: the baud rate cannot be tried out through a transparent gateway."));
+        return Result::NoReply;
+    }
     const int before = m.Baud();
     const int total = skip ? 7 : 8;
     int pos = 0, garbled = 0;

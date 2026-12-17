@@ -10,18 +10,18 @@ if not exist src\app.ico powershell -NoProfile -ExecutionPolicy Bypass -File too
 
 rem /PDBALTPATH:%%_PDB%% speichert nur den Dateinamen der PDB in der EXE, keinen lokalen Pfad (Benutzername).
 set "CFLAGS=/nologo /std:c++20 /O2 /EHsc /W3 /MT /utf-8 /DUNICODE /D_UNICODE /DNOMINMAX /Zc:__cplusplus /Zi"
-set "CORE=src\mbus.cpp src\master.cpp src\port.cpp src\sim.cpp src\drivers.cpp src\meters.cpp src\diag.cpp"
+set "CORE=src\mbus.cpp src\master.cpp src\port.cpp src\sim.cpp src\drivers.cpp src\meters.cpp src\diag.cpp src\net.cpp src\aes.cpp src\wmbus.cpp src\stick.cpp src\relay.cpp"
 
 rem ---- Pruefwerkzeug ----
 cl %CFLAGS% /Fobuild\obj\cli\ /Fdbuild\obj\cli\ /Fe"build\test\mbuscli.exe" tools\mbuscli.cpp %CORE% ^
-   /link /SUBSYSTEM:CONSOLE /MACHINE:X64 /DEBUG /PDBALTPATH:%%_PDB%% /OPT:REF /OPT:ICF /PDB:build\obj\cli\mbuscli.pdb setupapi.lib advapi32.lib cfgmgr32.lib ole32.lib oleaut32.lib shell32.lib || exit /b 1
+   /link /SUBSYSTEM:CONSOLE /MACHINE:X64 /DEBUG /PDBALTPATH:%%_PDB%% /OPT:REF /OPT:ICF /PDB:build\obj\cli\mbuscli.pdb setupapi.lib advapi32.lib cfgmgr32.lib ole32.lib oleaut32.lib shell32.lib ws2_32.lib bcrypt.lib || exit /b 1
 
 rem ---- Oberflaeche ----
 if exist src\main.cpp (
    rc /nologo /fo build\obj\gui\app.res src\app.rc || exit /b 1
    cl %CFLAGS% /Fobuild\obj\gui\ /Fdbuild\obj\gui\ /Fe"build\bin\MBusConfBox.exe" src\main.cpp src\theme.cpp %CORE% build\obj\gui\app.res ^
       /link /SUBSYSTEM:WINDOWS /MACHINE:X64 /MANIFEST:NO /DEBUG /PDBALTPATH:%%_PDB%% /OPT:REF /OPT:ICF /PDB:build\obj\gui\MBusConfBox.pdb user32.lib gdi32.lib comctl32.lib ^
-      shell32.lib comdlg32.lib advapi32.lib ole32.lib oleaut32.lib uxtheme.lib dwmapi.lib shlwapi.lib setupapi.lib cfgmgr32.lib || exit /b 1
+      shell32.lib comdlg32.lib advapi32.lib ole32.lib oleaut32.lib uxtheme.lib dwmapi.lib shlwapi.lib setupapi.lib cfgmgr32.lib ws2_32.lib bcrypt.lib || exit /b 1
    rem Laeuft die EXE noch unter Windows 7? Jede importierte Windows-Funktion muss in tools\win7-imports.txt stehen.
    powershell -NoProfile -ExecutionPolicy Bypass -File tools\check_imports.ps1 -Exe build\bin\MBusConfBox.exe -List tools\win7-imports.txt || exit /b 1
 )

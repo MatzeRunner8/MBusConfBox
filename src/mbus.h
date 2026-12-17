@@ -99,6 +99,7 @@ struct Record {
 
 struct Telegram {
     Header h;
+    uint8_t address = 0;       // A-Feld der Antwort (Primaeradresse des Geraets)
     std::vector<Record> records;
     bool moreFollows = false;  // DIF 0x1F
     Bytes manufacturerData;    // nach DIF 0x0F / 0x1F

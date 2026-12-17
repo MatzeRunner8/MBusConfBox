@@ -453,6 +453,12 @@ Result ReadMeter(mbus::Master& m, const Meter& mt, bool nke, bool allTele, bool 
     mbus::Target t;
     if (!CheckAddress(mt.address, err, de) || !mbus::ParseTarget(mt.address, t, err, de)) return Result::Invalid;
     const int baud = mbus::BaudCI(mt.baud) ? mt.baud : 2400;
+    if (m.FixedBaud() && baud != m.Baud()) {
+        err = Fmt(TD("Der Zähler steht in der Liste auf %d Baud, das transparente Gateway auf %d Baud.",
+                     "The meter is listed with %d baud, the transparent gateway is set to %d baud."),
+                  baud, m.Baud());
+        return Result::Invalid;
+    }
     if (!m.SetBaud(baud)) return Result::PortError;
     Result r = m.ReadAll(t, nke, allTele, out);
     if (r == Result::NoReply && autoBaud && !m.Cancelled()) {
