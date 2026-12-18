@@ -40,19 +40,29 @@ std::wstring AddressText(const mbus::SecondaryAddress& s); // "12345678 REL 01 0
 // ---- Leitungstest: lauschen, ohne zu senden
 struct LineStats {
     DWORD ms = 0;
+    int baud = 0;                                           // gelauscht mit dieser Baudrate
     int bytes = 0, zeros = 0, bursts = 0;
     int parity = 0, framing = 0, overrun = 0, breaks = 0;   // Leseabschnitte mit diesem Fehler
     DWORD longestMs = 0;                                    // laengste zusammenhaengende Stoerung
+    DWORD lowMs = 0, longestLowMs = 0;                      // Zeit mit Pegel 0 (Break oder Nullbytes): zusammen und am Stueck
+    bool lowAtEnd = false;                                  // beim Ende des Lauschens noch Pegel 0
+    int requests = 0, replies = 0, frameBytes = 0;          // vollstaendige Telegramme mit stimmender Pruefsumme (Master / Zaehler)
+    std::wstring firstFrame;                                // das erste davon (hex, gekuerzt)
 };
-enum class LineVerdict { Quiet, Noise, Short };
+// Quiet: nichts empfangen. Low: ueberwiegend Pegel 0. Traffic: vollstaendige Telegramme, obwohl niemand gefragt hat.
+// Noise: sonstige Zeichen ohne Anfrage.
+enum class LineVerdict { Quiet, Noise, Traffic, Low };
 mbus::Result LineTest(mbus::Master& m, DWORD ms, LineStats& st, const mbus::ProgressFn& progress);
 LineVerdict Judge(const LineStats& st);
 Finding LineFinding(const LineStats& st, bool de);
+// Sucht in empfangenen Zeichen vollstaendige Telegramme und zaehlt sie in st (Teil des Leitungstests)
+void CountFrames(const uint8_t* p, size_t n, LineStats& st);
 
 // ---- Verbindungsqualitaet: count Abfragen (REQ_UD2) ohne Wiederholung
 struct Quality {
     int baud = 0, tries = 0, ok = 0, more = 0;
-    int fault[8] = {};                                      // Anzahl je mbus::Fault
+    int fault[(int)mbus::Fault::Low + 1] = {};              // Anzahl je mbus::Fault
+    int second = 0;                                         // Antworten, nach denen ein zweites vollstaendiges Telegramm kam
     int replyN = 0;
     double replyMin = 0, replyMax = 0, replySum = 0;
     bool unsupported = false;                               // Vergleich: Zaehler liess sich nicht umstellen
@@ -66,6 +76,7 @@ mbus::Result QualityCompare(mbus::Master& m, const mbus::Target& t, int count, c
 struct BaudSeen {
     int baud = 0;
     bool answered = false, garbled = false;
+    bool low = false;                                       // statt einer Antwort nur Nullbytes (Pegel 0)
 };
 mbus::Result BaudPresence(mbus::Master& m, std::vector<BaudSeen>& out, const mbus::ProgressFn& progress);
 Finding PresenceFinding(const std::vector<BaudSeen>& seen, int askBaud, bool de);

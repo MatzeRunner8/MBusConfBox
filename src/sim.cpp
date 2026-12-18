@@ -493,6 +493,21 @@ public:
             flags_ |= CE_FRAME | CE_BREAK;
             return (int)k;
         }
+        if (f == SimFault::OtherMaster && now >= nextPoll_) {     // andere Zentrale fragt reihum: deren Antworten kommen auch hier an
+            std::lock_guard<std::mutex> l(g_mx);
+            if (g_dev.size() >= 4) {
+                Device& d = g_dev[pollIdx_++ % 4];
+                Bytes r = Response(d);
+                if (d.baud == baud_) {
+                    rx_.insert(rx_.end(), r.begin(), r.end());
+                } else {                                          // andere Baudrate: hier nur unlesbare Zeichen
+                    for (size_t i = 0; i < r.size() / 3 + 1; ++i) rx_.push_back((uint8_t)Rnd(256));
+                    flags_ |= CE_FRAME;
+                }
+                if (rxAt_ < now) rxAt_ = now;
+            }
+            nextPoll_ = now + 1000 + Rnd(800);
+        }
         if (f == SimFault::Noise && now >= nextNoise_) {          // Stoerimpuls: ein bis drei Zufallszeichen
             std::lock_guard<std::mutex> l(g_mx);
             int k = 1 + Rnd(3);
@@ -665,7 +680,8 @@ private:
     Parity parity_ = Parity::Even;
     bool echo_ = false;
     std::deque<uint8_t> in_, rx_;
-    DWORD rxAt_ = 0, nextNoise_ = 0, flags_ = 0;
+    DWORD rxAt_ = 0, nextNoise_ = 0, nextPoll_ = 0, flags_ = 0;
+    unsigned pollIdx_ = 0;
 };
 
 } // namespace

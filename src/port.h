@@ -55,12 +55,13 @@ std::unique_ptr<Port> CreateSimulator();
 enum class SimFault {
     None,           // alles in Ordnung
     Noise,          // Stoerimpulse auf der Leitung, ab und zu verfaelschte Antworten
-    Short,          // Kurzschluss oder Ueberlast: Dauerpegel 0, kein Zaehler antwortet
+    Short,          // Kurzschluss am Bus: Dauerpegel 0, kein Zaehler antwortet
     LongLine,       // lange Leitung: ab 4800 Baud gestoerte Antworten; Zaehler 1 steht auf 9600 Baud
     Slow,           // Zaehler 2 antwortet erst nach 250 ms
     WrongBaud,      // Zaehler 3 steht auf 300 Baud
     Loose,          // Wackelkontakt: Zaehler 4 antwortet nur manchmal
     Single,         // nur ein Zaehler angeschlossen (Primaeradresse 2)
+    OtherMaster,    // eine andere Zentrale fragt den Bus reihum ab: deren Antworten kommen an, ohne dass gefragt wurde
     Count
 };
 void SetSimulatorFault(SimFault f);

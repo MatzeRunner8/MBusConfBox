@@ -17,7 +17,7 @@
 //   mbuscli wmbus <port|SIM> <im871a|amb8465|cul> [c1t1|t1|c1|s1] [sek]   Funkzaehler empfangen
 //   mbuscli wdecode <hex> [key=<schluessel>] Funktelegramm entschluesseln
 //   port: COM3, SIM, tcp://host:port (transparent) oder rfc2217://host:port
-//   Simulator-Fehlerbild fuer diag/line/quality/bauds: --fault <0..7>
+//   Simulator-Fehlerbild fuer diag/line/quality/bauds: --fault <0..8>
 #include <windows.h>
 #include <fcntl.h>
 #include <io.h>
@@ -505,9 +505,56 @@ int SelfTest()
         bool noisy = diag::LineTest(*s.m, 2500, ls, nullptr) == Result::Ok && diag::Judge(ls) == diag::LineVerdict::Noise && ls.bytes > 0;
         Check(noisy, L"Leitungstest: Störimpulse erkannt (" + std::to_wstring(ls.bytes) + L" Zeichen)");
         port::SetSimulatorFault(SimFault::Short);
-        Check(diag::LineTest(*s.m, 600, ls, nullptr) == Result::Ok && diag::Judge(ls) == diag::LineVerdict::Short, L"Leitungstest: Kurzschluss erkannt");
+        bool low = diag::LineTest(*s.m, 600, ls, nullptr) == Result::Ok && diag::Judge(ls) == diag::LineVerdict::Low && ls.lowMs >= 400 && ls.lowAtEnd;
+        Check(low, L"Leitungstest: Pegel 0 erkannt (" + std::to_wstring(ls.lowMs) + L" von " + std::to_wstring(ls.ms) + L" ms)");
+        const diag::Finding lf = diag::LineFinding(ls, true);
+        Check(lf.level == diag::Level::Error && lf.result.find(L"Kurzschluss") == std::wstring::npos &&
+                  lf.detail.find(L"Kurzschluss, Überlast und Zähler scheiden aus") != std::wstring::npos,
+              L"Leitungstest: Pegel 0 ohne Vermutung, mit Eingrenzung");
         Check(diag::Assistant(*s.m, Prim(1), 2400, add, nullptr) == Result::Ok && f.size() == 2 && f.back().level == diag::Level::Error,
-              L"Assistent: Kurzschluss beendet die Prüfung");
+              L"Assistent: Pegel 0 beendet die Prüfung");
+        {
+            // Nullbytes statt einer Antwort sind keine (gestoerte) Antwort: kein erfundenes Geraet, keine Vermutung
+            diag::Quality ql;
+            Check(diag::QualityTest(*s.m, Prim(1), 5, ql, nullptr) == Result::Ok && ql.fault[(int)Fault::Low] == 5 && ql.ok == 0,
+                  L"Verbindungstest: Pegel 0 statt Antwort erkannt");
+            const diag::Finding qf = diag::QualityFinding(Prim(1), ql, true);
+            Check(qf.level == diag::Level::Error && qf.detail.find(L"gestört") == std::wstring::npos &&
+                      qf.detail.find(L"nur Nullbytes") != std::wstring::npos && qf.detail.find(L"scheiden aus") != std::wstring::npos,
+                  L"Verbindungstest: Pegel 0 ohne „gestört“, mit Eingrenzung");
+            std::vector<diag::BaudSeen> seen;
+            Check(diag::BaudPresence(*s.m, seen, nullptr) == Result::Ok && seen.size() == 8 &&
+                      std::all_of(seen.begin(), seen.end(), [](const diag::BaudSeen& x) { return x.low && !x.answered; }),
+                  L"Baudraten am Bus: Pegel 0 ist keine Antwort");
+            const diag::Finding pf = diag::PresenceFinding(seen, 2400, true);
+            Check(pf.level == diag::Level::Error && pf.fix == diag::Fix::None && pf.result == L"Pegel 0 statt Antwort bei jeder Baudrate" &&
+                      pf.detail.find(L"verschiedenen Baudraten") == std::wstring::npos,
+                  L"Baudraten am Bus: meldet Pegel 0 statt Geräten");
+            std::vector<Found> sf;
+            Check(ScanPrimary(*s.m, 0, 5, true, [&](const Found& x) { sf.push_back(x); }, nullptr) == Result::Ok && sf.empty(),
+                  L"Primärsuche bei Pegel 0: keine erfundenen Geräte");
+            Check(ScanSecondary(*s.m, L"FFFFFFFF", SecondaryAddress{}, [&](const Found& x) { sf.push_back(x); }, nullptr) == Result::Ok && sf.empty(),
+                  L"Sekundärsuche bei Pegel 0: endet sofort ohne Treffer");
+        }
+
+        {
+            diag::LineStats cs;
+            Bytes b = { 0x00, 0xFF, 0x10, 0x5B, 0x01, 0x5C, 0x16, 0x37 };
+            const Bytes rsp = MakeLong(0x08, 1, 0x72, { 0x78, 0x56, 0x34, 0x12, 0x93, 0x15, 0x01, 0x07, 0x00, 0x00, 0x00, 0x00 });
+            b.insert(b.end(), rsp.begin(), rsp.end());
+            b.push_back(0x68);                                  // abgebrochener Anfang
+            diag::CountFrames(b.data(), b.size(), cs);
+            Check(cs.requests == 1 && cs.replies == 1 && cs.frameBytes == 5 + (int)rsp.size() && cs.firstFrame == L"10 5B 01 5C 16",
+                  L"Telegrammsuche: Anfrage und Antwort zwischen Störzeichen gefunden");
+        }
+        port::SetSimulatorFault(SimFault::OtherMaster);
+        bool traffic = diag::LineTest(*s.m, 1500, ls, nullptr) == Result::Ok && diag::Judge(ls) == diag::LineVerdict::Traffic && ls.replies >= 1 &&
+                       ls.requests == 0;
+        Check(traffic, L"Leitungstest: Antworten ohne Anfrage erkannt (" + std::to_wstring(ls.replies) + L")");
+        f.clear();
+        Check(diag::Assistant(*s.m, Prim(1), 2400, add, nullptr) == Result::Ok && f.size() > 2 && f[0].level == diag::Level::Warn &&
+                  f[0].result.find(L"ohne dass MBusConfBox fragt") != std::wstring::npos,
+              L"Assistent: meldet die andere Zentrale und prüft weiter");
 
         port::SetSimulatorFault(SimFault::None);
         diag::Quality q;
@@ -565,9 +612,11 @@ int SelfTest()
         // doppelte Primaeradresse 1: der fruehere Zaehler 12345601 (jetzt 87654321, Adresse 7) bekommt Adresse 1
         Check(s.m->Address(Sec(L"87654321")) == Result::Ok && s.m->SndUd(253, CI_DATA_SEND, CmdSetPrimary(1)) == Result::Ok, L"Zweiter Zähler an Adresse 1");
         f.clear();
+        // ohne Beweis (zweites vollstaendiges Telegramm) keine Behauptung, sondern der Versuch, der entscheidet
         Check(diag::Assistant(*s.m, Prim(1), 2400, add, nullptr) == Result::Ok && f.back().level == diag::Level::Error &&
-                  f.back().fix == diag::Fix::ScanSecondary && f.back().result.find(L"Mehrere Geräte") != std::wstring::npos,
-              L"Assistent: doppelte Primäradresse 1 erkannt");
+                  f.back().fix == diag::Fix::ScanSecondary && f.back().result.find(L"Bestätigung sauber") != std::wstring::npos &&
+                  f.back().detail.find(L"mehr als einen Zähler mit Primäradresse 1, ist sie doppelt vergeben") != std::wstring::npos,
+              L"Assistent: doppelte Primäradresse 1 – Suche entscheidet");
         Check(s.m->Address(Sec(L"87654321")) == Result::Ok && s.m->SndUd(253, CI_DATA_SEND, CmdSetPrimary(7)) == Result::Ok, L"Zweiter Zähler zurück an 7");
 
         f.clear();
@@ -917,7 +966,7 @@ int wmain(int argc, wchar_t** argv)
                 L"        diag <port> <baud> <adresse> | line <port> [s] | quality <port> <baud> <adresse> [n] [vergleich] | bauds <port>\n"
                 L"        serve <port> [rfc2217] [tcp-port] [alle] | wmbus <port|SIM> <im871a|amb8465|cul> [c1t1|t1|c1|s1] [s]\n"
                 L"        wdecode <hex> [key=<schlüssel>]\n"
-                L"        Simulator-Fehlerbild: --fault 0..7\n");
+                L"        Simulator-Fehlerbild: --fault 0..8\n");
         return 2;
     }
     if (a[0] == L"selftest") return SelfTest();

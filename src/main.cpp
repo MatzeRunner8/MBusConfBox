@@ -640,12 +640,13 @@ void FillCombos()
     });
     refill(u.dgCount, _countof(kQualCount), [](int i) { return Fmt(TR("%d Abfragen", "%d requests"), kQualCount[i]); });
     refill(u.dgSim, (int)port::SimFault::Count, [](int i) {
-        static const wchar_t* de[] = { L"kein Fehler", L"Störimpulse auf der Leitung", L"Kurzschluss oder Überlast", L"lange Leitung (Zähler 1 auf 9600 Baud)",
+        static const wchar_t* de[] = { L"kein Fehler", L"Störimpulse auf der Leitung", L"Kurzschluss am Bus (Dauerpegel 0)", L"lange Leitung (Zähler 1 auf 9600 Baud)",
                                        L"langsamer Zähler (Zähler 2)", L"falsche Baudrate (Zähler 3 auf 300 Baud)", L"Wackelkontakt (Zähler 4)",
-                                       L"nur ein Zähler am Bus (Adresse 2)" };
-        static const wchar_t* en[] = { L"no fault", L"interference on the line", L"short circuit or overload", L"long line (meter 1 at 9600 baud)",
+                                       L"nur ein Zähler am Bus (Adresse 2)", L"andere Zentrale fragt am Bus" };
+        static const wchar_t* en[] = { L"no fault", L"interference on the line", L"short circuit on the bus (permanent 0 level)", L"long line (meter 1 at 9600 baud)",
                                        L"slow meter (meter 2)", L"wrong baud rate (meter 3 at 300 baud)", L"loose contact (meter 4)",
-                                       L"only one meter on the bus (address 2)" };
+                                       L"only one meter on the bus (address 2)", L"another central unit asks on the bus" };
+        static_assert(_countof(de) == (size_t)port::SimFault::Count && _countof(en) == (size_t)port::SimFault::Count, "ein Name je Fehlerbild");
         return std::wstring(g_de ? de[i] : en[i]);
     });
     refill(u.extra, _countof(kExtra), [](int i) { return Fmt(L"%d ms", kExtra[i]); });
@@ -5246,8 +5247,8 @@ void CreateControls()
                                  "The checks ask via the port, baud rate and address above – the way the central unit asks. For clear results, "
                                  "disconnect the central unit and connect the level converter as close to the meter as possible."), 0);
     u.dgAssist = Button(PgDiag, ID_DG_ASSIST, TXT("Zähler wird nicht gefunden …", "Meter is not found …"));
-    u.dgAssistTxt = Label(PgDiag, TXT("Prüft Schritt für Schritt Leitung, Abfrage, Baudrate und Adresse und nennt die Ursache",
-                                      "Checks line, request, baud rate and address step by step and names the cause"));
+    u.dgAssistTxt = Label(PgDiag, TXT("Prüft Schritt für Schritt Leitung, Abfrage, Baudrate und Adresse und grenzt die Ursache ein",
+                                      "Checks line, request, baud rate and address step by step and narrows down the cause"));
     u.dgLine = Button(PgDiag, ID_DG_LINE, TXT("Leitung prüfen", "Check line"));
     u.dgDur = Combo(PgDiag, ID_DG_DUR);
     u.dgBauds = Button(PgDiag, ID_DG_BAUDS, TXT("Baudraten am Bus", "Baud rates on the bus"));
@@ -5268,10 +5269,12 @@ void CreateControls()
                            "Asks exactly like the central unit. If the meter does not answer, the assistant keeps looking: other baud rates, test "
                            "address 254, secondary address without manufacturer and medium, and who answers on the bus at all. It changes nothing "
                            "in the meter."));
-    AddTip(u.dgLine, TXT("Hört den Bus ab, ohne zu senden. Ruhe ist gut; Zeichen ohne Anfrage zeigen Störungen, Dauerpegel 0 einen Kurzschluss oder "
-                         "eine Überlast. Jede Störung steht mit Uhrzeit im Protokoll.",
-                         "Listens to the bus without sending. Silence is good; characters without a request show interference, a permanent 0 level "
-                         "a short circuit or overload. Every burst is in the log with its time."));
+    AddTip(u.dgLine, TXT("Hört den Bus ab, ohne zu senden. Ruhe ist gut. Kommen Zeichen ohne Anfrage, unterscheidet der Test vollständige Telegramme "
+                         "eines anderen Masters, Störzeichen und Pegel 0, nennt, was gemessen wurde, und wie sich die Ursache eingrenzen lässt. "
+                         "Jede Störung steht mit Uhrzeit im Protokoll.",
+                         "Listens to the bus without sending. Silence is good. If characters arrive without a request, the test tells complete "
+                         "telegrams of another master, interference and level 0 apart, states what was measured and how to narrow down the cause. "
+                         "Every burst is in the log with its time."));
     AddTip(u.dgBauds, TXT("Fragt mit jeder Baudrate die Testadresse 254 und alle Sekundäradressen. Zeigt, ob am Bus Zähler mit verschiedenen "
                           "Baudraten hängen.",
                           "Asks the test address 254 and all secondary addresses at every baud rate. Shows whether meters with different baud "

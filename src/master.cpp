@@ -60,7 +60,7 @@ const wchar_t* ResultText(Result r, bool de)
     switch (r) {
     case Result::Ok: return de ? L"in Ordnung" : L"OK";
     case Result::NoReply: return de ? L"keine Antwort" : L"no reply";
-    case Result::Collision: return de ? L"Kollision (mehrere Antworten)" : L"collision (several replies)";
+    case Result::Collision: return de ? L"weitere Zeichen nach der Antwort" : L"extra characters after the reply";
     case Result::Invalid: return de ? L"gestörte oder ungültige Antwort" : L"garbled or invalid reply";
     case Result::PortError: return de ? L"Fehler an der Schnittstelle" : L"port error";
     case Result::Cancelled: return de ? L"abgebrochen" : L"cancelled";
@@ -77,13 +77,22 @@ const wchar_t* FaultText(Fault f, bool de)
     case Fault::Checksum: return de ? L"Prüfsumme falsch" : L"checksum wrong";
     case Fault::Garbled: return de ? L"verstümmelt" : L"garbled";
     case Fault::Incomplete: return de ? L"unvollständig" : L"incomplete";
-    case Fault::Extra: return de ? L"mehrere Antworten" : L"several replies";
+    case Fault::Extra: return de ? L"weitere Zeichen nach der Antwort" : L"extra characters after the reply";
     case Fault::Unexpected: return de ? L"unerwartete Antwort" : L"unexpected reply";
+    case Fault::Low: return de ? L"Pegel 0 statt Antwort" : L"level 0 instead of a reply";
     }
     return L"?";
 }
 
 namespace {
+// Nur Nullbytes statt einer Antwort: Die Empfangsleitung stand auf Pegel 0 (eine Antwort beginnt nie mit 00).
+// Ein einzelnes Nullbyte ohne Unterbrechungsmeldung kann auch eine Stoerung sein.
+bool OnlyZeros(const Bytes& b, DWORD fl)
+{
+    if (b.empty() || !std::all_of(b.begin(), b.end(), [](uint8_t c) { return c == 0; })) return false;
+    return (fl & CE_BREAK) || b.size() >= 2;
+}
+
 double MsSince(const LARGE_INTEGER& t0)
 {
     LARGE_INTEGER now, f;
@@ -265,6 +274,19 @@ std::wstring Master::Describe(const Bytes& b) const
     }
 }
 
+Result Master::Low(const Bytes& buf, DWORD fl)
+{
+    std::wstring s = HexString(buf.data(), std::min<size_t>(buf.size(), 8));
+    if (buf.size() > 8) s += L" …";
+    std::wstring why = buf.size() == 1 ? std::wstring(TR("ein Nullbyte: Empfangsleitung auf Pegel 0", "one zero byte: receive line at level 0"))
+                                       : Fmt(TR("%u Nullbytes: Empfangsleitung auf Pegel 0", "%u zero bytes: receive line at level 0"), (unsigned)buf.size());
+    if (fl) why += L", " + port::Port::ErrorText(fl, opt_.de);
+    Log(LogKind::Rx, s + L"   (" + why + L")");
+    last_.fault = Fault::Low;
+    last_.uart = fl;
+    return Result::Invalid;
+}
+
 Result Master::ReceiveOnce(const Bytes& tx, Frame& rx)
 {
     const int baud = std::max(opt_.baud, 300);
@@ -339,7 +361,16 @@ Result Master::ReceiveOnce(const Bytes& tx, Frame& rx)
                     if (n3 <= 0) break;
                     buf.insert(buf.end(), tmp, tmp + n3);
                 }
-                Log(LogKind::Rx, HexString(buf) + TR("   (weitere Zeichen nach dem Telegramm)", "   (extra characters after the frame)"));
+                // Ein zweites vollstaendiges Telegramm (Pruefsumme stimmt) kann nur von einem zweiten Geraet kommen
+                for (size_t i = used; i < buf.size() && !last_.second; ++i) {
+                    if (buf[i] != 0x10 && buf[i] != 0x68) continue;
+                    Frame f2;
+                    size_t u2 = 0;
+                    std::wstring e2;
+                    last_.second = ParseFrame(buf.data() + i, buf.size() - i, f2, u2, e2) == Parse::Ok;
+                }
+                Log(LogKind::Rx, HexString(buf) + (last_.second ? TR("   (danach ein zweites vollständiges Telegramm)", "   (followed by a second complete frame)")
+                                                                : TR("   (weitere Zeichen nach dem Telegramm)", "   (extra characters after the frame)")));
                 last_.fault = Fault::Extra;
                 last_.uart = port_.TakeErrorFlags();
                 return Result::Collision;
@@ -365,11 +396,12 @@ Result Master::ReceiveOnce(const Bytes& tx, Frame& rx)
             if (n3 <= 0) break;
             buf.insert(buf.end(), tmp, tmp + n3);
         }
+        const DWORD fl = port_.TakeErrorFlags();
+        if (OnlyZeros(buf, fl)) return Low(buf, fl);
         std::wstring reason = err == L"checksum" ? TR("Prüfsumme falsch", "checksum wrong")
                             : err == L"stop" ? TR("Stoppzeichen fehlt", "stop character missing")
                             : err == L"header" ? TR("Kopf ungültig", "header invalid")
                             : TR("kein gültiges Startzeichen", "no valid start character");
-        const DWORD fl = port_.TakeErrorFlags();
         if (fl) reason += L", " + port::Port::ErrorText(fl, opt_.de);
         Log(LogKind::Rx, HexString(buf) + L"   (" + reason + L")");
         last_.fault = fl ? Fault::Uart : err == L"checksum" ? Fault::Checksum : Fault::Garbled;
@@ -382,6 +414,7 @@ Result Master::ReceiveOnce(const Bytes& tx, Frame& rx)
         last_.fault = Fault::NoReply;
         return Result::NoReply;
     }
+    if (OnlyZeros(buf, fl)) return Low(buf, fl);
     std::wstring why = TR("unvollständig", "incomplete");
     if (fl) why += L", " + port::Port::ErrorText(fl, opt_.de);
     Log(LogKind::Rx, HexString(buf) + L"   (" + why + L")");
@@ -425,7 +458,10 @@ Result Master::Exchange(const Bytes& tx, bool expectReply, Frame& rx, int retrie
             }
         }
         if (last == Result::Ok || last == Result::Cancelled || last == Result::PortError) return last;
-        Log(LogKind::Warn, ResultText(last, opt_.de));
+        Log(LogKind::Warn, last_.fault == Fault::Low ? FaultText(Fault::Low, opt_.de)
+                           : last_.second ? TR("zweites vollständiges Telegramm nach der Antwort: mindestens zwei Geräte antworten",
+                                               "second complete frame after the reply: at least two devices answer")
+                                          : ResultText(last, opt_.de));
     }
     return last;
 }
@@ -600,11 +636,12 @@ Result ScanPrimary(Master& m, int from, int to, bool readInfo, const FoundFn& fo
         if (progress) progress(a - from, to - from + 1, Fmt(TD("Primäradresse %d", "Primary address %d"), a));
         Result r = m.SndNke((uint8_t)a, retries);
         if (r == Result::Cancelled || r == Result::PortError) return r;
-        if (r == Result::NoReply) continue;
+        if (r == Result::NoReply || m.Last().fault == Fault::Low) continue;   // Pegel 0 ist keine Antwort (steht im Protokoll)
         Found fd;
         fd.primary = (uint8_t)a;
         if (r != Result::Ok) {
-            fd.note = TD("gestörte Antwort – mehrere Geräte mit dieser Adresse?", "garbled reply – several devices with this address?");
+            fd.note = TD("gestörte Antwort – ob mehrere Geräte diese Adresse haben, zeigt die Sekundärsuche",
+                         "garbled reply – a secondary scan shows whether several devices have this address");
         } else if (readInfo) {
             Frame f;
             Result r2 = m.ReqUd2((uint8_t)a, f, retries);
@@ -621,8 +658,8 @@ Result ScanPrimary(Master& m, int from, int to, bool readInfo, const FoundFn& fo
                 }
             } else if (r2 == Result::Collision || r2 == Result::Invalid) {
                 // Bestaetigungen (E5) ueberlagern sich unauffaellig, Datentelegramme nicht
-                fd.note = TD("Daten gestört – vermutlich mehrere Geräte mit dieser Adresse (Sekundärsuche hilft)",
-                             "data garbled – probably several devices with this address (use secondary scan)");
+                fd.note = TD("Bestätigung sauber, Daten gestört – ob mehrere Geräte diese Adresse haben, zeigt die Sekundärsuche",
+                             "acknowledge clean, data garbled – a secondary scan shows whether several devices have this address");
             } else {
                 fd.note = std::wstring(TD("Lesen: ", "reading: ")) + ResultText(r2, isDe);
             }
@@ -653,6 +690,7 @@ struct SecScan {
         Result r = m.Select(s, 1);
         if (r == Result::Cancelled || r == Result::PortError) return r;
         if (r == Result::NoReply) return Result::Ok;
+        if (m.Last().fault == Fault::Low) return Result::Ok;   // Pegel 0 ist keine Kollision: nicht weiter verzweigen
         size_t f = pattern.find(L'F');
         if (r == Result::Ok) {                 // eine Bestaetigung – es kann trotzdem mehr als ein Geraet sein
             Frame fr;
@@ -746,13 +784,13 @@ Result FindBaud(Master& m, const Target& t, int& found, const ProgressFn& progre
             found = b;
             break;
         }
-        if ((r == Result::Collision || r == Result::Invalid) && !garbled) garbled = b;
+        if ((r == Result::Collision || r == Result::Invalid) && m.Last().fault != Fault::Low && !garbled) garbled = b;
     }
     if (!found && garbled) {
         found = garbled;
         if (!m.SetBaud(garbled)) return Result::PortError;
-        m.Log(LogKind::Warn, Fmt(TD("Nur gestörte Antworten – vermutlich %d Baud (mehrere Geräte an dieser Adresse?)",
-                                    "Only garbled replies – probably %d baud (several devices at this address?)"), garbled));
+        m.Log(LogKind::Warn, Fmt(TD("Keine fehlerfreie Antwort; die erste gestörte kam mit %d Baud – weiter mit dieser Baudrate",
+                                    "No clean reply; the first garbled one came at %d baud – continuing at this baud rate"), garbled));
     }
     if (progress) progress(total, total, L"");
     if (!found) {

@@ -5,7 +5,7 @@ Kleines, portables Windows-Programm zum **Auslesen und Einstellen von M-Bus-Zäh
 **Download:** portable Fassung unter [Releases](https://github.com/MatzeRunner8/MBusConfBox/releases).
 English: [README.md](README.md)
 
-Version 1.5.0 (Build 8)
+Version 1.5.1 (Build 9)
 
 ## Was es kann
 
@@ -21,9 +21,9 @@ Version 1.5.0 (Build 8)
 - **Eigenes Telegramm** – beliebiges Telegramm senden, Antworten werden entschlüsselt.
 - **Netzwerk-Gateways** – Pegelwandler mit Netzwerkanschluss (M-Bus-Gateways, Seriell-Server) einmal eintragen, danach stehen sie in der Anschlussliste wie ein COM-Anschluss: transparent (TCP) oder RFC 2217, mit Verbindungstest. Siehe unten.
 - **Adapter und Treiber** – alle COM-Anschlüsse und USB-Seriell-Adapter (CP210x, FTDI, CH340, PL2303 …) mit Treiberstand und Energiesparen; fehlende Treiber über Windows Update installieren, das Energiesparen des Adapters dauerhaft abschalten.
-- **Fehlersuche** – wenn die Zentrale einen Zähler nicht findet oder die Leitung gestört ist: ein Assistent, der Schritt für Schritt die Ursache sucht, ein Leitungstest, ein Verbindungstest mit Antwortzeiten und eine Prüfung der Baudraten am Bus. Die Ergebnisse kommen mit Erklärung und Abhilfe-Knopf und lassen sich als Bericht speichern (siehe unten).
+- **Fehlersuche** – wenn die Zentrale einen Zähler nicht findet oder die Leitung gestört ist: ein Assistent, der die Ursache Schritt für Schritt eingrenzt, ein Leitungstest, ein Verbindungstest mit Antwortzeiten und eine Prüfung der Baudraten am Bus. Die Ergebnisse nennen, was gemessen wurde, und spekulieren nicht: Wo die Messung nicht reicht, nennen sie den Versuch, der entscheidet. Steht die Abhilfe fest, gibt es einen Abhilfe-Knopf. Die Ergebnisse lassen sich als Bericht speichern (siehe unten).
 - **Protokoll** aller gesendeten und empfangenen Bytes mit Zeitstempel.
-- **Simulator** (Anschluss „SIM“) zum Ausprobieren ohne Zähler, mit zuschaltbaren Fehlerbildern (Störimpulse, Kurzschluss, lange Leitung, langsamer Zähler, falsche Baudrate, Wackelkontakt, einzelner Zähler). Er enthält auch zwei Relay-Impulsadapter (PadPuls M2 an Adresse 11/12, PadPuls M1 an 13) und auf der Seite „Funkzähler“ fünf Funkzähler, drei davon verschlüsselt (der Schlüssel steht beim Markieren des Zählers im Feld).
+- **Simulator** (Anschluss „SIM“) zum Ausprobieren ohne Zähler, mit zuschaltbaren Fehlerbildern (Störimpulse, Kurzschluss, lange Leitung, langsamer Zähler, falsche Baudrate, Wackelkontakt, einzelner Zähler, andere Zentrale fragt am Bus). Er enthält auch zwei Relay-Impulsadapter (PadPuls M2 an Adresse 11/12, PadPuls M1 an 13) und auf der Seite „Funkzähler“ fünf Funkzähler, drei davon verschlüsselt (der Schlüssel steht beim Markieren des Zählers im Feld).
 - ZVEI-Optokopf (Wecken mit 0x55), induktiver Kopf (RTS aus), Wiederholungen und Zusatzwartezeit einstellbar.
 - Deutsch/Englisch, hell/dunkel.
 
@@ -70,9 +70,9 @@ Verschlüsselte Zähler brauchen den AES-Schlüssel des Zählers (32 Hexziffern,
 
 Die Seite **Fehlersuche** fragt über Anschluss, Baudrate und Adresse von oben – so, wie die Zentrale fragt. Für klare Ergebnisse die Zentrale abklemmen und den Pegelwandler möglichst nahe am Zähler anschließen.
 
-- **Zähler wird nicht gefunden …** – lauscht 2 s auf der Leitung und fragt dann genau wie die Zentrale. Antwortet der Zähler nicht, sucht der Assistent weiter: die Adresse mit den anderen Baudraten, die Testadresse 254 (verrät bei einem einzelnen Zähler die echte Primäradresse), die Sekundäradresse ohne Hersteller/Version/Medium und wer überhaupt am Bus antwortet. Er erkennt unter anderem: falsche Baudrate, falsche Primäradresse, doppelt vergebene Adresse (neue Zähler haben oft alle Adresse 0), falscher Hersteller oder falsches Medium in der Sekundäradresse, zu langsame Antworten und Daten in mehreren Telegrammen. Antwortet der Zähler einwandfrei, sagt er das – dann liegt die Ursache bei der Zentrale oder auf der Leitung dorthin.
-- **Leitung prüfen** – lauscht, ohne zu senden, 5 s bis 8 Stunden. Ruhe ist gut; Zeichen ohne Anfrage bedeuten Störungen (Pumpen, Frequenzumrichter, Wackelkontakt, zweiter Master); Dauerpegel 0 bedeutet Kurzschluss oder Überlast. Jede Störung steht mit Uhrzeit im Protokoll.
-- **Verbindung testen** – 10 bis 200 Abfragen ohne Wiederholung: Trefferquote, Fehlerarten (keine Antwort, Paritäts-/Rahmenfehler, Prüfsumme, mehrere Geräte antworten) und Antwortzeit kürzeste/mittlere/längste gegen die Grenze der Norm. Auf Wunsch Vergleich von 300, 2400 und 9600 Baud – dazu wird der Zähler vorübergehend umgestellt und danach zurückgestellt.
+- **Zähler wird nicht gefunden …** – lauscht 2 s auf der Leitung und fragt dann genau wie die Zentrale. Antwortet der Zähler nicht, sucht der Assistent weiter: die Adresse mit den anderen Baudraten, die Testadresse 254 (verrät bei einem einzelnen Zähler die echte Primäradresse), die Sekundäradresse ohne Hersteller/Version/Medium und wer überhaupt am Bus antwortet. Er erkennt unter anderem: falsche Baudrate, falsche Primäradresse, doppelt vergebene Adresse (neue Zähler haben oft alle Adresse 0), falscher Hersteller oder falsches Medium in der Sekundäradresse, zu langsame Antworten und Daten in mehreren Telegrammen. Antwortet der Zähler einwandfrei, sagt er das – dann liegt die Ursache bei der Zentrale oder auf der Leitung dorthin, und er nennt die Schritte, die beides trennen.
+- **Leitung prüfen** – lauscht, ohne zu senden, 5 s bis 8 Stunden. Ruhe ist gut. Kommen Zeichen ohne Anfrage, unterscheidet der Test vollständige Telegramme eines anderen Masters, Störzeichen und Pegel 0 (Anteil an der Zeit, längstes Stück). Er nennt, was gemessen wurde, und die Schritte, die die Ursache eingrenzen – ob ein Pegel 0 vom Bus oder vom Pegelwandler kommt, zeigt zum Beispiel der Test ohne Bus. Jede Störung steht mit Uhrzeit im Protokoll.
+- **Verbindung testen** – 10 bis 200 Abfragen ohne Wiederholung: Trefferquote, Fehlerarten (keine Antwort, Paritäts-/Rahmenfehler, Prüfsumme, weitere Zeichen oder ein zweites Telegramm nach der Antwort, Pegel 0 statt Antwort) und Antwortzeit kürzeste/mittlere/längste gegen die Grenze der Norm. Auf Wunsch Vergleich von 300, 2400 und 9600 Baud – dazu wird der Zähler vorübergehend umgestellt und danach zurückgestellt.
 - **Baudraten am Bus** – fragt mit jeder Baudrate, wer antwortet; zeigt Zähler mit verschiedenen Baudraten an einem Bus.
 - **Abhilfe** – je nach Ergebnis: Baudrate des Zählers umstellen, Primäradresse vergeben, richtige Sekundäradresse übernehmen oder die passende Bus-Suche starten. Was einen Zähler ändert, fragt vorher nach.
 - **Bericht speichern …** – alle Ergebnisse mit Erklärung, Einstellungen, Adapter und Protokoll als Textdatei, z. B. für den Installateur.
@@ -87,7 +87,7 @@ Läuft unter Windows 7 SP1, 8.1, 10 und 11 (64 Bit); die dunkle Darstellung brau
 
 Eigene Entwicklung (Clean-Room). Ablauf und Zeitverhalten (Antwortzeit, Wiederholungen, FCB, Optokopf-Wecken), die Relay-Herstellerbefehle und die PadPuls-Einstellungen wurden aus einer Analyse des Programms MBConf abgeleitet; es wurde kein fremder Code übernommen. Funk-M-Bus folgt EN 13757-4/-7 und der OMS-Spezifikation; einige Beispiel-Funktelegramme im Simulator stammen aus den Testdaten des Open-Source-Projekts wmbusmeters.
 
-**Nicht getestet mit echten Zählern** – geprüft ist das Programm bisher nur gegen die eingebauten Simulatoren (169 automatische Prüfungen). Das gilt auch für Netzwerk-Gateways, Relay-Impulsadapter und Funksticks: Keines davon wurde bisher mit echter Hardware ausprobiert. Vor dem Schreiben an wichtigen Zählern erst lesen und die Werte vergleichen.
+**Nicht getestet mit echten Zählern** – geprüft ist das Programm bisher nur gegen die eingebauten Simulatoren (179 automatische Prüfungen). Das gilt auch für Netzwerk-Gateways, Relay-Impulsadapter und Funksticks: Keines davon wurde bisher mit echter Hardware ausprobiert. Vor dem Schreiben an wichtigen Zählern erst lesen und die Werte vergleichen.
 
 ## Bauen
 

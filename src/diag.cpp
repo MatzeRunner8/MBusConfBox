@@ -21,7 +21,7 @@ namespace {
 
 std::wstring Fmt(const wchar_t* f, ...)
 {
-    wchar_t b[2048];
+    wchar_t b[4096];
     va_list a;
     va_start(a, f);
     _vsnwprintf_s(b, _TRUNCATE, f, a);
@@ -47,31 +47,127 @@ std::wstring BaudList(const std::vector<int>& v, bool de)
     return s;
 }
 
-std::wstring NobodyText(bool de)
+// Anzahl mit Einzahl oder Mehrzahl: "1 Störung", "3 Störungen"
+std::wstring Num(int n, const wchar_t* one, const wchar_t* many)
 {
-    return T("Mit keiner Baudrate antwortet ein Gerät – weder auf die Adresse noch auf die Testadresse 254 noch auf die Sekundärsuche. Mögliche Ursachen:\n"
-             "• Leitung unterbrochen, Klemme lose oder der falsche Strang angeschlossen (die Polung ist beim M-Bus egal)\n"
-             "• Busspannung am Zähler fehlt oder ist zu niedrig – an den Klemmen des Zählers messen\n"
-             "• Zu viele Zähler am Micro-Master – er versorgt nur wenige; Zähler einzeln anschließen\n"
-             "• Der Zähler hat keine M-Bus-Schnittstelle oder sie ist nicht aktiviert (Nachrüstmodul, Einstellung beim Hersteller)\n"
-             "• Batteriezähler antworten teils nur begrenzt oft am Tag oder müssen erst geweckt werden\n"
-             "• Ausgelesen wird über einen optischen Kopf statt über den M-Bus: dann oben „ZVEI-Optokopf“ einschalten",
-             "No device answers at any baud rate – neither at the address nor at the test address 254 nor to the secondary search. Possible causes:\n"
-             "• Line interrupted, loose terminal or the wrong branch connected (polarity does not matter on the M-Bus)\n"
-             "• Bus voltage at the meter missing or too low – measure at the meter's terminals\n"
-             "• Too many meters on the Micro-Master – it powers only a few; connect meters one at a time\n"
-             "• The meter has no M-Bus interface or it is not activated (retrofit module, manufacturer setting)\n"
-             "• Battery meters may answer only a limited number of times per day or have to be woken up first\n"
-             "• Reading via an optical probe instead of the M-Bus: then switch on “ZVEI optical head” above");
+    return Fmt(L"%d ", n) + (n == 1 ? one : many);
 }
 
-Finding Nobody(bool de)
+// Dauer lesbar: "350 ms", "2,5 s", "45 s", "12 min 30 s", "8 Std."
+std::wstring Secs(DWORD ms, bool de)
+{
+    if (ms < 1000) return Fmt(L"%u ms", ms);
+    const unsigned tenths = (ms + 50) / 100;
+    if (tenths < 100 && tenths % 10) return Fmt(de ? L"%u,%u s" : L"%u.%u s", tenths / 10, tenths % 10);
+    const unsigned s = (ms + 500) / 1000;
+    if (s < 120) return Fmt(L"%u s", s);
+    if (s < 7200) return s % 60 ? Fmt(L"%u min %u s", s / 60, s % 60) : Fmt(L"%u min", s / 60);
+    const unsigned mi = (s + 30) / 60;
+    return mi % 60 ? Fmt(T("%u Std. %u min", "%u h %u min"), mi / 60, mi % 60) : Fmt(T("%u Std.", "%u h"), mi / 60);
+}
+
+// Naechste Schritte, wenn der Zaehler nur manchmal antwortet (fuer alle Baudraten gleich)
+std::wstring NarrowFlaky(bool de)
+{
+    return T("Eingrenzen:\n"
+             "1. „Leitung prüfen“ laufen lassen. Kommen dabei Zeichen ohne Anfrage, zuerst diese klären.\n"
+             "2. Ist die Leitung ruhig, den Test mit dem Pegelwandler direkt am Zähler wiederholen (kurze Leitung, andere Zähler abgeklemmt). "
+             "Läuft er dort fehlerfrei, liegt es an Leitung, Klemmen oder Versorgung dazwischen. Bleibt es, liegt es am Zähler oder am Pegelwandler – "
+             "ein zweiter Zähler am selben Pegelwandler trennt beides (bei Batteriezählern im Datenblatt nachsehen, wie oft sie antworten).",
+             "Narrowing down:\n"
+             "1. Run “Check line”. If characters arrive without a request, clear those up first.\n"
+             "2. If the line is quiet, repeat the test with the level converter directly at the meter (short line, other meters disconnected). "
+             "If it runs without errors there, the cause is the line, terminals or supply in between. If it stays, the cause is the meter or the level "
+             "converter – a second meter on the same level converter tells them apart (for battery meters, check in the data sheet how often they answer).");
+}
+
+// Naechste Schritte bei verstuemmelten Antworten
+std::wstring NarrowGarbled(bool de)
+{
+    return T("Eingrenzen:\n"
+             "1. „Leitung prüfen“ laufen lassen. Kommen dabei Zeichen ohne Anfrage, ist die Leitung gestört – zuerst das eingrenzen.\n"
+             "2. Ist die Leitung ruhig: „Verbindung testen“ mit „Mit 300, 2400 und 9600 Baud vergleichen“. Ist eine niedrigere Baudrate deutlich besser, "
+             "verträgt die Übertragung die hohe Baudrate nicht.\n"
+             "3. Sonst den Test mit dem Pegelwandler direkt am Zähler wiederholen: Läuft er dort fehlerfrei, liegt es an Leitung oder Klemmen dazwischen.",
+             "Narrowing down:\n"
+             "1. Run “Check line”. If characters arrive without a request, the line is disturbed – narrow that down first.\n"
+             "2. If the line is quiet: “Test connection” with “Compare 300, 2400 and 9600 baud”. If a lower baud rate is much better, the transmission "
+             "does not cope with the high baud rate.\n"
+             "3. Otherwise repeat the test with the level converter directly at the meter: if it runs without errors there, the cause is the line or "
+             "terminals in between.");
+}
+
+// Naechste Schritte bei Pegel 0: Der Versuch ohne Bus trennt Bus und Pegelwandler.
+// lineTest: im Leitungstest (sonst wird der eben gelaufene Test wiederholt)
+std::wstring NarrowLow(bool de, bool lineTest)
+{
+    const wchar_t* again = lineTest ? T("den Leitungstest wiederholen", "repeat the line test") : T("den Test wiederholen", "repeat the test");
+    return Fmt(T("Woher der Pegel 0 kommt, kann die Software nicht unterscheiden: vom Bus – beim M-Bus bedeutet Pegel 0, dass mehr Strom fließt als im "
+                 "Ruhezustand – oder aus dem Pegelwandler bzw. seinem Anschluss am PC.\n\n"
+                 "Eingrenzen:\n"
+                 "1. Den Bus an den Klemmen des Pegelwandlers abklemmen und %s. War ohnehin nichts angeschlossen, gilt gleich Schritt 2.\n"
+                 "2. Pegel 0 auch ohne Bus: Er kommt nicht vom Bus – Kurzschluss, Überlast und Zähler scheiden aus. Den Pegelwandler neu starten "
+                 "(USB-Stecker ziehen und direkt am PC ohne Hub wieder einstecken, ein Gateway aus- und einschalten) und wiederholen. Bleibt es dabei, "
+                 "Pegelwandler und PC gegeneinander tauschen (anderer Pegelwandler an diesem PC oder dieser an einem anderen PC): Was den Pegel 0 "
+                 "mitnimmt, ist die Ursache.\n"
+                 "3. Ohne Bus kein Pegel 0: Er kommt vom Bus. Stränge oder Zähler einzeln wieder anschließen und jedes Mal %s. "
+                 "Den Teil, mit dem der Pegel 0 wiederkommt, mit dem Messgerät prüfen: Strom des Strangs und, mit abgeklemmten Zählern, Widerstand "
+                 "zwischen den Adern.",
+                 "Where the level 0 comes from, the software cannot tell: from the bus – on the M-Bus, level 0 means that more current flows than at "
+                 "rest – or from the level converter or its connection to the PC.\n\n"
+                 "Narrowing down:\n"
+                 "1. Disconnect the bus at the terminals of the level converter and %s. If nothing was connected anyway, step 2 applies "
+                 "right away.\n"
+                 "2. Level 0 even without the bus: it does not come from the bus – short circuit, overload and meters are ruled out. Restart the level "
+                 "converter (unplug the USB plug and plug it in directly at the PC without a hub, switch a gateway off and on) and repeat. If it stays, "
+                 "swap level converter and PC against each other (another level converter at this PC, or this one at another PC): whatever takes the "
+                 "level 0 along is the cause.\n"
+                 "3. No level 0 without the bus: it comes from the bus. Reconnect the branches or meters one at a time and %s each "
+                 "time. Check the part that brings the level 0 back with a meter: current of the branch and, with the meters disconnected, resistance "
+                 "between the wires."),
+               again, again);
+}
+
+// Niemand antwortet auf irgendetwas: was feststeht und welcher Versuch Pegelwandler, Leitung und Zaehler trennt
+std::wstring NobodyText(const std::vector<BaudSeen>& seen, bool de)
+{
+    std::wstring bauds;
+    if (seen.size() >= 8) {
+        bauds = T("mit keiner der 8 Baudraten von 300 bis 38400 Baud", "at none of the 8 baud rates from 300 to 38400 baud");
+    } else {
+        std::vector<int> v;
+        for (const BaudSeen& s : seen) v.push_back(s.baud);
+        bauds = (de ? L"mit " : L"at ") + BaudList(v, de);
+    }
+    return Fmt(T("Gemessen: Auf keine Abfrage kam eine Antwort – weder unter der Adresse noch unter der Testadresse 254 noch bei der Sekundärsuche, %s.\n\n"
+                 "Ob es am Pegelwandler, an der Leitung oder am Zähler liegt, trennt dieser Versuch:\n"
+                 "1. Einen Zähler mit kurzer Leitung direkt an die Klemmen des Pegelwandlers anschließen, sonst nichts, und den Assistenten wiederholen.\n"
+                 "2. Antwortet er dort: Pegelwandler, PC und Einstellungen sind in Ordnung; die Ursache liegt auf der Leitung oder an den anderen Zählern. "
+                 "Den Bus Strang für Strang wieder anschließen und jedes Mal wiederholen.\n"
+                 "3. Antwortet er auch dort nicht: die Spannung an seinen Klemmen messen. Liegt keine an, liefert der Pegelwandler keine Busspannung. "
+                 "Liegt sie an, einen anderen Zähler anschließen: Antwortet der, liegt es am ersten Zähler – im Datenblatt nachsehen, ob seine "
+                 "M-Bus-Schnittstelle erst eingeschaltet werden muss oder nur begrenzt oft antwortet. Antwortet keiner, liegt es am Pegelwandler oder am PC.\n\n"
+                 "Wird über einen optischen Kopf ausgelesen statt über den M-Bus, gehört oben „ZVEI-Optokopf“ eingeschaltet.",
+                 "Measured: no request got a reply – neither at the address nor at the test address 254 nor to the secondary search, %s.\n\n"
+                 "Whether the cause is the level converter, the line or the meter, this test tells apart:\n"
+                 "1. Connect one meter with a short line directly to the terminals of the level converter, nothing else, and repeat the assistant.\n"
+                 "2. If it answers there: level converter, PC and settings are fine; the cause is the line or the other meters. Reconnect the bus "
+                 "branch by branch and repeat each time.\n"
+                 "3. If it does not answer there either: measure the voltage at its terminals. If there is none, the level converter supplies no bus "
+                 "voltage. If it is there, connect another meter: if that one answers, the cause is the first meter – check in the data sheet whether its "
+                 "M-Bus interface has to be switched on first or answers only a limited number of times. If none answers, the cause is the level "
+                 "converter or the PC.\n\n"
+                 "If reading is done via an optical probe instead of the M-Bus, switch on “ZVEI optical head” above."),
+               bauds.c_str());
+}
+
+Finding Nobody(const std::vector<BaudSeen>& seen, bool de)
 {
     Finding f;
     f.level = Level::Error;
     f.check = T("Ergebnis", "Result");
     f.result = T("Kein Gerät antwortet", "No device answers");
-    f.detail = NobodyText(de);
+    f.detail = NobodyText(seen, de);
     return f;
 }
 
@@ -137,8 +233,8 @@ Finding CompareFinding(const Target& t, std::vector<Quality> qs, int orig, bool 
     if (origPct >= 98 || best == orig || bestPct < 0) {
         f.level = origPct >= 98 ? Level::Ok : Level::Warn;
         f.detail = origPct >= 98 ? Fmt(T("Mit %d Baud läuft die Verbindung stabil – keine Umstellung nötig.", "At %d baud the connection is stable – no change needed."), orig)
-                                 : std::wstring(T("Mit keiner anderen Baudrate wird es besser. Die Ursache liegt eher an Klemmen, Leitung oder Versorgung als an der Baudrate.",
-                                                  "No other baud rate is better. The cause is more likely terminals, line or supply than the baud rate."));
+                                 : std::wstring(T("Mit keiner anderen Baudrate wird es besser – an der Baudrate liegt es nicht.\n\n",
+                                                  "No other baud rate is better – the baud rate is not the cause.\n\n")) + NarrowFlaky(de);
     } else if (bestPct >= origPct + 10) {
         f.level = Level::Warn;
         f.detail = Fmt(T("Mit %d Baud antwortet der Zähler deutlich zuverlässiger (%d %% statt %d %%). Hohe Baudraten leiden zuerst unter langen Leitungen und hoher "
@@ -152,8 +248,8 @@ Finding CompareFinding(const Target& t, std::vector<Quality> qs, int orig, bool 
         f.baud = best;
     } else {
         f.level = Level::Warn;
-        f.detail = T("Die Baudraten unterscheiden sich kaum. Die Ursache liegt eher an Klemmen, Leitung oder Versorgung als an der Baudrate.",
-                     "The baud rates hardly differ. The cause is more likely terminals, line or supply than the baud rate.");
+        f.detail = std::wstring(T("Die Baudraten unterscheiden sich kaum – an der Baudrate liegt es nicht.\n\n",
+                                  "The baud rates hardly differ – the baud rate is not the cause.\n\n")) + NarrowFlaky(de);
     }
     return f;
 }
@@ -194,40 +290,85 @@ std::wstring AddressText(const mbus::SecondaryAddress& s)
 
 // ================================================================== Leitungstest
 
+void CountFrames(const uint8_t* p, size_t n, LineStats& st)
+{
+    for (size_t i = 0; i < n;) {
+        Frame f;
+        size_t used = 0;
+        std::wstring err;
+        if ((p[i] != 0x10 && p[i] != 0x68) || mbus::ParseFrame(p + i, n - i, f, used, err) != mbus::Parse::Ok) {
+            ++i;
+            continue;
+        }
+        if (f.c & 0x40) ++st.requests;      // PRM-Bit: Anfrage eines Masters (SND_NKE, SND_UD, REQ_UD1/2)
+        else ++st.replies;                  // RSP_UD eines Zaehlers
+        st.frameBytes += (int)used;
+        if (st.firstFrame.empty()) st.firstFrame = mbus::HexString(p + i, std::min<size_t>(used, 24)) + (used > 24 ? L" …" : L"");
+        i += used;
+    }
+}
+
 Result LineTest(Master& m, DWORD ms, LineStats& st, const ProgressFn& progress)
 {
     st = {};
+    st.baud = m.Baud();
     const bool de = m.De();
+    const double byteMs = 11000.0 / std::max(st.baud, 300);
     uint8_t buf[256];
     const ULONGLONG start = GetTickCount64();
-    ULONGLONG lastByte = 0, burstStart = 0, lastProg = 0;
-    bool inBurst = false;
+    ULONGLONG lastByte = 0, burstStart = 0, lastProg = 0, lowStart = 0, lowEnd = 0;
+    bool inBurst = false, inLow = false;
     int burstBytes = 0, logged = 0, unlogged = 0;
     DWORD burstFlags = 0;
-    mbus::Bytes sample;
+    mbus::Bytes burst;                                      // Zeichen der laufenden Stoerung (fuer die Telegrammsuche)
     auto close = [&] {
         inBurst = false;
         const DWORD dur = (DWORD)(lastByte - burstStart);
         st.longestMs = std::max(st.longestMs, dur);
+        const int before = st.requests + st.replies;
+        CountFrames(burst.data(), burst.size(), st);
+        const int frames = st.requests + st.replies - before;
         if (logged >= 60) {
             ++unlogged;
             return;
         }
         ++logged;
-        std::wstring s = Fmt(T("Störung: %d Zeichen", "Interference: %d characters"), burstBytes);
+        std::wstring s = frames == 1 ? Fmt(T("Ohne Anfrage: %d Zeichen mit einem vollständigen Telegramm", "Without a request: %d characters with one complete telegram"),
+                                           burstBytes)
+                       : frames ? Fmt(T("Ohne Anfrage: %d Zeichen mit %d vollständigen Telegrammen", "Without a request: %d characters with %d complete telegrams"),
+                                      burstBytes, frames)
+                                : Fmt(T("Störung: %d Zeichen", "Interference: %d characters"), burstBytes);
         if (dur >= 10) s += Fmt(T(" in %u ms", " in %u ms"), dur);
-        if (!sample.empty()) s += L"   " + mbus::HexString(sample) + (burstBytes > (int)sample.size() ? L" …" : L"");
+        if (!burst.empty()) s += L"   " + mbus::HexString(burst.data(), std::min<size_t>(burst.size(), 16)) + (burstBytes > 16 ? L" …" : L"");
         const std::wstring u = port::Port::ErrorText(burstFlags, de);
         if (!u.empty()) s += L"   (" + u + L")";
         m.Log(LogKind::Warn, s);
     };
-    m.Log(LogKind::Info, Fmt(T("Leitungstest: %u s lauschen, ohne zu senden", "Line test: listening for %u s without sending"), (unsigned)((ms + 500) / 1000)));
+    // Pegel 0 am Stueck: Beginn und letzter Nachweis (Break oder Nullbytes)
+    auto closeLow = [&] {
+        if (!inLow) return;
+        inLow = false;
+        const DWORD d = (DWORD)(lowEnd - lowStart);
+        st.lowMs += d;
+        st.longestLowMs = std::max(st.longestLowMs, d);
+    };
+    auto finish = [&](ULONGLONG end, DWORD total) {
+        if (inBurst) close();
+        if (inLow) {
+            st.lowAtEnd = end <= lowEnd + 150;
+            closeLow();
+        }
+        st.ms = total;
+        st.lowMs = std::min(st.lowMs, st.ms);
+        st.longestLowMs = std::min(st.longestLowMs, st.ms);
+    };
+    m.Log(LogKind::Info, Fmt(T("Leitungstest: %u s lauschen, ohne zu senden (%d Baud)", "Line test: listening for %u s without sending (%d baud)"),
+                             (unsigned)((ms + 500) / 1000), st.baud));
     for (;;) {
         ULONGLONG now = GetTickCount64();
         if (now - start >= ms) break;
         if (m.Cancelled()) {
-            if (inBurst) close();
-            st.ms = (DWORD)(now - start);
+            finish(now, (DWORD)(now - start));
             return Result::Cancelled;
         }
         if (progress && now - lastProg >= 500) {
@@ -236,6 +377,7 @@ Result LineTest(Master& m, DWORD ms, LineStats& st, const ProgressFn& progress)
                      Fmt(T("Leitung: %u von %u s, %d Störzeichen", "Line: %u of %u s, %d interference characters"), (unsigned)((now - start) / 1000),
                          (unsigned)(ms / 1000), st.bytes));
         }
+        const ULONGLONG before = now;
         DWORD fl = 0;
         const int k = m.Listen(buf, sizeof buf, 100, fl);
         if (k < 0) {
@@ -247,6 +389,19 @@ Result LineTest(Master& m, DWORD ms, LineStats& st, const ProgressFn& progress)
         if (fl & CE_FRAME) ++st.framing;
         if (fl & (CE_OVERRUN | CE_RXOVER)) ++st.overrun;
         if (fl & CE_BREAK) ++st.breaks;
+        int z = 0;
+        for (int i = 0; i < k; ++i) z += buf[i] == 0;
+        // Pegel 0: die Schnittstelle meldet ein Break oder liefert (fast) nur Nullbytes
+        if ((fl & CE_BREAK) || (k > 0 && z * 10 >= k * 7)) {
+            if (!inLow || before > lowEnd + 150) {
+                closeLow();
+                inLow = true;
+                lowStart = std::max(before, now - (ULONGLONG)std::max(1.0, k * byteMs));
+            }
+            lowEnd = now;
+        } else if (inLow && now > lowEnd + 150) {
+            closeLow();
+        }
         if (k > 0 || fl) {
             if (!inBurst) {
                 inBurst = true;
@@ -254,22 +409,19 @@ Result LineTest(Master& m, DWORD ms, LineStats& st, const ProgressFn& progress)
                 burstStart = now;
                 burstBytes = 0;
                 burstFlags = 0;
-                sample.clear();
+                burst.clear();
             }
             burstBytes += k;
             burstFlags |= fl;
             st.bytes += k;
-            for (int i = 0; i < k; ++i) {
-                if (!buf[i]) ++st.zeros;
-                if (sample.size() < 16) sample.push_back(buf[i]);
-            }
+            st.zeros += z;
+            if (burst.size() < 4096) burst.insert(burst.end(), buf, buf + std::min<size_t>((size_t)k, 4096 - burst.size()));
             lastByte = now;
         } else if (inBurst && now - lastByte >= 60) {
             close();
         }
     }
-    if (inBurst) close();
-    st.ms = ms;
+    finish(GetTickCount64(), ms);
     if (unlogged) m.Log(LogKind::Warn, Fmt(T("… und %d weitere Störungen", "… and %d more interference bursts"), unlogged));
     return Result::Ok;
 }
@@ -277,45 +429,84 @@ Result LineTest(Master& m, DWORD ms, LineStats& st, const ProgressFn& progress)
 LineVerdict Judge(const LineStats& st)
 {
     if (st.bytes == 0 && !st.parity && !st.framing && !st.overrun && !st.breaks) return LineVerdict::Quiet;
-    // Dauerpegel 0: der Empfaenger sieht fast nur Nullbytes oder ein "Break"
-    if (st.breaks >= 3 || (st.bytes >= 16 && st.zeros * 10 >= st.bytes * 7)) return LineVerdict::Short;
+    // ueberwiegend Pegel 0: so kann kein Zeichen ankommen
+    if (st.ms && st.lowMs * 2 >= st.ms) return LineVerdict::Low;
+    if (st.requests + st.replies) return LineVerdict::Traffic;
     return LineVerdict::Noise;
 }
 
 Finding LineFinding(const LineStats& st, bool de)
 {
     Finding f;
-    const unsigned sec = (unsigned)((st.ms + 500) / 1000);
-    f.check = Fmt(T("Leitung (%u s gelauscht)", "Line (listened for %u s)"), sec);
+    const std::wstring dur = Secs(st.ms, de);
+    f.check = Fmt(T("Leitung (%s gelauscht)", "Line (listened for %s)"), dur.c_str());
     switch (Judge(st)) {
     case LineVerdict::Quiet:
         f.level = Level::Ok;
-        f.result = T("ruhig – keine Störzeichen", "quiet – no interference");
-        f.detail = Fmt(T("In %u s kam kein einziges Zeichen, obwohl niemand gefragt hat. So soll es sein.\n\nDas zeigt nur, dass keine Störungen ankommen. "
+        f.result = T("ruhig – keine Zeichen ohne Anfrage", "quiet – no characters without a request");
+        f.detail = Fmt(T("In %s kam kein einziges Zeichen, obwohl niemand gefragt hat. So soll es sein.\n\nDas zeigt nur, dass keine Störungen ankommen. "
                          "Ob die Busspannung bei den Zählern reicht, zeigt erst eine Antwort.",
-                         "In %u s not a single character arrived although nobody asked. That is how it should be.\n\nThis only shows that no interference "
+                         "In %s not a single character arrived although nobody asked. That is how it should be.\n\nThis only shows that no interference "
                          "arrives. Whether the bus voltage at the meters is sufficient only an answer can show."),
-                       sec);
+                       dur.c_str());
         break;
-    case LineVerdict::Short:
+    case LineVerdict::Low: {
         f.level = Level::Error;
-        f.result = T("Dauerpegel 0 – Kurzschluss oder Überlast", "permanent 0 level – short circuit or overload");
-        f.detail = T("Die Empfangsleitung des Pegelwandlers steht dauernd auf 0. Das passiert, wenn auf dem Bus zu viel Strom fließt:\n"
-                     "• Kurzschluss zwischen den beiden Adern\n"
-                     "• Zu viele Zähler für den Pegelwandler (der Micro-Master versorgt nur wenige Zähler)\n"
-                     "• Ein defekter Zähler zieht zu viel Strom\n\n"
-                     "Abhilfe: Bus abklemmen und die Zähler einzeln oder in kleinen Gruppen wieder anschließen; die Leitung auf Kurzschluss messen. "
-                     "Solange das besteht, ist keine Abfrage möglich.",
-                     "The receive line of the level converter is permanently at 0. This happens when too much current flows on the bus:\n"
-                     "• Short circuit between the two wires\n"
-                     "• Too many meters for the level converter (the Micro-Master powers only a few meters)\n"
-                     "• A faulty meter draws too much current\n\n"
-                     "Remedy: disconnect the bus and reconnect the meters one at a time or in small groups; measure the line for a short circuit. "
-                     "As long as this persists, no request is possible.");
+        f.result = Fmt(T("Pegel 0 während %s von %s – dabei kann keine Antwort ankommen", "level 0 for %s of %s – no reply can arrive meanwhile"),
+                       Secs(st.lowMs, de).c_str(), dur.c_str());
+        std::wstring d = Fmt(T("Gemessen: Die Empfangsleitung stand %s von %s auf Pegel 0, am Stück bis zu %s; %s. Die Schnittstelle meldet das als "
+                               "Unterbrechung (Break) oder liefert Nullbytes. Solange die Leitung auf 0 steht, kann keine Antwort ankommen.\n\n",
+                               "Measured: the receive line was at level 0 for %s of %s, for up to %s at a stretch; %s. The port reports this as a "
+                               "break or delivers zero bytes. As long as the line is at 0, no reply can arrive.\n\n"),
+                             Secs(st.lowMs, de).c_str(), dur.c_str(), Secs(st.longestLowMs, de).c_str(),
+                             st.lowAtEnd ? T("am Ende stand sie noch auf 0", "at the end it was still at 0")
+                                         : T("am Ende war sie wieder frei", "at the end it was free again"));
+        d += NarrowLow(de, true);
+        f.detail = d;
         break;
+    }
+    case LineVerdict::Traffic: {
+        f.level = Level::Warn;
+        const std::wstring rq = Num(st.requests, T("Anfrage", "request"), T("Anfragen", "requests"));
+        const std::wstring rp = Num(st.replies, T("Antwort", "reply"), T("Antworten", "replies"));
+        f.result = st.requests ? Fmt(T("ein anderer Master fragt am Bus (%s, %s)", "another master is asking on the bus (%s, %s)"), rq.c_str(), rp.c_str())
+                               : Fmt(T("Zähler antworten, ohne dass MBusConfBox fragt (%s)", "meters answer without MBusConfBox asking (%s)"), rp.c_str());
+        const int n = st.requests + st.replies;
+        std::wstring d = n == 1 ? Fmt(T("Gemessen: In %s kam ein vollständiges M-Bus-Telegramm mit stimmender Prüfsumme an, obwohl MBusConfBox nichts "
+                                        "gesendet hat – %s: %s",
+                                        "Measured: in %s, one complete M-Bus telegram with a correct checksum arrived although MBusConfBox sent nothing – "
+                                        "%s: %s"),
+                                      dur.c_str(),
+                                      st.requests ? T("die Anfrage eines Masters", "a request from a master") : T("die Antwort eines Zählers", "a reply from a meter"),
+                                      st.firstFrame.c_str())
+                                : Fmt(T("Gemessen: In %s kamen %d vollständige M-Bus-Telegramme mit stimmender Prüfsumme an, obwohl MBusConfBox nichts "
+                                        "gesendet hat – %s. Das erste: %s",
+                                        "Measured: in %s, %d complete M-Bus telegrams with a correct checksum arrived although MBusConfBox sent nothing – "
+                                        "%s. The first: %s"),
+                                      dur.c_str(), n,
+                                      (!st.requests ? std::wstring(T("alles Antworten von Zählern", "all of them replies from meters"))
+                                       : !st.replies ? std::wstring(T("alles Anfragen eines Masters", "all of them requests from a master"))
+                                                     : rq + T(" eines Masters und ", " from a master and ") + rp + T(" von Zählern", " from meters"))
+                                          .c_str(),
+                                      st.firstFrame.c_str());
+        if (st.bytes > st.frameBytes)
+            d += Fmt(T("\nDazu kamen %d Zeichen, die kein vollständiges Telegramm ergeben.", "\nIn addition, %d characters arrived that do not form a complete telegram."),
+                     st.bytes - st.frameBytes);
+        d += T("\n\nDaraus folgt: Ein anderer Master fragt den Bus ab, z. B. die Zentrale oder ein zweiter Pegelwandler – Zähler senden beim M-Bus nur, "
+               "wenn sie gefragt werden. Fragen er und MBusConfBox zur selben Zeit, überlagern sich die Telegramme; Antworten gehen dann verloren "
+               "oder kommen verstümmelt an, und die Ergebnisse der Fehlersuche sind nicht eindeutig.\n\n"
+               "Abhilfe: Für die Fehlersuche den anderen Master abklemmen und den Leitungstest wiederholen – danach muss die Leitung ruhig sein.",
+               "\n\nThis means: another master is polling the bus, e.g. the central unit or a second level converter – on the M-Bus, meters only "
+               "send when they are asked. If it and MBusConfBox ask at the same time, the telegrams overlap; replies are then lost or arrive garbled, "
+               "and the troubleshooting results are not clear-cut.\n\n"
+               "Remedy: disconnect the other master for troubleshooting and repeat the line test – afterwards the line has to be quiet.");
+        f.detail = d;
+        break;
+    }
     case LineVerdict::Noise: {
         f.level = Level::Warn;
-        f.result = Fmt(T("%d Störzeichen in %d Störungen", "%d interference characters in %d bursts"), st.bytes, st.bursts);
+        f.result = Num(st.bytes, T("Störzeichen", "interference character"), T("Störzeichen", "interference characters")) + T(" in ", " in ") +
+                   Num(st.bursts, T("Störung", "burst"), T("Störungen", "bursts"));
         std::wstring e;
         auto add = [&](int n, const wchar_t* d, const wchar_t* en) {
             if (!n) return;
@@ -327,19 +518,34 @@ Finding LineFinding(const LineStats& st, bool de)
         add(st.overrun, L"Überlauf", L"overrun");
         add(st.breaks, L"Unterbrechung", L"break");
         if (!e.empty()) f.result += L" (" + e + L")";
-        f.detail = T("Ohne dass gefragt wurde, kamen Zeichen an. Mögliche Ursachen:\n"
-                     "• Störquellen nahe der Leitung (Pumpen, Frequenzumrichter, Leuchtstofflampen, Starkstromkabel parallel)\n"
-                     "• Wackelkontakt, Feuchtigkeit oder Korrosion in Klemmen und Abzweigdosen\n"
-                     "• Eine zweite Zentrale (Master) hängt noch am Bus – für den Test abklemmen\n"
-                     "• Sehr lange oder ungeschirmte Leitung\n\n"
-                     "Die Zeitpunkte stehen im Protokoll. Seltene Störungen findet ein längerer Test (z. B. 1 Stunde); die Zeiten dann mit dem Schalten "
-                     "von Geräten im Haus vergleichen.",
-                     "Characters arrived although nobody asked. Possible causes:\n"
-                     "• Sources of interference near the line (pumps, frequency converters, fluorescent lamps, power cables in parallel)\n"
-                     "• Loose contact, moisture or corrosion in terminals and junction boxes\n"
-                     "• A second central unit (master) is still connected to the bus – disconnect it for the test\n"
-                     "• Very long or unshielded line\n\n"
-                     "The times are in the log. A longer test (e.g. 1 hour) finds rare interference; then compare the times with devices switching in the building.");
+        std::wstring d = Fmt(st.bytes == 1 ? T("Gemessen: In %s kam %s in %s an, obwohl niemand gefragt hat", "Measured: in %s, %s arrived in %s although nobody asked")
+                                           : T("Gemessen: In %s kamen %s in %s an, obwohl niemand gefragt hat", "Measured: in %s, %s arrived in %s although nobody asked"),
+                             dur.c_str(), Num(st.bytes, T("Zeichen", "character"), T("Zeichen", "characters")).c_str(),
+                             Num(st.bursts, T("Störung", "burst"), T("Störungen", "bursts")).c_str());
+        if (st.longestMs >= 10) d += Fmt(T("; die längste dauerte %s", "; the longest lasted %s"), Secs(st.longestMs, de).c_str());
+        d += T(". Ein vollständiges Telegramm war nicht darunter. Uhrzeit und Inhalt jeder Störung stehen im Protokoll.",
+               ". There was no complete telegram among them. The time and content of every burst are in the log.");
+        if (st.lowMs)
+            d += Fmt(T(" Zeitweise stand die Leitung auf Pegel 0 (zusammen %s).", " At times the line was at level 0 (%s in total)."), Secs(st.lowMs, de).c_str());
+        d += T("\n\nEingrenzen:\n"
+               "1. Den Bus an den Klemmen des Pegelwandlers abklemmen und den Leitungstest gleich lang wiederholen. Kommen weiter Zeichen, entstehen "
+               "sie im Pegelwandler oder an seinem Anschluss am PC, nicht auf der Leitung.\n"
+               "2. Ohne Bus ruhig: Die Zeichen kommen über die Leitung. Stränge einzeln anschließen und jedes Mal wiederholen – mit dem betroffenen "
+               "Strang kommen sie wieder.\n"
+               "3. Seltene Störungen: einen längeren Test laufen lassen (z. B. 1 Stunde) und die Uhrzeiten im Protokoll mit dem Schalten von Geräten "
+               "im Haus vergleichen.\n",
+               "\n\nNarrowing down:\n"
+               "1. Disconnect the bus at the terminals of the level converter and repeat the line test for the same time. If characters keep "
+               "arriving, they arise in the level converter or its connection to the PC, not on the line.\n"
+               "2. Quiet without the bus: the characters come over the line. Connect the branches one at a time and repeat each time – they come "
+               "back with the affected branch.\n"
+               "3. Rare interference: run a longer test (e.g. 1 hour) and compare the times in the log with devices switching in the building.\n");
+        d += Fmt(T("4. Hängt am Bus eine Zentrale, die mit einer anderen Baudrate als %d fragt: den Test mit ihrer Baudrate wiederholen (oben "
+                   "einstellen). Erkennt er dann vollständige Telegramme, kommen die Zeichen von ihr.",
+                   "4. If a central unit that asks at a baud rate other than %d is connected to the bus: repeat the test at its baud rate (set "
+                   "above). If it then recognises complete telegrams, the characters come from it."),
+                 st.baud);
+        f.detail = d;
         break;
     }
     }
@@ -386,6 +592,7 @@ Result QualityTest(Master& m, const Target& t, int count, Quality& q, const Prog
         } else {
             Fault fl = e.fault != Fault::None ? e.fault : r == Result::NoReply ? Fault::NoReply : Fault::Garbled;
             ++q.fault[(int)fl];
+            if (e.second) ++q.second;
         }
         if (!m.Simulated()) Sleep(30);
     }
@@ -409,7 +616,7 @@ Finding QualityFinding(const Target& t, const Quality& q, bool de)
     if (slow) f.result += T(" – langsam", " – slow");
 
     std::wstring faults;
-    for (int i = 1; i < 8; ++i)
+    for (int i = 1; i <= (int)Fault::Low; ++i)
         if (q.fault[i]) {
             if (!faults.empty()) faults += L", ";
             faults += Fmt(L"%d× ", q.fault[i]) + mbus::FaultText((Fault)i, de);
@@ -423,38 +630,57 @@ Finding QualityFinding(const Target& t, const Quality& q, bool de)
     const int noRep = q.fault[(int)Fault::NoReply];
     const int line = q.fault[(int)Fault::Uart] + q.fault[(int)Fault::Checksum] + q.fault[(int)Fault::Garbled] + q.fault[(int)Fault::Incomplete];
     const int extra = q.fault[(int)Fault::Extra];
+    const int low = q.fault[(int)Fault::Low];
     if (q.ok == q.tries) {
         f.level = slow ? Level::Warn : Level::Ok;
         if (!slow) d += T("Die Verbindung ist stabil.", "The connection is stable.");
     } else {
         f.level = q.ok == 0 ? Level::Error : Level::Warn;
-        if (extra && extra >= noRep && extra >= line) {
-            d += T("Mehrere Geräte antworten gleichzeitig: Dieselbe Adresse ist mehrfach vergeben (neue Zähler haben ab Werk oft die Primäradresse 0). "
-                   "Abhilfe: Bus nach Sekundäradressen durchsuchen und jedem Zähler eine eigene Primäradresse geben.",
-                   "Several devices answer at the same time: the same address is used more than once (new meters often have primary address 0). "
-                   "Remedy: scan the bus for secondary addresses and give each meter its own primary address.");
+        if (low && low * 2 >= q.tries - q.ok) {
+            // nur Nullbytes statt einer Antwort: das ist keine (gestoerte) Antwort, sondern Pegel 0 auf der Empfangsleitung
+            if (q.ok == 0 && low == q.tries)
+                d += Fmt(T("Gemessen: Auf keine der %d Abfragen kam eine Antwort; stattdessen kamen nur Nullbytes – die Empfangsleitung stand auf Pegel 0. "
+                           "Solange sie auf 0 steht, kann keine Antwort ankommen.\n\n",
+                           "Measured: none of the %d requests got a reply; only zero bytes arrived instead – the receive line was at level 0. "
+                           "As long as it is at 0, no reply can arrive.\n\n"),
+                         q.tries);
+            else
+                d += low == 1 ? std::wstring(T("Gemessen: Bei einer Abfrage kamen statt der Antwort nur Nullbytes – die Empfangsleitung stand auf Pegel 0.\n\n",
+                                               "Measured: for one request only zero bytes arrived instead of the reply – the receive line was at level 0.\n\n"))
+                              : Fmt(T("Gemessen: Bei %d Abfragen kamen statt der Antwort nur Nullbytes – die Empfangsleitung stand auf Pegel 0.\n\n",
+                                      "Measured: for %d requests only zero bytes arrived instead of the reply – the receive line was at level 0.\n\n"),
+                                    low);
+            d += NarrowLow(de, false);
+        } else if (q.second) {
+            // Beweis: ein zweites vollstaendiges Telegramm kann nur von einem zweiten Geraet kommen
+            d += Fmt(T("Nach %d Antworten kam ein zweites vollständiges Telegramm: Auf diese Adresse antworten mindestens zwei Geräte. ",
+                       "After %d replies a second complete telegram arrived: at least two devices answer at this address. "),
+                     q.second);
+            if (t.secondary)
+                d += T("Abhilfe: die vollständige Sekundäradresse mit Hersteller, Version und Medium verwenden; doppelte Kennnummern unter „Adresse und Kennung“ ändern.",
+                       "Remedy: use the complete secondary address with manufacturer, version and medium; change duplicate IDs on “Address and ID”.");
+            else
+                d += std::wstring(t.primary == 0 ? T("Neue Zähler haben ab Werk meist die Primäradresse 0. ", "New meters usually have primary address 0 from the factory. ") : L"") +
+                     T("Abhilfe: Bus nach Sekundäradressen durchsuchen und jedem Zähler eine eigene Primäradresse geben.",
+                       "Remedy: scan the bus for secondary addresses and give each meter its own primary address.");
+            f.fix = Fix::ScanSecondary;
+            f.baud = q.baud;
+        } else if (extra && extra >= noRep && extra >= line) {
+            d += T("Nach der Antwort kamen weitere Zeichen, aber kein zweites vollständiges Telegramm. Das passt zu einem zweiten Gerät unter derselben "
+                   "Adresse oder zu einer Störung direkt nach der Antwort. Zum Unterscheiden: Bus nach Sekundäradressen durchsuchen – findet die Suche "
+                   "zwei Zähler mit dieser Adresse, ist sie doppelt vergeben; findet sie einen, „Leitung prüfen“.",
+                   "After the reply, further characters arrived, but no second complete telegram. That fits a second device at the same address or "
+                   "interference right after the reply. To tell them apart: scan the bus for secondary addresses – if the search finds two meters with "
+                   "this address, it is used twice; if it finds one, run “Check line”.");
             f.fix = Fix::ScanSecondary;
             f.baud = q.baud;
         } else if (noRep >= line) {
-            d += T("Der Zähler antwortet zeitweise gar nicht. Häufige Ursachen:\n"
-                   "• Wackelkontakt oder schlechte Klemme\n"
-                   "• Busspannung am Zähler zu knapp (lange Leitung, zu viele Zähler am Strang)\n"
-                   "• Batteriezähler, die nur begrenzt oft antworten",
-                   "The meter sometimes does not answer at all. Common causes:\n"
-                   "• Loose contact or bad terminal\n"
-                   "• Bus voltage at the meter too low (long line, too many meters on the branch)\n"
-                   "• Battery meters that answer only a limited number of times");
+            d += q.ok == 0 && noRep == q.tries
+                     ? std::wstring(T("Auf keine Anfrage kam eine Antwort. Weiter mit dem Assistenten „Zähler wird nicht gefunden“ – er grenzt die Ursache ein.",
+                                      "No request got a reply. Continue with the assistant “Meter is not found” – it narrows down the cause."))
+                     : std::wstring(T("Der Zähler antwortet, aber nicht auf jede Anfrage.\n\n", "The meter answers, but not to every request.\n\n")) + NarrowFlaky(de);
         } else {
-            d += T("Antworten kommen gestört an. Häufige Ursachen:\n"
-                   "• Störungen auf der Leitung (siehe Leitungstest)\n"
-                   "• Leitung zu lang oder Leitungskapazität zu hoch – das trifft hohe Baudraten zuerst; 2400 Baud ist robuster als 9600\n"
-                   "• Schlechte Verbindungen in Klemmen oder Abzweigen\n\n"
-                   "Tipp: Verbindungstest mit „Mit 300, 2400 und 9600 Baud vergleichen“ wiederholen.",
-                   "Replies arrive garbled. Common causes:\n"
-                   "• Interference on the line (see line test)\n"
-                   "• Line too long or line capacitance too high – this hits high baud rates first; 2400 baud is more robust than 9600\n"
-                   "• Bad connections in terminals or junctions\n\n"
-                   "Tip: repeat the connection test with “Compare 300, 2400 and 9600 baud”.");
+            d += std::wstring(T("Antworten kommen gestört an.\n\n", "Replies arrive garbled.\n\n")) + NarrowGarbled(de);
         }
     }
     if (slow)
@@ -551,11 +777,15 @@ Result BaudPresence(Master& m, std::vector<BaudSeen>& out, const ProgressFn& pro
                            "Baud rates on the bus: test address 254 and secondary search at every baud rate"));
     auto probe = [&m](BaudSeen& s) {
         Result r = m.SndNke(mbus::ADDR_TEST, 0);
+        bool low = m.Last().fault == Fault::Low;
         if (r == Result::NoReply) {
             r = m.Select(mbus::SecondaryAddress{}, 0);
-            if (r != Result::NoReply && !Stop(r)) m.SndNke(mbus::ADDR_NETWORK, 0);
+            low = m.Last().fault == Fault::Low;
+            if (r != Result::NoReply && !low && !Stop(r)) m.SndNke(mbus::ADDR_NETWORK, 0);
         }
-        if (!Stop(r) && r != Result::NoReply) {
+        if (!Stop(r) && low) {
+            s.low = true;                                   // nur Nullbytes: keine Antwort, sondern Pegel 0
+        } else if (!Stop(r) && r != Result::NoReply) {
             s.answered = true;
             s.garbled = r != Result::Ok;
         }
@@ -577,7 +807,10 @@ Result BaudPresence(Master& m, std::vector<BaudSeen>& out, const ProgressFn& pro
         if (!Stop(r) && s.garbled) {
             BaudSeen again;
             r = probe(again);
-            if (!again.answered) s = BaudSeen{ b };
+            if (!again.answered) {
+                s = BaudSeen{ b };
+                s.low = again.low;
+            }
         }
         if (Stop(r)) {
             m.SetBaud(orig);
@@ -595,10 +828,15 @@ Finding PresenceFinding(const std::vector<BaudSeen>& seenIn, int askBaud, bool d
     std::sort(seen.begin(), seen.end(), [](const BaudSeen& a, const BaudSeen& b) { return a.baud < b.baud; });
     Finding f;
     f.check = T("Baudraten am Bus", "Baud rates on the bus");
-    std::wstring list;
-    int n = 0, other = 0;
+    std::wstring list, lowList;
+    int n = 0, other = 0, lows = 0;
     bool atAsk = false, garbled = false;
     for (const BaudSeen& s : seen) {
+        if (s.low) {
+            if (!lowList.empty()) lowList += L", ";
+            lowList += Fmt(T("%d Baud", "%d baud"), s.baud);
+            ++lows;
+        }
         if (!s.answered) continue;
         if (!list.empty()) list += L", ";
         list += Fmt(T("%d Baud", "%d baud"), s.baud);
@@ -608,10 +846,24 @@ Finding PresenceFinding(const std::vector<BaudSeen>& seenIn, int askBaud, bool d
         if (s.baud == askBaud) atAsk = true;
         else if (!other) other = s.baud;
     }
+    const std::wstring where = lows == (int)seen.size() ? std::wstring(T("bei jeder Baudrate", "at every baud rate")) : T("bei ", "at ") + lowList;
+    const std::wstring lowSeen = Fmt(T("Gemessen: Statt einer Antwort kamen %s nur Nullbytes – die Empfangsleitung stand auf Pegel 0. ",
+                                       "Measured: %s only zero bytes arrived instead of a reply – the receive line was at level 0. "),
+                                     where.c_str());
+    if (!n && lows) {
+        f.level = Level::Error;
+        f.result = T("Pegel 0 statt Antwort ", "level 0 instead of a reply ") + where;
+        f.detail = lowSeen + T("Solange sie auf 0 steht, kann keine Antwort ankommen – welche Geräte mit welcher Baudrate am Bus sind, lässt sich "
+                               "so nicht feststellen.\n\n",
+                               "As long as it is at 0, no reply can arrive – which devices are on the bus at which baud rate cannot be "
+                               "determined this way.\n\n") +
+                   NarrowLow(de, false);
+        return f;
+    }
     if (!n) {
         f.level = Level::Error;
         f.result = T("Mit keiner Baudrate antwortet ein Gerät", "No device answers at any baud rate");
-        f.detail = NobodyText(de);
+        f.detail = NobodyText(seen, de);
         return f;
     }
     f.result = T("Geräte antworten mit ", "Devices answer at ") + list;
@@ -637,6 +889,8 @@ Finding PresenceFinding(const std::vector<BaudSeen>& seenIn, int askBaud, bool d
         f.baud = other;
         f.detail = d;
     }
+    if (lows) f.detail += L"\n\n" + lowSeen + T("Den Leitungstest laufen lassen: Er misst, wie lange der Pegel 0 ansteht.",
+                                                "Run the line test: it measures how long the level 0 lasts.");
     if (garbled)
         f.detail += T("\n\n„gestört“: Es kam eine Antwort, aber verstümmelt. Bei der Testadresse ist das normal, wenn mehrere Geräte gleichzeitig antworten.",
                       "\n\n“garbled”: a reply came, but mangled. With the test address that is normal when several devices answer at the same time.");
@@ -703,27 +957,36 @@ Result AssistFound(Master& m, const Target& t, int baud, const Frame& f, const m
     end.check = T("Ergebnis", "Result");
     if (!trouble) {
         end.level = Level::Ok;
-        end.result = T("Am Zähler liegt es nicht", "The meter is not the problem");
-        end.detail = T("Der Zähler ist so erreichbar, wie die Zentrale fragt, und antwortet zuverlässig. Findet die Zentrale ihn trotzdem nicht, "
-                       "liegt die Ursache eher dort oder auf dem Weg dorthin:\n"
-                       "• Leitung zwischen Zentrale und Zähler (Unterbrechung, Klemmen, Abzweige) – der Micro-Master hing für den Test ja nahe am Zähler\n"
-                       "• Zu viele Zähler oder zu lange Leitung für den Pegelwandler der Zentrale (Busspannung am Zähler messen, wenn die Zentrale angeschlossen ist)\n"
-                       "• Einstellungen der Zentrale: Adresse, Baudrate, Primär- oder Sekundäradressierung, Wartezeit\n"
-                       "• Die Zentrale erwartet andere Datensätze oder liest nur das erste Telegramm",
-                       "The meter can be reached the way the central unit asks, and it answers reliably. If the central unit still does not find it, "
-                       "the cause is more likely there or on the way there:\n"
-                       "• Line between central unit and meter (break, terminals, junctions) – for the test the Micro-Master was close to the meter\n"
-                       "• Too many meters or too long a line for the central unit's level converter (measure the bus voltage at the meter with the central unit connected)\n"
-                       "• Settings of the central unit: address, baud rate, primary or secondary addressing, timeout\n"
-                       "• The central unit expects other records or reads only the first telegram");
+        end.result = T("Zähler antwortet zuverlässig, so wie die Zentrale fragt", "meter answers reliably, the way the central unit asks");
+        end.detail = T("Ausgeschlossen sind damit Zähler, Adresse und Baudrate – an der Stelle, an der der Pegelwandler gerade angeschlossen ist. Findet die "
+                       "Zentrale den Zähler trotzdem nicht, liegt es am Weg von dieser Stelle zur Zentrale oder an der Zentrale selbst.\n\n"
+                       "Eingrenzen:\n"
+                       "1. Den Pegelwandler dort anschließen, wo die Zentrale angeschlossen ist (Zentrale abgeklemmt), und den Assistenten wiederholen.\n"
+                       "2. Antwortet der Zähler auch von dort zuverlässig, ist die Leitung in Ordnung; dann liegt es an der Zentrale: Adresse, Baudrate, "
+                       "Primär- oder Sekundäradressierung, Wartezeit und welche Telegramme sie auswertet. Ob ihr Pegelwandler den ganzen Strang versorgt, "
+                       "zeigt die Busspannung am Zähler, gemessen während die Zentrale angeschlossen ist.\n"
+                       "3. Antwortet er von dort nicht oder unzuverlässig, liegt es an der Leitung dazwischen: auf halber Strecke anschließen und "
+                       "wiederholen, bis die Stelle gefunden ist.",
+                       "This rules out meter, address and baud rate – at the point where the level converter is connected right now. If the central unit "
+                       "still does not find the meter, the cause is the way from this point to the central unit or the central unit itself.\n\n"
+                       "Narrowing down:\n"
+                       "1. Connect the level converter where the central unit is connected (central unit disconnected) and repeat the assistant.\n"
+                       "2. If the meter answers reliably from there too, the line is fine; then the cause is the central unit: address, baud rate, primary "
+                       "or secondary addressing, timeout and which telegrams it evaluates. Whether its level converter supplies the whole branch is shown "
+                       "by the bus voltage at the meter, measured while the central unit is connected.\n"
+                       "3. If it does not answer from there, or not reliably, the cause is the line in between: connect halfway and repeat until the spot "
+                       "is found.");
     } else {
         end.level = Level::Warn;
         end.result = T("Zähler erreichbar, aber nicht zuverlässig", "Meter reachable, but not reliable");
-        end.detail = T("Der Zähler antwortet grundsätzlich, aber nicht immer fehlerfrei oder zu langsam. Eine Zentrale mit wenig Wiederholungen oder "
-                       "kurzer Wartezeit verliert ihn dann. Die Einzelheiten stehen in den Zeilen darüber; ein längerer Leitungstest und der "
-                       "Baudraten-Vergleich helfen weiter.",
-                       "The meter does answer, but not always without errors or too slowly. A central unit with few retries or a short timeout then "
-                       "loses it. The details are in the rows above; a longer line test and the baud rate comparison help further.");
+        end.detail = T("Der Zähler antwortet, aber nicht immer fehlerfrei oder nicht schnell genug – die Einzelheiten stehen in den Zeilen darüber. Eine "
+                       "Zentrale mit wenig Wiederholungen oder kurzer Wartezeit verliert ihn dann.\n\n"
+                       "Eingrenzen: Ist nur die Antwortzeit zu lang, in der Zentrale die Wartezeit erhöhen – findet sie den Zähler danach, war das die "
+                       "Ursache. Bei fehlerhaften Antworten „Leitung prüfen“ und „Verbindung testen“ mit Baudraten-Vergleich laufen lassen.",
+                       "The meter answers, but not always without errors or not fast enough – the details are in the rows above. A central unit with few "
+                       "retries or a short timeout then loses it.\n\n"
+                       "Narrowing down: if only the reply time is too long, increase the timeout in the central unit – if it finds the meter afterwards, "
+                       "that was the cause. With faulty replies, run “Check line” and “Test connection” with the baud rate comparison.");
     }
     add(end);
     return Result::Ok;
@@ -745,44 +1008,66 @@ Result AssistGarbled(Master& m, const Target& t, const FindingFn& add, const Pro
     add(QualityFinding(t, q, de));
     Finding end;
     end.check = T("Ergebnis", "Result");
-    if (q.ok == 0 && ackOk >= 2) {
+    // Woran sich mehrere Geraete unter derselben Adresse erkennen lassen und was dann hilft
+    const std::wstring scanTells = t.secondary
+        ? std::wstring(T("Findet die Suche mehr als einen Zähler, auf den die Sekundäradresse passt, antworten mehrere Geräte",
+                         "If the search finds more than one meter that matches the secondary address, several devices answer"))
+        : Fmt(T("Findet die Suche mehr als einen Zähler mit Primäradresse %u, ist sie doppelt vergeben",
+                "If the search finds more than one meter with primary address %u, it is used twice"),
+              t.primary);
+    const std::wstring remedy = t.secondary
+        ? std::wstring(T("Abhilfe: die vollständige Sekundäradresse mit Hersteller, Version und Medium verwenden; doppelte Kennnummern unter „Adresse und Kennung“ ändern.",
+                         "Remedy: use the complete secondary address with manufacturer, version and medium; change duplicate IDs on “Address and ID”."))
+        : std::wstring(t.primary == 0 ? T("Neue Zähler haben ab Werk meist die Primäradresse 0. ", "New meters usually have primary address 0 from the factory. ") : L"") +
+              T("Abhilfe: jedem Zähler unter „Adresse und Kennung“ eine eigene Primäradresse geben.",
+                "Remedy: give each meter its own primary address on “Address and ID”.");
+    if (q.second) {
+        // Beweis: ein zweites vollstaendiges Telegramm nach der Antwort
         end.level = Level::Error;
-        if (t.secondary) {
-            end.result = T("Mehrere Geräte passen auf diese Sekundäradresse", "Several devices match this secondary address");
-            end.detail = T("Die Auswahl wird sauber bestätigt, die Daten kommen aber immer verstümmelt: Mehrere Zähler fühlen sich angesprochen. "
-                           "Abhilfe: die vollständige Kennnummer mit Hersteller, Version und Medium verwenden; doppelte Kennnummern unter "
-                           "„Adresse und Kennung“ ändern.",
-                           "The selection is acknowledged cleanly, but the data always arrives mangled: several meters feel addressed. Remedy: use the "
-                           "complete ID with manufacturer, version and medium; change duplicate IDs on “Address and ID”.");
-        } else {
-            end.result = Fmt(T("Mehrere Geräte antworten auf Adresse %u", "Several devices answer at address %u"), t.primary);
-            end.detail = T("Die Bestätigung (E5) kommt sauber an, die Daten aber immer verstümmelt: Zwei oder mehr Zähler haben dieselbe Primäradresse. ",
-                           "The acknowledge (E5) arrives cleanly, but the data is always mangled: two or more meters have the same primary address. ");
-            if (t.primary == 0)
-                end.detail += T("Neue Zähler haben ab Werk meist die Adresse 0. ", "New meters usually have address 0 from the factory. ");
-            end.detail += T("Abhilfe: Bus nach Sekundäradressen durchsuchen (findet jeden Zähler einzeln über seine Kennnummer) und jedem Zähler unter "
-                            "„Adresse und Kennung“ eine eigene Primäradresse geben.",
-                            "Remedy: scan the bus for secondary addresses (finds every meter individually by its ID) and give each meter its own "
-                            "primary address on “Address and ID”.");
-        }
+        end.result = t.secondary ? std::wstring(T("Mindestens zwei Geräte passen auf diese Sekundäradresse", "At least two devices match this secondary address"))
+                                 : Fmt(T("Mindestens zwei Geräte antworten auf Adresse %u", "At least two devices answer at address %u"), t.primary);
+        end.detail = std::wstring(T("Gemessen: Nach einer Antwort kam ein zweites vollständiges Telegramm – das kann nur von einem zweiten Gerät kommen. ",
+                                    "Measured: after a reply a second complete telegram arrived – that can only come from a second device. ")) +
+                     remedy;
+        end.fix = Fix::ScanSecondary;
+        end.baud = m.Baud();
+    } else if (q.ok == 0 && ackOk >= 2) {
+        end.level = Level::Error;
+        end.result = T("Bestätigung sauber, Daten immer verstümmelt", "acknowledge clean, data always mangled");
+        end.detail = Fmt(T("Gemessen: Die Bestätigung (E5) kam %d von 3 Mal sauber an, die Daten in keinem von %d Versuchen.\n\n"
+                           "Das passt zu zwei Ursachen: Mehrere Geräte antworten gleichzeitig – ihre gleichen Bestätigungen überlagern sich unauffällig, "
+                           "ihre verschiedenen Daten nicht –, oder die Übertragung verfälscht lange Telegramme. Entscheiden lässt es sich so: Bus nach "
+                           "Sekundäradressen durchsuchen (Knopf). %s; findet sie nur einen, liegt es an der Übertragung – dann „Leitung prüfen“ und "
+                           "„Verbindung testen“ mit Baudraten-Vergleich.\n\n%s",
+                           "Measured: the acknowledge (E5) arrived cleanly %d of 3 times, the data in none of %d attempts.\n\n"
+                           "That fits two causes: several devices answer at the same time – their identical acknowledges overlap without trace, their "
+                           "different data does not – or the transmission corrupts long telegrams. This decides it: scan the bus for secondary "
+                           "addresses (button). %s; if it finds only one, the cause is the transmission – then run “Check line” and “Test connection” "
+                           "with the baud rate comparison.\n\n%s"),
+                         ackOk, q.tries, scanTells.c_str(), remedy.c_str());
         end.fix = Fix::ScanSecondary;
         end.baud = m.Baud();
     } else if (q.ok == 0) {
         end.level = Level::Error;
         end.result = T("Antworten kommen nur gestört an", "Replies arrive only garbled");
-        end.detail = T("Entweder antworten mehrere Geräte auf dieselbe Adresse, oder die Leitung ist stark gestört. Zum Unterscheiden: nur diesen einen "
-                       "Zähler anschließen und den Test wiederholen; sonst den Leitungstest länger laufen lassen.",
-                       "Either several devices answer at the same address, or the line is heavily disturbed. To tell them apart: connect only this one "
-                       "meter and repeat the test; otherwise run the line test for longer.");
+        end.detail = Fmt(T("Gemessen: Die Bestätigung (E5) kam %d von 3 Mal sauber an, die Daten in keinem von %d Versuchen.\n\n"
+                           "Das passt zu mehreren Geräten unter derselben Adresse oder zu einer stark gestörten Übertragung. Zum Unterscheiden: "
+                           "„Leitung prüfen“ – kommen Zeichen ohne Anfrage, ist die Übertragung gestört. Ist die Leitung ruhig, Bus nach "
+                           "Sekundäradressen durchsuchen (Knopf). %s.",
+                           "Measured: the acknowledge (E5) arrived cleanly %d of 3 times, the data in none of %d attempts.\n\n"
+                           "That fits several devices at the same address or a heavily disturbed transmission. To tell them apart: “Check line” – if "
+                           "characters arrive without a request, the transmission is disturbed. If the line is quiet, scan the bus for secondary "
+                           "addresses (button). %s."),
+                         ackOk, q.tries, scanTells.c_str());
         end.fix = Fix::ScanSecondary;
         end.baud = m.Baud();
     } else {
         end.level = Level::Warn;
         end.result = T("Zähler erreichbar, aber nicht zuverlässig", "Meter reachable, but not reliable");
-        end.detail = T("Ein Teil der Antworten kommt sauber an. Eine Zentrale mit wenig Wiederholungen verliert den Zähler dann zeitweise. "
-                       "Ein längerer Leitungstest und der Baudraten-Vergleich helfen weiter.",
-                       "Some of the replies arrive cleanly. A central unit with few retries then loses the meter at times. A longer line test and "
-                       "the baud rate comparison help further.");
+        end.detail = Fmt(T("Gemessen: %d von %d Antworten kamen sauber an. Eine Zentrale mit wenig Wiederholungen verliert den Zähler dann zeitweise.\n\n",
+                           "Measured: %d of %d replies arrived cleanly. A central unit with few retries then loses the meter at times.\n\n"),
+                         q.ok, q.tries) +
+                     NarrowGarbled(de);
     }
     add(end);
     return Result::Ok;
@@ -863,7 +1148,7 @@ Result AssistNoReplyPrimary(Master& m, const Target& t, int baud, const FindingF
     for (const BaudSeen& s : seen)
         if (s.answered) bauds.push_back(s.baud);
     if (bauds.empty()) {
-        add(Nobody(de));
+        add(Nobody(seen, de));
         return Result::Ok;
     }
     Finding x;
@@ -871,11 +1156,17 @@ Result AssistNoReplyPrimary(Master& m, const Target& t, int baud, const FindingF
     x.check = T("Ergebnis", "Result");
     x.result = Fmt(T("Unter Adresse %u antwortet niemand, am Bus sind aber Geräte (%s)", "nobody answers at address %u, but there are devices on the bus (%s)"),
                    a, BaudList(bauds, de).c_str());
-    x.detail = Fmt(T("Mit keiner Baudrate antwortet ein Gerät unter der Primäradresse %u. Am Bus hängen aber Geräte. Vermutlich hat der Zähler eine andere "
-                     "Primäradresse. Abhilfe: den Bus durchsuchen und die Adresse in der Zentrale oder im Zähler anpassen.",
-                     "No device answers at primary address %u at any baud rate. But there are devices on the bus. The meter probably has a different "
-                     "primary address. Remedy: scan the bus and adjust the address in the central unit or in the meter."),
-                   a);
+    x.detail = Fmt(T("Gemessen: Mit keiner Baudrate antwortet ein Gerät unter der Primäradresse %u; am Bus antworten aber Geräte.\n\n"
+                     "Eingrenzen: Den Bus nach Primäradressen durchsuchen (Knopf; mit „Gefundene Geräte auslesen“ zeigt die Liste zu jeder Adresse die Kennnummer) und "
+                     "den gesuchten Zähler an seiner Kennnummer erkennen – oft ist sie die aufgedruckte Seriennummer. Ist er dabei, hat er eine andere "
+                     "Primäradresse: sie in der Zentrale eintragen oder dem Zähler die Adresse %u geben. Fehlt er, antwortet er gar nicht – dann den Zähler "
+                     "einzeln mit kurzer Leitung direkt am Pegelwandler prüfen.",
+                     "Measured: no device answers at primary address %u at any baud rate; but devices do answer on the bus.\n\n"
+                     "Narrowing down: scan the bus for primary addresses (button; with “Read found devices” the list shows the ID for every address) and recognise "
+                     "the meter by its ID – often it is the printed serial number. If it is there, it has a different primary address: enter that one in "
+                     "the central unit or give the meter address %u. If it is missing, it does not answer at all – then check the meter on its own with "
+                     "a short line directly at the level converter."),
+                   a, a);
     x.fix = Fix::ScanPrimary;
     x.baud = bauds[0];
     add(x);
@@ -954,7 +1245,7 @@ Result AssistNoReplySecondary(Master& m, const Target& t, int baud, const Findin
     for (const BaudSeen& s : seen)
         if (s.answered) bauds.push_back(s.baud);
     if (bauds.empty()) {
-        add(Nobody(de));
+        add(Nobody(seen, de));
         return Result::Ok;
     }
     Finding x;
@@ -962,10 +1253,16 @@ Result AssistNoReplySecondary(Master& m, const Target& t, int baud, const Findin
     x.check = T("Ergebnis", "Result");
     x.result = Fmt(T("Kein Gerät mit Kennnummer %s, am Bus sind aber Geräte (%s)", "no device with ID %s, but there are devices on the bus (%s)"),
                    mbus::BcdId(t.sec.id).c_str(), BaudList(bauds, de).c_str());
-    x.detail = T("Vielleicht stimmt die Kennnummer nicht: Die Sekundäradresse ist nicht immer die aufgedruckte Seriennummer, und manche Zähler wurden "
-                 "umprogrammiert. Abhilfe: den Bus nach Sekundäradressen durchsuchen und die gefundene Adresse in der Zentrale eintragen.",
-                 "Perhaps the ID is wrong: the secondary address is not always the printed serial number, and some meters have been reprogrammed. "
-                 "Remedy: scan the bus for secondary addresses and enter the address found in the central unit.");
+    x.detail = Fmt(T("Gemessen: Mit keiner Baudrate meldet sich ein Gerät mit der Kennnummer %s; am Bus antworten aber Geräte.\n\n"
+                     "Eingrenzen: Den Bus nach Sekundäradressen durchsuchen (Knopf) und die gefundenen Zähler zuordnen – Hersteller und Medium helfen dabei; "
+                     "die Sekundäradresse ist nicht immer die aufgedruckte Seriennummer. Steht der Zähler mit einer anderen Kennnummer in der Liste, diese "
+                     "in der Zentrale eintragen. Fehlt er, antwortet er gar nicht – dann den Zähler einzeln mit kurzer Leitung direkt am Pegelwandler prüfen.",
+                     "Measured: no device with ID %s reports at any baud rate; but devices do answer on the bus.\n\n"
+                     "Narrowing down: scan the bus for secondary addresses (button) and assign the meters found – manufacturer and medium help; the "
+                     "secondary address is not always the printed serial number. If the meter is in the list with a different ID, enter that one in the "
+                     "central unit. If it is missing, it does not answer at all – then check the meter on its own with a short line directly at the "
+                     "level converter."),
+                   mbus::BcdId(t.sec.id).c_str());
     x.fix = Fix::ScanSecondary;
     x.baud = bauds[0];
     add(x);
@@ -984,13 +1281,19 @@ Result Assistant(Master& m, const Target& t, int baud, const FindingFn& add, con
     Result r = LineTest(m, 2000, ls, nullptr);
     if (r != Result::Ok) return r;
     add(LineFinding(ls, de));
-    if (Judge(ls) == LineVerdict::Short) {
+    if (Judge(ls) == LineVerdict::Low) {
         Finding x;
         x.level = Level::Error;
         x.check = T("Ergebnis", "Result");
-        x.result = T("Erst den Kurzschluss oder die Überlast beheben", "Fix the short circuit or overload first");
-        x.detail = T("Solange die Leitung dauernd auf 0 steht, kann kein Zähler antworten. Weitere Prüfungen sind erst danach sinnvoll.",
-                     "As long as the line is permanently at 0, no meter can answer. Further checks only make sense afterwards.");
+        x.result = T("Prüfung beendet – erst den Pegel 0 klären", "check stopped – clear up the level 0 first");
+        x.detail = T("Solange die Empfangsleitung auf Pegel 0 steht, kann keine Antwort ankommen; weitere Abfragen würden nichts zeigen.\n\n"
+                     "Nächster Schritt: Den Bus an den Klemmen des Pegelwandlers abklemmen und „Leitung prüfen“ wiederholen. Bleibt der Pegel 0 ohne "
+                     "Bus, liegt es nicht an Leitung oder Zählern, sondern am Pegelwandler oder an seinem Anschluss am PC. Die weiteren Schritte "
+                     "stehen in der Zeile „Leitung“.",
+                     "As long as the receive line is at level 0, no reply can arrive; further requests would show nothing.\n\n"
+                     "Next step: disconnect the bus at the terminals of the level converter and repeat “Check line”. If the level 0 stays without the "
+                     "bus, the cause is not the line or the meters but the level converter or its connection to the PC. The further steps are in the "
+                     "row “Line”.");
         add(x);
         return Result::Ok;
     }
@@ -1010,6 +1313,19 @@ Result Assistant(Master& m, const Target& t, int baud, const FindingFn& add, con
     if (Stop(rr)) return rr;
     const mbus::ExchangeInfo info = m.Last();
     if (rr == Result::Ok) return AssistFound(m, t, baud, f, info, add, progress);
+    if (info.fault == Fault::Low) {
+        Finding x;
+        x.level = Level::Error;
+        x.check = Fmt(T("Abfrage wie die Zentrale: Adresse %s mit %d Baud", "Request like the central unit: address %s at %d baud"), t.Text().c_str(), baud);
+        x.result = T("Pegel 0 statt Antwort – Prüfung beendet", "level 0 instead of a reply – check stopped");
+        x.detail = std::wstring(T("Gemessen: Auf die Anfrage kamen statt einer Antwort nur Nullbytes – die Empfangsleitung stand auf Pegel 0. Solange sie "
+                                  "auf 0 steht, kann keine Antwort ankommen; weitere Abfragen würden nichts zeigen.\n\n",
+                                  "Measured: only zero bytes arrived instead of a reply to the request – the receive line was at level 0. As long as it "
+                                  "is at 0, no reply can arrive; further requests would show nothing.\n\n")) +
+                   NarrowLow(de, false);
+        add(x);
+        return Result::Ok;
+    }
     Finding first;
     first.level = rr == Result::NoReply ? Level::Error : Level::Warn;
     first.check = Fmt(T("Abfrage wie die Zentrale: Adresse %s mit %d Baud", "Request like the central unit: address %s at %d baud"), t.Text().c_str(), baud);
@@ -1032,7 +1348,8 @@ std::wstring MeasureHints(bool de)
              "• Ruhestrom des Strangs: Jeder Zähler belastet den Bus meist mit einer Standardlast (1,5 mA). Die Summe mit der Belastbarkeit des "
              "Pegelwandlers vergleichen (Datenblatt der Zentrale oder des Micro-Master)\n"
              "• Leitung: Länge und Querschnitt. Je länger die Leitung und je mehr Zähler, desto niedriger sollte die Baudrate sein\n"
-             "• Kurzschluss: Bus abklemmen und zwischen den Adern messen\n"
+             "• Widerstand zwischen den Adern bei abgeklemmter Leitung (Zähler und Pegelwandler ab): Ein niedriger Wert bedeutet eine Verbindung "
+             "zwischen den Adern\n"
              "• Polung: beim M-Bus egal – vertauschte Adern sind kein Fehler\n"
              "• Eine zweite Zentrale (Master) darf beim Test mit dem Micro-Master nicht angeschlossen sein",
              "What no software can measure – check with a meter:\n"
@@ -1041,7 +1358,8 @@ std::wstring MeasureHints(bool de)
              "• Quiescent current of the branch: each meter usually loads the bus with one unit load (1.5 mA). Compare the total with the capacity of "
              "the level converter (data sheet of the central unit or the Micro-Master)\n"
              "• Line: length and cross-section. The longer the line and the more meters, the lower the baud rate should be\n"
-             "• Short circuit: disconnect the bus and measure between the wires\n"
+             "• Resistance between the wires with the line disconnected (meters and level converter off): a low value means a connection between "
+             "the wires\n"
              "• Polarity: does not matter on the M-Bus – swapped wires are not a fault\n"
              "• A second central unit (master) must not be connected while testing with the Micro-Master");
 }

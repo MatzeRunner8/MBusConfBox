@@ -5,7 +5,7 @@ Small portable Windows tool to **read and configure M-Bus meters** (EN 13757-2/-
 **Download:** portable version under [Releases](https://github.com/MatzeRunner8/MBusConfBox/releases).
 Deutsch: [README.de.md](README.de.md)
 
-Version 1.5.0 (build 8)
+Version 1.5.1 (build 9)
 
 ## Features
 
@@ -21,9 +21,9 @@ Version 1.5.0 (build 8)
 - **Own telegram** – send any telegram; replies are decoded.
 - **Network gateways** – level converters with a network port (M-Bus gateways, serial device servers) are entered once and then appear in the port list like a COM port: transparent TCP or RFC 2217, with a connection test. See below.
 - **Adapters and drivers** – all COM ports and USB serial adapters (CP210x, FTDI, CH340, PL2303 …) with their driver state and power saving; install missing drivers via Windows Update, turn off the adapter’s power saving permanently.
-- **Troubleshooting** – when the central unit does not find a meter or the line is disturbed: an assistant that looks for the cause step by step, a line test, a connection test with reply times and a check of the baud rates on the bus. Results come with an explanation and a remedy button, and can be saved as a report (see below).
+- **Troubleshooting** – when the central unit does not find a meter or the line is disturbed: an assistant that narrows down the cause step by step, a line test, a connection test with reply times and a check of the baud rates on the bus. Results state what was measured and do not speculate: where the measurement is not enough, they name the test that decides. Where the remedy is clear, there is a remedy button. Results can be saved as a report (see below).
 - **Log** of all sent and received bytes with timestamps.
-- **Simulator** (port “SIM”) to try it without a meter, with switchable faults (interference, short circuit, long line, slow meter, wrong baud rate, loose contact, single meter). It also contains two Relay pulse adapters (PadPuls M2 at addresses 11/12, PadPuls M1 at 13) and, on the page “Radio meters”, five radio meters, three of them encrypted (the key is filled in when you select the meter).
+- **Simulator** (port “SIM”) to try it without a meter, with switchable faults (interference, short circuit, long line, slow meter, wrong baud rate, loose contact, single meter, another central unit asking on the bus). It also contains two Relay pulse adapters (PadPuls M2 at addresses 11/12, PadPuls M1 at 13) and, on the page “Radio meters”, five radio meters, three of them encrypted (the key is filled in when you select the meter).
 - ZVEI optical probe (0x55 wake-up), inductive head (RTS off), retries and extra wait time.
 - German/English, light/dark.
 
@@ -70,9 +70,9 @@ Encrypted meters need the AES key of the meter (32 hex digits, from the supplier
 
 The page **Troubleshooting** asks via the port, baud rate and address above – the way the central unit asks. For clear results, disconnect the central unit and connect the level converter as close to the meter as possible.
 
-- **Meter is not found …** – listens to the line for 2 s, then asks exactly like the central unit. If the meter does not answer, it keeps looking: the address at the other baud rates, the test address 254 (reveals the real primary address of a single meter), the secondary address without manufacturer/version/medium, and who answers on the bus at all. It recognises among others: wrong baud rate, wrong primary address, the same address used twice (new meters often all have address 0), wrong manufacturer or medium in the secondary address, meters that answer too slowly, and data spread over several telegrams. If the meter answers fine, it says so – then the cause is on the side of the central unit or the line to it.
-- **Check line** – listens without sending, from 5 s to 8 hours. Silence is good; characters without a request mean interference (pumps, frequency converters, loose contact, a second master); a permanent 0 level means a short circuit or overload. Every burst is logged with its time.
-- **Test connection** – 10 to 200 requests without retries: success rate, kinds of errors (no reply, parity/framing errors, checksum, several devices answering) and reply time min/avg/max against the limit of the standard. Optionally compares 300, 2400 and 9600 baud – the meter is switched temporarily and switched back afterwards.
+- **Meter is not found …** – listens to the line for 2 s, then asks exactly like the central unit. If the meter does not answer, it keeps looking: the address at the other baud rates, the test address 254 (reveals the real primary address of a single meter), the secondary address without manufacturer/version/medium, and who answers on the bus at all. It recognises among others: wrong baud rate, wrong primary address, the same address used twice (new meters often all have address 0), wrong manufacturer or medium in the secondary address, meters that answer too slowly, and data spread over several telegrams. If the meter answers fine, it says so – then the cause is on the side of the central unit or the line to it, and it names the steps that tell the two apart.
+- **Check line** – listens without sending, from 5 s to 8 hours. Silence is good. If characters arrive without a request, the test tells complete telegrams of another master, interference and level 0 (share of the time, longest stretch) apart. It states what was measured and the steps that narrow down the cause – whether a level 0 comes from the bus or from the level converter is shown, for example, by the test without the bus. Every burst is logged with its time.
+- **Test connection** – 10 to 200 requests without retries: success rate, kinds of errors (no reply, parity/framing errors, checksum, extra characters or a second telegram after the reply, level 0 instead of a reply) and reply time min/avg/max against the limit of the standard. Optionally compares 300, 2400 and 9600 baud – the meter is switched temporarily and switched back afterwards.
 - **Baud rates on the bus** – asks at every baud rate who answers; shows meters with different baud rates on one bus.
 - **Remedy** – depending on the result: switch the meter's baud rate, assign the primary address, take over the correct secondary address, or start the matching bus scan. Anything that changes a meter asks first.
 - **Save report …** – all results with explanations, settings, adapter and log as a text file, e.g. for the installer.
@@ -87,7 +87,7 @@ Runs on Windows 7 SP1, 8.1, 10 and 11 (64-bit); dark mode needs Windows 10 versi
 
 Own development (clean room). Procedure and timing (reply timeout, retries, FCB, optical wake-up), the Relay manufacturer commands and the PadPuls settings were derived from an analysis of the program MBConf; no third-party code was copied. Wireless M-Bus follows EN 13757-4/-7 and the OMS specification; some sample radio telegrams in the simulator come from the test data of the open-source project wmbusmeters.
 
-**Not tested with real meters** – so far it has only been checked against the built-in simulators (169 automatic checks). This also applies to network gateways, Relay pulse adapters and radio sticks: none of them has been tried with real hardware yet. Read first and compare before writing to important meters.
+**Not tested with real meters** – so far it has only been checked against the built-in simulators (179 automatic checks). This also applies to network gateways, Relay pulse adapters and radio sticks: none of them has been tried with real hardware yet. Read first and compare before writing to important meters.
 
 ## Build
 

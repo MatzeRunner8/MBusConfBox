@@ -23,8 +23,9 @@ enum class Fault {
     Checksum,       // Pruefsumme falsch
     Garbled,        // kein Startzeichen, Kopf oder Stoppzeichen falsch
     Incomplete,     // Antwort brach ab
-    Extra,          // weitere Zeichen nach dem Telegramm (mehrere Antworten)
+    Extra,          // weitere Zeichen nach dem Telegramm (zweites Geraet oder Stoerung; Beweis: ExchangeInfo::second)
     Unexpected,     // gueltiges, aber unerwartetes Telegramm
+    Low,            // statt einer Antwort nur Nullbytes: die Empfangsleitung stand auf Pegel 0
 };
 const wchar_t* FaultText(Fault f, bool de);
 
@@ -32,6 +33,7 @@ struct ExchangeInfo {
     Fault fault = Fault::None;
     double replyMs = -1;      // Antwortzeit des Zaehlers (ohne die eigene Sendedauer), -1 = keine Antwort
     DWORD uart = 0;           // CE_*-Fehlerflags der Schnittstelle
+    bool second = false;      // nach der Antwort kam ein zweites vollstaendiges Telegramm (zweites Geraet)
 };
 
 // Antwortquote und Antwortzeit aller Versuche seit ResetCounters (Wiederholungen zaehlen einzeln)
@@ -112,6 +114,7 @@ public:
 private:
     Result Exchange(const Bytes& tx, bool expectReply, Frame& rx, int retries, const wchar_t* what);
     Result ReceiveOnce(const Bytes& tx, Frame& rx);
+    Result Low(const Bytes& buf, DWORD fl);                  // statt einer Antwort nur Nullbytes: protokollieren, Fault::Low
     Result SendAck(uint8_t a, uint8_t ci, const Bytes& data, int retries);
     bool Wakeup(std::wstring& err);
     void Unexpected();                // gueltige Antwort, aber nicht die erwartete: als Fehler zaehlen
