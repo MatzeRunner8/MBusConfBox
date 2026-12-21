@@ -5,7 +5,7 @@ Kleines, portables Windows-Programm zum **Auslesen und Einstellen von M-Bus-Zäh
 **Download:** portable Fassung unter [Releases](https://github.com/MatzeRunner8/MBusConfBox/releases).
 English: [README.md](README.md)
 
-Version 1.5.1 (Build 9)
+Version 1.6.1 (Build 22)
 
 ## Was es kann
 

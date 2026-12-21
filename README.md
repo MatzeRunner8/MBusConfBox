@@ -5,7 +5,7 @@ Small portable Windows tool to **read and configure M-Bus meters** (EN 13757-2/-
 **Download:** portable version under [Releases](https://github.com/MatzeRunner8/MBusConfBox/releases).
 Deutsch: [README.de.md](README.de.md)
 
-Version 1.5.1 (build 9)
+Version 1.6.1 (build 22)
 
 ## Features
 

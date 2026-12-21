@@ -1160,7 +1160,7 @@ int wmain(int argc, wchar_t** argv)
         for (const auto& d : list) {
             const wchar_t* pw = d.power == drivers::Adapter::Power::On ? L"an" : d.power == drivers::Adapter::Power::Off ? L"aus" : L"-";
             wprintf(L"%-6s %-40s %-22s %-10s Problem %lu  Treiber %s %s  Energiesparen %s\n", d.port.empty() ? L"-" : d.port.c_str(), d.name.c_str(),
-                    d.chip ? d.chip->name : L"?", d.UsbId().c_str(), d.hasProblem ? d.problem : 0, d.driverProvider.c_str(), d.driverVersion.c_str(), pw);
+                    d.chip ? d.chip->name : L"?", d.UsbId().c_str(), (unsigned long)(d.hasProblem ? d.problem : 0), d.driverProvider.c_str(), d.driverVersion.c_str(), pw);
             wprintf(L"         %s\n", d.instanceId.c_str());
             for (const auto& h : d.hardwareIds) wprintf(L"         %s\n", h.c_str());
             if (search && d.IsUsb()) {

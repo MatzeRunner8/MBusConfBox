@@ -2631,11 +2631,21 @@ std::vector<std::wstring> HistoryHeaders(bool allRec)
     return { MetersHeader(L';', allRec, g_de), MetersHeader(L';', allRec, !g_de) };
 }
 
+// Was eine faellige Ablesung des Dauerbetriebs gerade aufhaelt (nullptr = nichts)
+const wchar_t* CycleWaitReason()
+{
+    if (g_thread) return TR("der laufende Auftrag", "the current job");
+    if (g_gwTesting) return TR("die Gateway-Prüfung", "the gateway test");
+    if (DriverInstallRunning()) return TR("die Treiberinstallation", "the driver installation");
+    return nullptr;
+}
+
 void UpdateCycleUi()
 {
     if (!u.mtCycStart) return;
     SetWindowTextW(u.mtCycStart, g_cyc.on ? TR("Zyklisch beenden", "Stop cyclic reading") : TR("Zyklisch auslesen", "Read cyclically"));
-    EnableWindow(u.mtCycStart, TRUE);
+    // nach "Zyklisch beenden" erst wieder starten, wenn die letzte Ablesung eingetragen ist (StartCycle setzt g_cyc zurueck)
+    EnableWindow(u.mtCycStart, g_cyc.on || !g_cyc.running);
     EnableWindow(u.mtCycMin, !g_cyc.on);
     EnableWindow(u.mtCycSel, !g_cyc.on);
     EnableWindow(u.mtHist, !g_cyc.on);
@@ -2643,11 +2653,21 @@ void UpdateCycleUi()
     EnableWindow(u.mtAllRec, !g_cyc.on);            // das Format der Verlaufsdatei bleibt waehrend des Dauerbetriebs gleich
     std::wstring s;
     if (g_cyc.on) {
-        s = g_cyc.running ? std::wstring(TR("Liest gerade …", "Reading …"))
-                          : Fmt(TR("Nächste Ablesung %s", "Next reading %s"), meters::SlotText(g_cyc.next, g_de).c_str());
+        if (g_cyc.running)
+            s = TR("Liest gerade …", "Reading …");
+        else if (g_cyc.next > meters::LocalNow())
+            s = Fmt(TR("Nächste Ablesung %s", "Next reading %s"), meters::SlotText(g_cyc.next, g_de).c_str());
+        else if (const wchar_t* why = CycleWaitReason())   // faellig, aber etwas anderes laeuft noch (next 0 = erste Ablesung)
+            s = Fmt(g_cyc.next ? TR("Nächste Ablesung, sobald %s fertig ist", "Next reading as soon as %s has finished")
+                               : TR("Erste Ablesung, sobald %s fertig ist", "First reading as soon as %s has finished"),
+                    why);
+        else
+            s = TR("Ablesung startet …", "Reading starts …");
         s += L" · " + Readings(g_cyc.runs) + L", " + Rows(g_cyc.rows);
         if (g_cyc.pendingRows)
             s += Fmt(TR(" · %s warten, die Datei ist gesperrt", " · %s waiting, the file is locked"), Rows(g_cyc.pendingRows).c_str());
+    } else if (g_cyc.running) {
+        s = TR("Beendet – die letzte Ablesung wird noch eingetragen …", "Stopped – the last reading is still being added …");
     } else if (g_cyc.runs) {
         s = TR("Beendet – ", "Stopped – ") + Readings(g_cyc.runs) + L", " + Rows(g_cyc.rows);
         if (g_cyc.pendingRows) s += Fmt(TR(" · %s warten", " · %s waiting"), Rows(g_cyc.pendingRows).c_str());
@@ -2779,7 +2799,7 @@ void CycleTick()
     const uint64_t now = meters::LocalNow();
     static uint64_t retryAt = 0;
     if (!g_cyc.pending.empty() && !g_cyc.running && now >= retryAt && !WriteHistoryPending()) retryAt = now + 30 * kSecond;
-    if (!g_cyc.running && !g_thread && !DriverInstallRunning() && now >= g_cyc.next) {
+    if (!g_cyc.running && !CycleWaitReason() && now >= g_cyc.next) {   // laeuft noch etwas anderes, beim naechsten Takt wieder versuchen
         std::vector<int> idx;
         if (g_cyc.keys.empty()) {
             for (int i = 0; i < (int)g_meters.size(); ++i) idx.push_back(i);
@@ -2810,6 +2830,12 @@ void CycleTick()
 void StartCycle()
 {
     if (g_cyc.on) return;
+    if (g_cyc.running) {                             // nach "Zyklisch beenden": CycleFinished traegt die Zeilen noch in den alten Verlauf ein
+        MsgBox(TR("Die letzte Ablesung des Dauerbetriebs wird noch eingetragen – bitte einen Moment warten.",
+                  "The last cyclic reading is still being added to the history file – please wait a moment."),
+               MB_OK | MB_ICONINFORMATION);
+        return;
+    }
     if (g_meters.empty()) {
         MsgBox(TR("Die Zählerliste ist leer.", "The meter list is empty."), MB_OK | MB_ICONINFORMATION);
         return;
