@@ -40,6 +40,22 @@ int DataLen(uint8_t dif, const uint8_t* p, size_t avail)
     return -1;
 }
 
+// Ab b[i]: VIF mit Klartext (Laenge und Zeichen direkt nach 7C/FC) und VIFE. false = Telegramm vorher zu Ende
+bool SkipVib(const Bytes& b, size_t& i)
+{
+    if (i >= b.size()) return false;
+    uint8_t v = b[i++];
+    if ((v & 0x7F) == 0x7C) {
+        if (i >= b.size() || b.size() - i - 1 < b[i]) return false;
+        i += 1u + b[i];
+    }
+    while (v & 0x80) {
+        if (i >= b.size()) return false;
+        v = b[i++];
+    }
+    return true;
+}
+
 // DIF/DIFE/VIF/VIFE aller Datensaetze (ohne Fuellbytes und Herstellerdaten) = Format fuer Kompakttelegramme
 bool Layout(const Bytes& app, Bytes& list)
 {
@@ -58,12 +74,7 @@ bool Layout(const Bytes& app, Bytes& list)
             if (i >= n) return false;
             d = app[i++];
         }
-        if (i >= n) return false;
-        uint8_t v = app[i++];
-        while (v & 0x80) {
-            if (i >= n) return false;
-            v = app[i++];
-        }
+        if (!SkipVib(app, i)) return false;
         list.insert(list.end(), app.begin() + (ptrdiff_t)s, app.begin() + (ptrdiff_t)i);
         int len = DataLen(dif, i < n ? &app[i] : nullptr, n - i);
         if (len < 0 || i + (size_t)len > n) return false;
@@ -84,12 +95,7 @@ bool Expand(const Bytes& list, const uint8_t* val, size_t nval, Bytes& app)
             if (i >= list.size()) return false;
             d = list[i++];
         }
-        if (i >= list.size()) return false;
-        uint8_t v = list[i++];
-        while (v & 0x80) {
-            if (i >= list.size()) return false;
-            v = list[i++];
-        }
+        if (!SkipVib(list, i)) return false;
         app.insert(app.end(), list.begin() + (ptrdiff_t)s, list.begin() + (ptrdiff_t)i);
         int len = DataLen(dif, vi < nval ? val + vi : nullptr, nval - vi);
         if (len < 0 || vi + (size_t)len > nval) return false;
@@ -136,8 +142,9 @@ bool StripCrc(Bytes& f, Crc& kind)
             return true;
         }
     }
-    // Format B: L zaehlt mit Pruefsummen; Block 1+2 (hoechstens 126 Byte) + CRC, dann ggf. Block 3 + CRC
-    if (f.size() == L + 1 && L >= 12) {
+    // Format B: L zaehlt mit Pruefsummen; Block 1+2 (hoechstens 126 Byte) + CRC, dann ggf. Block 3 (ab 1 Byte) + CRC.
+    // Mit 129 oder 130 Byte bliebe fuer Block 3 kein Datenbyte: das kann kein Format B sein.
+    if (f.size() == L + 1 && L >= 12 && f.size() != 129 && f.size() != 130) {
         Bytes out;
         bool ok;
         if (L + 1 <= 128) {

@@ -224,6 +224,8 @@ public:
         parity_ = Parity::Even;
         sentBaud_ = 0;
         sentDtr_ = sentRts_ = -1;
+        silent_ = false;
+        note_.clear();
         if (a_.rfc2217 && !Negotiate(err)) {
             Close();
             return false;
@@ -255,23 +257,52 @@ public:
 
     bool Configure(int baud, Parity p, std::wstring& err) override
     {
-        baud_ = baud;
-        parity_ = p;
-        if (!a_.rfc2217 || s_ == INVALID_SOCKET) return true;  // transparent: stellt das Gateway selbst
+        if (!a_.rfc2217 || s_ == INVALID_SOCKET) {             // transparent: stellt das Gateway selbst
+            baud_ = baud;
+            parity_ = p;
+            return true;
+        }
         if (baud == sentBaud_ && p == sentParity_) return true;
         std::vector<uint8_t> out;
         PutSub(out, CP_SET_BAUDRATE, Be32((uint32_t)baud));
         PutSub(out, CP_SET_DATASIZE, { 8 });
         PutSub(out, CP_SET_PARITY, { (uint8_t)(p == Parity::Even ? 3 : 1) });
         PutSub(out, CP_SET_STOPSIZE, { 1 });
-        if (!SendRaw(out)) {
+        ackBaud_ = 0;
+        ackParity_ = -1;
+        sentBaud_ = 0;                                         // gilt erst mit der Bestaetigung
+        // Das Gateway antwortet mit den Werten, die jetzt wirklich gelten. Bleibt das einmal aus, nicht jedes Mal so lange warten.
+        const bool sent = SendRaw(out), acked = sent && WaitAck(silent_ ? 200 : 1500);
+        if (!sent || closed_) {
+            closed_ = true;
             err = Where() + TR(L": Verbindung unterbrochen", L": connection lost");
             return false;
         }
+        const std::wstring want = std::to_wstring(baud);
+        if (acked && (ackBaud_ > (uint32_t)baud + (uint32_t)baud / 30 || ackBaud_ + (uint32_t)baud / 30 < (uint32_t)baud)) {
+            const std::wstring is = std::to_wstring(ackBaud_);
+            baud_ = (int)std::min<uint32_t>(ackBaud_, 1000000);        // so steht das Gateway jetzt
+            err = Where() + (g_netDe ? L": Das Gateway meldet " + is + L" Baud, verlangt waren " + want + L" Baud. Ob es " + want +
+                                           L" Baud kann, steht in seinem Datenblatt."
+                                     : L": The gateway reports " + is + L" baud, " + want + L" baud were requested. Whether it supports " + want +
+                                           L" baud is in its data sheet.");
+            return false;
+        }
+        const uint8_t wantParity = p == Parity::Even ? 3 : 1;
+        if (!acked && !silent_)
+            note_ = Where() + (g_netDe ? L": Das Gateway hat die Umstellung auf " + want + L" Baud nicht bestätigt. Ob sie gilt, zeigt erst die Antwort eines Zählers."
+                                       : L": The gateway has not confirmed the change to " + want + L" baud. Only a reply from a meter shows whether it applies.");
+        else if (acked && ackParity_ >= 0 && ackParity_ != wantParity)
+            note_ = Where() + (g_netDe ? L": Das Gateway meldet eine andere Parität (" + ParityName(ackParity_) + L") als verlangt (" + ParityName(wantParity) + L")."
+                                       : L": The gateway reports a different parity (" + ParityName(ackParity_) + L") than requested (" + ParityName(wantParity) + L").");
+        silent_ = !acked;
+        baud_ = baud;
+        parity_ = p;
         sentBaud_ = baud;
         sentParity_ = p;
         return true;
     }
+    std::wstring TakeNote() override { return std::exchange(note_, std::wstring()); }
 
     bool Write(const uint8_t* p, size_t n, std::wstring& err) override
     {
@@ -337,16 +368,23 @@ public:
 
     // fuer TestNetwork
     DWORD ConnectMs() const { return connectMs_; }
-    uint32_t AckBaud() const { return ackBaud_; }
+    uint32_t AckBaud() const { return ackBaud_; }             // zuletzt bestaetigte Baudrate, 0 = keine Bestaetigung
+
+private:
+    // Bestaetigung der Baudrate abwarten; die der Paritaet folgt unmittelbar darauf
     bool WaitAck(DWORD ms)
     {
         const DWORD start = GetTickCount();
-        while (!ackBaud_ && !closed_ && GetTickCount() - start < ms)
-            if (!Pump(std::max<DWORD>(1, ms - (GetTickCount() - start)))) break;
+        for (DWORD el = 0; (!ackBaud_ || ackParity_ < 0) && !closed_ && el < ms; el = GetTickCount() - start)
+            if (!Pump(ackBaud_ ? std::min<DWORD>(ms - el, 50) : ms - el) || (ackBaud_ && GetTickCount() - start > 300 && ackParity_ < 0)) break;
         return ackBaud_ != 0;
     }
-
-private:
+    static std::wstring ParityName(int v)
+    {
+        static const wchar_t* de[] = { L"keine", L"ungerade", L"gerade", L"Mark", L"Space" };
+        static const wchar_t* en[] = { L"none", L"odd", L"even", L"mark", L"space" };
+        return v >= 1 && v <= 5 ? (g_netDe ? de : en)[v - 1] : std::to_wstring(v);
+    }
     static const wchar_t* TR(const wchar_t* d, const wchar_t* e) { return g_netDe ? d : e; }
     std::wstring Where() const { return a_.host + L":" + std::to_wstring(a_.port); }
 
@@ -398,6 +436,7 @@ private:
         const uint8_t code = sb[1];
         if (code == CP_SERVER + CP_SET_BAUDRATE && sb.size() >= 6)
             ackBaud_ = (uint32_t)sb[2] << 24 | (uint32_t)sb[3] << 16 | (uint32_t)sb[4] << 8 | sb[5];
+        if (code == CP_SERVER + CP_SET_PARITY && sb.size() >= 3) ackParity_ = sb[2];
         if (code == CP_SERVER + CP_NOTIFY_LINESTATE && sb.size() >= 3) {
             const uint8_t ls = sb[2];
             if (ls & 0x02) flags_ |= CE_OVERRUN;
@@ -411,6 +450,7 @@ private:
     {
         comport_ = refused_ = false;
         ackBaud_ = 0;
+        ackParity_ = -1;
         if (!SendRaw({ IAC, WILL, OPT_COMPORT, IAC, WILL, OPT_BINARY, IAC, DO, OPT_BINARY, IAC, WILL, OPT_SGA, IAC, DO, OPT_SGA })) {
             err = Where() + L": " + SockError(WSAGetLastError());
             return false;
@@ -432,13 +472,15 @@ private:
 
     NetAddress a_;
     SOCKET s_ = INVALID_SOCKET;
-    bool closed_ = true, comport_ = false, refused_ = false;
+    bool closed_ = true, comport_ = false, refused_ = false, silent_ = false;    // silent_: bestaetigt Einstellungen nicht
     std::vector<uint8_t> rx_;
     TelnetDecoder dec_;
     DWORD flags_ = 0, connectMs_ = 0;
     int baud_ = 2400, sentBaud_ = 0, sentDtr_ = -1, sentRts_ = -1;
     Parity parity_ = Parity::Even, sentParity_ = Parity::Even;
     uint32_t ackBaud_ = 0;
+    int ackParity_ = -1;
+    std::wstring note_;
 };
 
 } // namespace
@@ -495,38 +537,38 @@ std::unique_ptr<Port> Create(const std::wstring& name)
     return CreateSerial(name);
 }
 
-bool TestNetwork(const std::wstring& name, int baud, std::wstring& text, bool de)
+NetTest TestNetwork(const std::wstring& name, int baud, std::wstring& text, bool de)
 {
     NetAddress a;
     if (!ParseNetworkName(name, a)) {
         text = de ? L"Keine gültige Gateway-Adresse." : L"Not a valid gateway address.";
-        return false;
+        return NetTest::Failed;
     }
     Net n(a);
     std::wstring err;
     if (!n.Open(baud, err)) {
         text = err;
-        return false;
+        return NetTest::Failed;
     }
-    wchar_t b[512];
-    if (a.rfc2217) {
-        bool ack = n.WaitAck(1500);
-        if (de)
-            swprintf_s(b, L"Verbindung steht (Aufbau %lu ms). RFC 2217 ausgehandelt; %s", n.ConnectMs(),
-                       ack ? (L"das Gateway bestätigt " + std::to_wstring(n.AckBaud()) + L" Baud.").c_str()
-                           : L"eine Bestätigung der Baudrate kam nicht.");
-        else
-            swprintf_s(b, L"Connected (set up in %lu ms). RFC 2217 negotiated; %s", n.ConnectMs(),
-                       ack ? (L"the gateway confirms " + std::to_wstring(n.AckBaud()) + L" baud.").c_str()
-                           : L"no confirmation of the baud rate arrived.");
+    const std::wstring ms = std::to_wstring(n.ConnectMs()), b = std::to_wstring(baud);
+    NetTest r = NetTest::Ok;
+    if (!a.rfc2217) {
+        text = de ? L"Verbindung steht (Aufbau " + ms + L" ms). Transparent: Baudrate und Parität (8E1) stellt man im Gateway ein."
+                  : L"Connected (set up in " + ms + L" ms). Transparent: baud rate and parity (8E1) are set in the gateway.";
+    } else if (n.AckBaud()) {
+        const std::wstring is = std::to_wstring(n.AckBaud());
+        text = de ? L"Verbindung steht (Aufbau " + ms + L" ms). RFC 2217 ausgehandelt; das Gateway bestätigt " + is + L" Baud."
+                  : L"Connected (set up in " + ms + L" ms). RFC 2217 negotiated; the gateway confirms " + is + L" baud.";
     } else {
-        swprintf_s(b, de ? L"Verbindung steht (Aufbau %lu ms). Transparent: Baudrate und Parität (8E1) stellt man im Gateway ein."
-                         : L"Connected (set up in %lu ms). Transparent: baud rate and parity (8E1) are set in the gateway.",
-                   n.ConnectMs());
+        r = NetTest::Unconfirmed;
+        text = de ? L"Baudrate nicht bestätigt. Die Verbindung steht (Aufbau " + ms + L" ms) und RFC 2217 ist ausgehandelt, auf die Umstellung auf " + b +
+                        L" Baud kam aber keine Bestätigung. Ob sie gilt, zeigt das Auslesen eines Zählers mit bekannter Baudrate."
+                  : L"Baud rate not confirmed. The connection is up (set up in " + ms + L" ms) and RFC 2217 is negotiated, but the change to " + b +
+                        L" baud was not confirmed. Reading a meter with a known baud rate shows whether it applies.";
     }
-    text = b;
+    if (const std::wstring note = n.TakeNote(); !note.empty() && r == NetTest::Ok) text += L"\n" + note;
     n.Close();
-    return true;
+    return r;
 }
 
 // ------------------------------------------------------------------ Gegenstelle (Gateway nachbilden)
@@ -615,7 +657,7 @@ void Bridge::Serve(uintptr_t sock)
             case CP_SET_BAUDRATE:
                 if (val.size() >= 4) {
                     uint32_t v = (uint32_t)val[0] << 24 | (uint32_t)val[1] << 16 | (uint32_t)val[2] << 8 | val[3];
-                    if (v) baud = (int)v;
+                    if (v) baud = onlyBaud_ ? (int)onlyBaud_ : (int)v;
                     dev->Configure(baud, parity, e);
                     val = Be32((uint32_t)baud);
                 }
@@ -636,7 +678,7 @@ void Bridge::Serve(uintptr_t sock)
             default:
                 break;
             }
-            PutSub(replies, (uint8_t)(CP_SERVER + sb[1]), val);
+            if (!noAck_) PutSub(replies, (uint8_t)(CP_SERVER + sb[1]), val);
         };
     }
     uint8_t buf[2048];

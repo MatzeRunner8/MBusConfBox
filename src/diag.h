@@ -14,11 +14,12 @@ enum class Level { Info, Ok, Warn, Error };
 enum class Fix {
     None,
     MeterBaud,      // Zaehler target (antwortet mit from Baud) auf baud umstellen
-    PrimaryAddr,    // Zaehler an Primaeradresse from (antwortet mit baud) bekommt die Primaeradresse value
+    PrimaryAddr,    // Zaehler target (antwortet mit baud) bekommt die Primaeradresse value
     UseAddress,     // text oben als Adresse eintragen und in die Zwischenablage kopieren
     UseBaud,        // oben baud einstellen
     ScanPrimary,    // Bus mit baud nach Primaeradressen durchsuchen
     ScanSecondary,  // Bus mit baud nach Sekundaeradressen durchsuchen
+    CompareAnyway,  // Vergleich der Baudraten fuer target (value Abfragen, eingestellt baud) trotz des Zweifels accept, nach Rueckfrage
 };
 
 struct Finding {
@@ -27,15 +28,16 @@ struct Finding {
     std::wstring result;      // Ergebnis in einer Zeile
     std::wstring detail;      // Erklaerung und was zu tun ist
     Fix fix = Fix::None;
-    mbus::Target target;
+    mbus::Target target;      // mit der Kennung aus der Antwort, soweit bekannt (Master::AddressForWrite prueft sie vor dem Schreiben)
     int baud = 0, from = 0, value = 0;
+    int accept = 0;           // vom Benutzer zu bestaetigende Zweifel (mbus::Doubt)
+    std::wstring port;        // Anschluss, an dem gemessen wurde (traegt die Oberflaeche ein): Die Abhilfe gilt nur dort
     std::wstring text;
 };
 using FindingFn = std::function<void(const Finding&)>;
 
 const wchar_t* LevelText(Level l, bool de);
 std::wstring FixText(const Finding& f, bool de);           // Beschriftung des Abhilfe-Knopfs, leer = keiner
-std::wstring AddressText(const mbus::SecondaryAddress& s); // "12345678 REL 01 07" (wie die Adresszeile)
 
 // ---- Leitungstest: lauschen, ohne zu senden
 struct LineStats {
@@ -63,16 +65,19 @@ struct Quality {
     int baud = 0, tries = 0, ok = 0, more = 0;
     int fault[(int)mbus::Fault::Low + 1] = {};              // Anzahl je mbus::Fault
     int second = 0;                                         // Antworten, nach denen ein zweites vollstaendiges Telegramm kam
+    std::wstring why;                                       // erste Antwort, die nicht zur Anfrage passte: Grund in Worten
     int replyN = 0;
     double replyMin = 0, replyMax = 0, replySum = 0;
-    bool unsupported = false;                               // Vergleich: Zaehler liess sich nicht umstellen
+    bool unsupported = false;                               // Vergleich: mit dieser Baudrate nicht gemessen (Grund in einem eigenen Ergebnis)
 };
 mbus::Result QualityTest(mbus::Master& m, const mbus::Target& t, int count, Quality& q, const mbus::ProgressFn& progress);
 Finding QualityFinding(const mbus::Target& t, const Quality& q, bool de);
-// Vergleich mit 300, 2400 und 9600 Baud: stellt den Zaehler voruebergehend um und am Ende zurueck
-mbus::Result QualityCompare(mbus::Master& m, const mbus::Target& t, int count, const FindingFn& add, const mbus::ProgressFn& progress);
+// Vergleich mit 300, 2400 und 9600 Baud: stellt den Zaehler voruebergehend um und am Ende zurueck, auch nach einem
+// Fehler der Schnittstelle. Gelingt das nicht, nennt ein Ergebnis die Baudraten, die in Frage kommen. Baudraten, mit denen
+// unter der Adresse schon ein anderer antwortet, laesst er aus. accept: vom Benutzer bestaetigte Zweifel (mbus::Doubt)
+mbus::Result QualityCompare(mbus::Master& m, const mbus::Target& t, int count, const FindingFn& add, const mbus::ProgressFn& progress, int accept = 0);
 
-// ---- Welche Baudraten am Bus vorkommen (Testadresse 254, dann Sekundaer-Platzhalter)
+// ---- Welche Baudraten am Bus vorkommen (Testadresse 254, dann Sekundaer-Platzhalter). Was der Anschluss nicht kann, fehlt in der Liste
 struct BaudSeen {
     int baud = 0;
     bool answered = false, garbled = false;

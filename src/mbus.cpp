@@ -41,6 +41,7 @@ Bytes MakeShort(uint8_t c, uint8_t a)
 
 Bytes MakeLong(uint8_t c, uint8_t a, uint8_t ci, const Bytes& data)
 {
+    if (data.size() > MAX_DATA) return {};                   // passt nicht in das Laengenfeld (ein Byte)
     const size_t l = 3 + data.size();
     Bytes f;
     f.reserve(l + 6);
@@ -251,6 +252,53 @@ std::wstring SecondaryAddress::Text() const
     return Fmt(L"%s %s v%02X m%02X", BcdId(id).c_str(), man == 0xFFFF ? L"???" : ManufacturerString(man).c_str(), version, medium);
 }
 
+std::wstring AddressText(const SecondaryAddress& s)
+{
+    std::wstring a = BcdId(s.id);
+    a += s.man != 0xFFFF ? L" " + ManufacturerString(s.man) : L" *";
+    a += s.version != 0xFF ? Fmt(L" %02X", s.version) : L" *";
+    a += s.medium != 0xFF ? Fmt(L" %02X", s.medium) : L" *";
+    return a;
+}
+
+bool HasWildcard(const uint8_t id[4])
+{
+    for (int i = 0; i < 4; ++i)
+        if ((id[i] & 0x0F) == 0x0F || (id[i] >> 4) == 0x0F) return true;
+    return false;
+}
+
+bool AddressFromResponse(const Frame& f, SecondaryAddress& s)
+{
+    s = SecondaryAddress{};
+    if (f.type != FrameType::Long) return false;
+    const Bytes& d = f.data;
+    const bool var = (f.ci == CI_RSP_VAR || f.ci == CI_RSP_VAR_MSB) && d.size() >= 12;
+    const bool fix = (f.ci == CI_RSP_FIX || f.ci == CI_RSP_FIX_MSB) && d.size() >= 16;
+    if (!var && !fix) return false;
+    const bool msb = f.ci == CI_RSP_VAR_MSB || f.ci == CI_RSP_FIX_MSB;      // Modus 2: mehrbytige Felder MSB zuerst
+    for (int k = 0; k < 4; ++k) s.id[k] = d[msb ? 3 - k : k];
+    if (var) {
+        s.man = msb ? (uint16_t)(d[4] << 8 | d[5]) : (uint16_t)(d[4] | d[5] << 8);
+        s.version = d[6];
+        s.medium = d[7];
+    }
+    return true;
+}
+
+bool Matches(const SecondaryAddress& select, const SecondaryAddress& have)
+{
+    for (int i = 0; i < 4; ++i)
+        for (int sh = 0; sh < 8; sh += 4) {
+            const int want = (select.id[i] >> sh) & 15;
+            if (want != 15 && want != ((have.id[i] >> sh) & 15)) return false;
+        }
+    if (select.man != 0xFFFF && have.man != 0xFFFF && select.man != have.man) return false;
+    if (select.version != 0xFF && have.version != 0xFF && select.version != have.version) return false;
+    if (select.medium != 0xFF && have.medium != 0xFF && select.medium != have.medium) return false;
+    return true;
+}
+
 std::wstring HexString(const uint8_t* p, size_t n)
 {
     std::wstring s;
@@ -282,6 +330,20 @@ bool ParseHex(const std::wstring& in, Bytes& out)
     return true;
 }
 
+bool ParseUInt(const std::wstring& s, unsigned long long& v, unsigned long long max)
+{
+    v = 0;
+    const size_t a = s.find_first_not_of(L" \t\r\n");
+    if (a == std::wstring::npos) return false;
+    for (size_t i = a, end = s.find_last_not_of(L" \t\r\n"); i <= end; ++i) {
+        if (s[i] < L'0' || s[i] > L'9') return false;
+        const unsigned d = (unsigned)(s[i] - L'0');
+        if (v > (~0ULL - d) / 10) return false;               // passt nicht in 64 Bit
+        v = v * 10 + d;
+    }
+    return v <= max;
+}
+
 std::wstring FunctionName(int f, bool de_)
 {
     switch (f) {
@@ -306,19 +368,25 @@ Bytes CmdSetSecondary(const SecondaryAddress& s)
 
 namespace {
 
-// Ganzzahl mit Zehnerexponent exakt als Text (ohne Rundungsfehler)
-std::wstring Scaled(long long raw, int exp10, bool de_)
+// Ziffernfolge mit Zehnerexponent exakt als Text (ohne Rundungsfehler)
+std::wstring ScaledDigits(std::wstring d, bool neg, int exp10, bool de_)
 {
-    bool neg = raw < 0;
-    unsigned long long v = neg ? 0ULL - (unsigned long long)raw : (unsigned long long)raw;
-    std::wstring d = std::to_wstring(v);
-    if (exp10 > 0) d.append((size_t)exp10, L'0');
+    const size_t nz = d.find_first_not_of(L'0');
+    if (nz == std::wstring::npos) d = L"0";
+    else d.erase(0, nz);
+    if (exp10 > 0 && d != L"0") d.append((size_t)exp10, L'0');
     else if (exp10 < 0) {
         size_t dec = (size_t)-exp10;
         if (d.size() <= dec) d.insert(0, dec - d.size() + 1, L'0');
         d.insert(d.size() - dec, 1, de_ ? L',' : L'.');
     }
     return neg ? L"-" + d : d;
+}
+
+std::wstring Scaled(long long raw, int exp10, bool de_)
+{
+    const bool neg = raw < 0;
+    return ScaledDigits(std::to_wstring(neg ? 0ULL - (unsigned long long)raw : (unsigned long long)raw), neg, exp10, de_);
 }
 
 struct Unit {
@@ -482,7 +550,6 @@ std::wstring VifeText(uint8_t e, bool de_)
     case 0x3A: return T("unkorrigierte Einheit", "uncorrected unit");
     case 0x3B: return T("nur positive Kumulation", "accumulation only if positive");
     case 0x3C: return T("nur negative Kumulation (Betrag)", "accumulation of abs value only if negative");
-    case 0x7D: return T("Faktor 1000", "multiplicative correction factor 1000");
     case 0x7E: return T("Zukunftswert", "future value");
     case 0x7F: return T("herstellerspezifisch", "manufacturer specific");
     }
@@ -492,7 +559,6 @@ std::wstring VifeText(uint8_t e, bool de_)
     if ((c & 0x70) == 0x50) return T("Dauer der Grenzwertverletzung", "duration of limit exceed");
     if ((c & 0x78) == 0x60) return T("Dauer von", "duration of");
     if ((c & 0x7A) == 0x68 || (c & 0x7A) == 0x6A) return T("Zeitpunkt von", "date/time of");
-    if ((c & 0x78) == 0x70) return Fmt(T("Korrekturfaktor 10^%d", "multiplicative correction factor 10^%d"), (c & 7) - 6);
     if ((c & 0x7C) == 0x78) return Fmt(T("additive Korrektur 10^%d", "additive correction constant 10^%d"), (c & 3) - 3);
     return Fmt(L"VIFE %02X", c);
 }
@@ -561,28 +627,32 @@ bool DecodeResponse(const Frame& f, Telegram& t, bool de_)
     const Bytes& d = f.data;
     size_t i = 0;
     const uint8_t ci = f.ci;
+    const bool msb = ci == CI_RSP_VAR_MSB || ci == CI_RSP_FIX_MSB;          // Modus 2: mehrbytige Felder MSB zuerst
+    SecondaryAddress sa;
     if (ci == CI_RSP_FIX || ci == CI_RSP_FIX_MSB) {
         // feste Datenstruktur: ID(4) Zugriff(1) Status(1) Medium/Einheit(2) Zaehler1(4) Zaehler2(4)
         if (d.size() < 16) { t.error = T("feste Datenstruktur zu kurz", "fixed structure too short"); return false; }
         t.h.present = t.h.fixed = true;
-        memcpy(t.h.id, d.data(), 4);
+        AddressFromResponse(f, sa);
+        memcpy(t.h.id, sa.id, 4);
         t.h.idText = BcdId(t.h.id);
         t.h.access = d[4];
         t.h.status = d[5];
         const bool binary = (d[5] & 0x80) != 0, stored = (d[5] & 0x40) != 0;
-        t.h.medium = (uint8_t)(((d[7] & 0xC0) >> 4) | ((d[6] & 0xC0) >> 6));
+        t.h.medium = (uint8_t)(((d[7] & 0xC0) >> 4) | ((d[6] & 0xC0) >> 6));       // Medium/Einheit in beiden Modi LSB zuerst
         for (int k = 0; k < 2; ++k) {
             Record r;
             r.data.assign(d.begin() + 8 + k * 4, d.begin() + 12 + k * 4);
-            long long v;
+            if (msb) std::reverse(r.data.begin(), r.data.end());
+            long long v = 0;
             std::wstring raw;
             if (binary) v = (long long)(uint32_t)IntLE(r.data.data(), 4);
-            else Bcd(r.data.data(), 4, v, raw);
+            else r.unreadable = !Bcd(r.data.data(), 4, v, raw);
             r.name = Fmt(T("Zähler %d", "Counter %d"), k + 1);
             r.unit = Fmt(T("Einheitencode %02X", "unit code %02X"), (k == 0 ? d[6] : d[7]) & 0x3F);
-            r.value = std::to_wstring(v);
-            r.numeric = true;
-            r.number = (double)v;
+            r.numeric = !r.unreadable;
+            r.value = r.numeric ? std::to_wstring(v) : raw + T(" (BCD-Fehler)", " (BCD error)");
+            r.number = r.numeric ? (double)v : 0;
             r.note = stored ? T("Stichtagswert", "stored value") : T("aktueller Wert", "actual value");
             t.records.push_back(r);
         }
@@ -591,14 +661,15 @@ bool DecodeResponse(const Frame& f, Telegram& t, bool de_)
     if (ci == CI_RSP_VAR || ci == CI_RSP_VAR_MSB) {
         if (d.size() < 12) { t.error = T("Datenkopf zu kurz", "header too short"); return false; }
         t.h.present = true;
-        memcpy(t.h.id, d.data(), 4);
+        AddressFromResponse(f, sa);
+        memcpy(t.h.id, sa.id, 4);
         t.h.idText = BcdId(t.h.id);
-        t.h.man = (uint16_t)(d[4] | d[5] << 8);
-        t.h.version = d[6];
-        t.h.medium = d[7];
+        t.h.man = sa.man;
+        t.h.version = sa.version;
+        t.h.medium = sa.medium;
         t.h.access = d[8];
         t.h.status = d[9];
-        t.h.signature = (uint16_t)(d[10] | d[11] << 8);
+        t.h.signature = msb ? (uint16_t)(d[10] << 8 | d[11]) : (uint16_t)(d[10] | d[11] << 8);
         i = 12;
     } else if (ci == CI_RSP_VAR_SHORT) {
         if (d.size() < 4) { t.error = T("Datenkopf zu kurz", "header too short"); return false; }
@@ -612,7 +683,6 @@ bool DecodeResponse(const Frame& f, Telegram& t, bool de_)
         t.error = Fmt(T("unbekanntes CI-Feld %02X", "unknown CI field %02X"), ci);
         return false;
     }
-    const bool msb = ci == CI_RSP_VAR_MSB;
 
     while (i < d.size()) {
         const uint8_t dif = d[i];
@@ -658,23 +728,16 @@ bool DecodeResponse(const Frame& f, Telegram& t, bool de_)
         } else {
             uint8_t l = vif;
             if ((vif & 0x7F) == 0x7C) {
-                // Klartext-VIF: Laenge + ASCII (rueckwaerts gespeichert), danach ggf. VIFE
-                if (vif & 0x80) {
-                    while (i < d.size()) { l = d[i++]; r.vib.push_back(l); vifes.push_back(l); if (!(l & 0x80)) break; }
-                }
+                // Klartext-VIF: Laenge + ASCII (rueckwaerts gespeichert, im Modus 2 vorwaerts), erst danach ggf. die VIFE
                 if (i >= d.size()) { t.error = T("Klartext-VIF unvollständig", "plain text VIF incomplete"); break; }
                 size_t n = d[i++];
                 if (i + n > d.size()) { t.error = T("Klartext-VIF unvollständig", "plain text VIF incomplete"); break; }
-                for (size_t k = 0; k < n; ++k) plain += (wchar_t)d[i + n - 1 - k];
+                for (size_t k = 0; k < n; ++k) plain += (wchar_t)d[msb ? i + k : i + n - 1 - k];
                 i += n;
-                u = PrimaryVif(vif, de_);
-                u.name = plain;
-                l = 0;
             }
-            if (l) {
-                u = PrimaryVif(vif, de_);
-                while ((l & 0x80) && i < d.size()) { l = d[i++]; r.vib.push_back(l); vifes.push_back(l); }
-            }
+            u = PrimaryVif(vif, de_);
+            if (!plain.empty()) u.name = plain;
+            while ((l & 0x80) && i < d.size()) { l = d[i++]; r.vib.push_back(l); vifes.push_back(l); }
         }
         if ((vif & 0x7F) == 0x7F && !vifes.empty()) {
             // VIF 7F/FF: die folgenden VIFE sind herstellerspezifisch (EN 13757-3), nicht nach der Normtabelle deuten
@@ -682,11 +745,14 @@ bool DecodeResponse(const Frame& f, Telegram& t, bool de_)
             vifes.clear();
         }
         for (uint8_t e : vifes) {
-            std::wstring s = VifeText(e, de_);
-            if ((e & 0x7F) == 0x7D) u.exp += 3;
+            const uint8_t x = e & 0x7F;
+            if (x == 0x7D || (x & 0x78) == 0x70) {           // Korrekturfaktor 1000 bzw. 10^-6 bis 10^1: gleich einrechnen
+                u.exp += x == 0x7D ? 3 : (x & 7) - 6;
+                continue;
+            }
             if (!r.note.empty()) r.note += L"; ";
-            r.note += s;
-            if ((e & 0x7F) == 0x7F) break;   // Rest herstellerspezifisch
+            r.note += VifeText(e, de_);
+            if (x == 0x7F) break;            // Rest herstellerspezifisch
         }
 
         // Datenlaenge
@@ -709,14 +775,18 @@ bool DecodeResponse(const Frame& f, Telegram& t, bool de_)
         case 0xD:
             if (i >= d.size()) { t.error = T("LVAR fehlt", "LVAR missing"); goto done; }
             {
-                uint8_t lv = d[i];
+                const uint8_t lv = d[i++];
                 r.data.push_back(lv);
-                ++i;
-                if (lv <= 0xBF) len = lv;
-                else if (lv <= 0xCF) len = (lv - 0xC0) * 2;    // BCD positiv
-                else if (lv <= 0xDF) len = (lv - 0xD0) * 2;    // BCD negativ
+                if (lv <= 0xBF) len = lv;                      // Text
+                else if (lv <= 0xDF) len = lv & 0x0F;          // BCD mit zwei Stellen je Byte: C0-CF positiv, D0-DF negativ
                 else if (lv <= 0xEF) len = lv - 0xE0;          // binaer
-                else len = 0;
+                else {
+                    // F0-FF: aeltere und neuere Fassungen der Norm meinen verschiedene Laengen. Geraten verschoebe es
+                    // alle folgenden Datensaetze, also hier aufhoeren.
+                    t.error = Fmt(T("Längenangabe LVAR %02X nicht auswertbar", "length LVAR %02X cannot be evaluated"), lv);
+                    t.records.push_back(r);
+                    goto done;
+                }
             }
             break;
         case 0xE: len = 6; break;
@@ -740,12 +810,18 @@ bool DecodeResponse(const Frame& f, Telegram& t, bool de_)
                 uint8_t lv = r.data.empty() ? 0 : r.data[0];
                 if (lv <= 0xBF) { for (size_t k = len; k-- > 0;) value += (wchar_t)p[k]; }
                 else if (lv <= 0xDF) {
-                    long long v; std::wstring raw;
-                    Bcd(p, len, v, raw);
-                    if (lv >= 0xD0) v = -v;
-                    value = Scaled(v, u.exp, de_);
-                    r.numeric = true;
-                    r.number = (double)v * std::pow(10.0, u.exp);
+                    // bis zu 30 Stellen: als Ziffernfolge, nicht als 64-Bit-Zahl
+                    std::wstring raw;
+                    for (size_t k = len; k-- > 0;) raw += Fmt(L"%02X", p[k]);
+                    if (raw.find_first_not_of(L"0123456789") != std::wstring::npos) {
+                        value = raw + T(" (BCD-Fehler)", " (BCD error)");
+                        r.unreadable = !u.ident;
+                    } else if (u.ident) value = raw;
+                    else if (len) {
+                        value = ScaledDigits(raw, lv >= 0xD0, u.exp, de_);
+                        r.numeric = true;
+                        r.number = wcstod(raw.c_str(), nullptr) * (lv >= 0xD0 ? -1.0 : 1.0) * std::pow(10.0, u.exp);
+                    }
                 } else value = HexString(p, len);
             } else if (u.date && len == 2) value = DateG(p);
             else if (u.dateTime && len == 4) value = DateF(p, de_);
@@ -767,7 +843,10 @@ bool DecodeResponse(const Frame& f, Telegram& t, bool de_)
                     value = Scaled(v, u.exp, de_);
                     r.numeric = true;
                     r.number = (double)v * std::pow(10.0, u.exp);
-                } else value = raw + T(" (BCD-Fehler)", " (BCD error)");
+                } else {
+                    value = raw + T(" (BCD-Fehler)", " (BCD error)");
+                    r.unreadable = true;
+                }
             } else {
                 long long v = IntLE(p, len);
                 if (u.ident) {

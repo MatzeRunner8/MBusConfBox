@@ -64,6 +64,7 @@ const wchar_t* ResultText(Result r, bool de)
     case Result::Invalid: return de ? L"gestörte oder ungültige Antwort" : L"garbled or invalid reply";
     case Result::PortError: return de ? L"Fehler an der Schnittstelle" : L"port error";
     case Result::Cancelled: return de ? L"abgebrochen" : L"cancelled";
+    case Result::Refused: return de ? L"nicht gesendet" : L"not sent";
     }
     return L"?";
 }
@@ -161,12 +162,58 @@ bool ParseTarget(const std::wstring& in, Target& t, std::wstring& err, bool isDe
     return true;
 }
 
+namespace {
+// Wie es nach einem abgelehnten Schreibauftrag weitergeht
+const wchar_t* FindHint(bool isDe)
+{
+    return TD(" „Bus durchsuchen“ mit der Sekundärsuche zeigt, welche Zähler antworten; danach den Zähler über seine vollständige Sekundäradresse "
+              "(Kennnummer, Hersteller, Version, Medium) ansprechen.",
+              " “Scan bus” with the secondary search shows which meters answer; then address the meter by its complete secondary address "
+              "(ID, manufacturer, version, medium).");
+}
+
+// Dasselbe, wenn die Sekundaeradresse schon vollstaendig war: Gleiche Zaehler trennt nur noch die Primaeradresse
+const wchar_t* TwinHint(bool isDe)
+{
+    return TD(" „Bus durchsuchen“ nach Primäradressen zeigt, ob mehrere Zähler diese Kennung tragen. Hat jeder eine eigene Primäradresse, "
+              "darüber schreiben, sonst für die Änderung nur einen davon anschließen.",
+              " “Scan bus” for primary addresses shows whether several meters carry this identification. If each has its own primary address, "
+              "write through it, otherwise connect only one of them for the change.");
+}
+
+bool Complete(const SecondaryAddress& s)
+{
+    return !HasWildcard(s.id) && s.man != 0xFFFF && s.version != 0xFF && s.medium != 0xFF;
+}
+
+bool Any(const SecondaryAddress& s)
+{
+    const SecondaryAddress any;
+    return memcmp(s.id, any.id, 4) == 0 && s.man == any.man && s.version == any.version && s.medium == any.medium;
+}
+
+// Auf eine Datenabfrage kamen keine Daten, aber auch nichts Gestoertes: gar nichts oder nur eine Bestaetigung
+bool NoData(Result r, const ExchangeInfo& info, const Frame& f)
+{
+    return r == Result::NoReply || (info.fault == Fault::Unexpected && f.type == FrameType::Ack);
+}
+} // namespace
+
+std::wstring NotWritable(const Target& t, bool isDe)
+{
+    if (!t.secondary || !HasWildcard(t.sec.id)) return {};
+    return Fmt(TD("Die Kennnummer in „%s“ enthält Platzhalter (F). Damit können mehrere Zähler gemeint sein, und alle würden die Änderung übernehmen.",
+                  "The ID in “%s” contains wildcards (F). It can mean several meters, and all of them would accept the change."),
+               AddressText(t.sec).c_str()) + FindHint(isDe);
+}
+
 // ================================================================== Master
 
 Master::Master(port::Port& p, const Options& o, LogFn log, const std::atomic<bool>* cancel)
     : port_(p), opt_(o), log_(std::move(log)), cancel_(cancel)
 {
-    std::fill(std::begin(fcb_), std::end(fcb_), true);
+    std::fill(std::begin(fcbReq_), std::end(fcbReq_), true);
+    std::fill(std::begin(fcbSnd_), std::end(fcbSnd_), true);
 }
 
 bool Master::OpenFresh(std::wstring& err)
@@ -180,6 +227,7 @@ bool Master::OpenFresh(std::wstring& err)
     else if (port_.IsNetwork())
         Log(LogKind::Info, TR("Gateway verbunden (RFC 2217): Baudrate und Parität stellt MBusConfBox ein",
                               "Gateway connected (RFC 2217): MBusConfBox sets baud rate and parity"));
+    if (const std::wstring n = port_.TakeNote(); !n.empty()) Log(LogKind::Warn, n);
     if (port_.FastTimeout() || opt_.settleMs <= 0 || port_.IsNetwork()) return true;   // Gateway: Busspannung steht dauernd
     // USB-Pegelwandler schalten die Busspannung im Energiesparmodus ab und liefern nach dem Aufwachen
     // kurz Stoerbytes. Erst warten, dann alles Empfangene verwerfen.
@@ -302,7 +350,7 @@ Result Master::ReceiveOnce(const Bytes& tx, Frame& rx)
     uint8_t tmp[512];
     bool echoChecked = false, gotReply = false;
     LARGE_INTEGER echoEnd{};
-    DWORD start = GetTickCount(), lastByte = 0;
+    DWORD start = GetTickCount(), lastByte = 0, firstByte = 0;
     for (;;) {
         if (Cancelled()) return Result::Cancelled;
         DWORD now = GetTickCount();
@@ -338,6 +386,7 @@ Result Master::ReceiveOnce(const Bytes& tx, Frame& rx)
         if (!gotReply && !buf.empty()) {
             // Antwortzeit: ab dem Ende des eigenen Telegramms (Echo oder geschaetzte Sendedauer) bis zum ersten Zeichen
             gotReply = true;
+            firstByte = lastByte;
             const double byteMs = 11000.0 / baud;
             double ms = echoEnd.QuadPart ? MsSince(echoEnd) - byteMs : MsSince(txStart_) - (port_.FastTimeout() ? 0 : (tx.size() + 1) * byteMs);
             last_.replyMs = std::max(0.0, ms);
@@ -349,7 +398,14 @@ Result Master::ReceiveOnce(const Bytes& tx, Frame& rx)
         if (r == Parse::Ok) {
             bool extra = used < buf.size();
             if (!extra) {
-                int n2 = port_.Read(tmp, sizeof tmp, grace);
+                DWORD wait = grace;
+                if (single_ && !port_.FastTimeout()) {
+                    // Ein zweiter Zaehler darf bis zur spaetesten erlaubten Antwortzeit warten. Gerechnet ab dem ersten Zeichen (die
+                    // Laufzeit ueber USB oder Netzwerk ist fuer beide gleich) und mit etwas Luft
+                    const DWORD until = (DWORD)ReplyLimitMs(baud) + 50, since = GetTickCount() - firstByte;
+                    if (since < until) wait = std::max(wait, until - since);
+                }
+                int n2 = port_.Read(tmp, sizeof tmp, wait);
                 if (n2 > 0) {
                     buf.insert(buf.end(), tmp, tmp + n2);
                     extra = true;
@@ -422,16 +478,42 @@ Result Master::ReceiveOnce(const Bytes& tx, Frame& rx)
     return Result::Invalid;
 }
 
-Result Master::Exchange(const Bytes& tx, bool expectReply, Frame& rx, int retries, const wchar_t* what)
+// Nach einer unpassenden Antwort kann die richtige noch unterwegs sein: erst weiter senden, wenn die Leitung so lange
+// ruhig war, wie die Norm fuer eine Antwort erlaubt (hoechstens 3 s)
+void Master::Drain()
 {
+    const DWORD ft = port_.FastTimeout(), quiet = ft ? ft : (DWORD)ReplyLimitMs(opt_.baud);
+    uint8_t tmp[256];
+    const DWORD start = GetTickCount();
+    for (DWORD last = start; !Cancelled() && GetTickCount() - last < quiet && GetTickCount() - start < 3000;) {
+        const int n = port_.Read(tmp, sizeof tmp, std::min<DWORD>(quiet, 50));
+        if (n < 0) break;
+        if (n > 0) last = GetTickCount();
+    }
+}
+
+Result Master::Refuse(const std::wstring& why, int doubt)
+{
+    why_ = why;
+    unsure_ = doubt;
+    Log(LogKind::Error, TR("Nicht gesendet: ", "Not sent: ") + why);
+    return Result::Refused;
+}
+
+Result Master::Exchange(const Bytes& tx, bool expectReply, Frame& rx, int retries, const wchar_t* what, const CheckFn& check)
+{
+    if (tx.empty()) return Refuse(Fmt(TR("Das Telegramm ist zu lang: höchstens %u Datenbytes.", "The frame is too long: at most %u data bytes."), (unsigned)MAX_DATA));
     if (retries < 0) retries = opt_.retries;
+    const bool write = tx[0] == 0x68 && tx.size() > 6 && tx[6] != CI_SELECT;
     Result last = Result::NoReply;
+    odd_ = 0;
+    oddFault_ = Fault::None;
     for (int attempt = 0; attempt <= retries; ++attempt) {
         if (Cancelled()) return Result::Cancelled;
         port_.Purge();
         port_.TakeErrorFlags();
         last_ = {};
-        lastCounted_ = false;
+        why_.clear();
         Log(LogKind::Tx, HexString(tx) + L"   (" + (what ? std::wstring(what) : Describe(tx)) +
                              (attempt ? Fmt(TR(", Wiederholung %d", ", retry %d"), attempt) : L"") + L")");
         std::wstring err;
@@ -442,11 +524,15 @@ Result Master::Exchange(const Bytes& tx, bool expectReply, Frame& rx, int retrie
         }
         if (!expectReply) {
             Sleep((DWORD)(tx.size() * 11000 / std::max(opt_.baud, 300) + 50));
+            last_.blind = true;
             return Result::Ok;
         }
         last = ReceiveOnce(tx, rx);
+        if (last == Result::Ok && check && !check(rx, why_)) {
+            last = Result::Invalid;
+            last_.fault = Fault::Unexpected;
+        }
         if (last != Result::Cancelled && last != Result::PortError && (ctrBaud_ == 0 || ctrBaud_ == opt_.baud)) {
-            lastCounted_ = true;
             ++ctr_.attempts;
             if (last == Result::Ok) {
                 ++ctr_.ok;
@@ -458,53 +544,136 @@ Result Master::Exchange(const Bytes& tx, bool expectReply, Frame& rx, int retrie
             }
         }
         if (last == Result::Ok || last == Result::Cancelled || last == Result::PortError) return last;
+        // Merken, auch wenn die naechste Wiederholung gelingt. Eine Bestaetigung statt Daten zaehlt nicht: So melden sich Geraete ohne Daten
+        if (last_.fault != Fault::NoReply && last_.fault != Fault::Low && !(last_.fault == Fault::Unexpected && rx.type == FrameType::Ack)) {
+            ++odd_;
+            oddFault_ = last_.fault;
+        }
+        if (last_.fault == Fault::Unexpected) {
+            Log(LogKind::Warn, std::wstring(TR("Antwort verworfen: ", "Reply discarded: ")) + why_);
+            Drain();
+            if (write) return last;                    // Daten statt der Bestaetigung: Da ist noch jemand, also nicht noch einmal schreiben
+            continue;
+        }
         Log(LogKind::Warn, last_.fault == Fault::Low ? FaultText(Fault::Low, opt_.de)
                            : last_.second ? TR("zweites vollständiges Telegramm nach der Antwort: mindestens zwei Geräte antworten",
                                                "second complete frame after the reply: at least two devices answer")
                                           : ResultText(last, opt_.de));
+        if (last_.second && single_) return last;      // Beweis: mindestens zwei Geraete. Eine Wiederholung koennte nur einer beantworten
     }
     return last;
+}
+
+bool Master::IsAck(const Frame& f, std::wstring& why) const
+{
+    if (f.type == FrameType::Ack) return true;
+    why = TR("Statt der Bestätigung (E5) kam ein anderes Telegramm", "Another frame arrived instead of the acknowledge (E5)");
+    return false;
+}
+
+// Datenantwort auf REQ_UD2 an a? Verspaetete oder fremde Antworten duerfen nicht als Messwert des gefragten Zaehlers gelten.
+bool Master::IsDataFrom(uint8_t a, const Frame& f, std::wstring& why)
+{
+    if (f.type == FrameType::Ack) {
+        why = TR("Statt der Daten kam nur eine Bestätigung (E5)", "Only an acknowledge (E5) arrived instead of the data");
+        return false;
+    }
+    if (f.type != FrameType::Long || (f.c & 0xCF) != C_RSP_UD) {
+        why = Fmt(TR("Das Telegramm ist keine Datenantwort (C-Feld %02X)", "The frame is not a data response (C field %02X)"), f.c);
+        return false;
+    }
+    if (a <= 250 && f.a != a) {
+        why = Fmt(TR("Die Antwort trägt die Absenderadresse %u, gefragt war Adresse %u", "The reply carries sender address %u, the request went to address %u"), f.a, a);
+        return false;
+    }
+    if (a == ADDR_NETWORK && haveSel_) {
+        SecondaryAddress have;
+        if (!AddressFromResponse(f, have)) {
+            if (!noIdLogged_) Log(LogKind::Info, TR("Die Antwort enthält keine Kennung – ob sie vom ausgewählten Zähler stammt, lässt sich nicht prüfen",
+                                                    "The reply contains no identification – whether it comes from the selected meter cannot be checked"));
+            noIdLogged_ = true;
+        } else if (!Matches(sel_, have)) {
+            why = Fmt(TR("Die Antwort trägt die Kennung %s, ausgewählt war %s", "The reply carries the identification %s, selected was %s"),
+                      AddressText(have).c_str(), AddressText(sel_).c_str());
+            return false;
+        }
+    }
+    return true;                      // 254: jeder Zaehler antwortet mit seiner eigenen Adresse
 }
 
 Result Master::SndNke(uint8_t a, int retries)
 {
     Frame f;
-    Result r = Exchange(MakeShort(C_SND_NKE, a), a != ADDR_BROADCAST, f, retries, nullptr);
-    if (r != Result::Ok || a == ADDR_BROADCAST) return r;
-    if (f.type != FrameType::Ack) {
-        Unexpected();
-        return Result::Invalid;
+    Result r = Exchange(MakeShort(C_SND_NKE, a), a != ADDR_BROADCAST, f, retries, nullptr,
+                        [this](const Frame& rx, std::wstring& why) { return IsAck(rx, why); });
+    if (r != Result::Ok) return r;
+    if (a == ADDR_TEST || a == ADDR_BROADCAST) {      // erreicht alle Zaehler
+        std::fill(std::begin(fcbReq_), std::end(fcbReq_), true);
+        std::fill(std::begin(fcbSnd_), std::end(fcbSnd_), true);
     }
-    fcb_[a] = true;
+    fcbReq_[a] = fcbSnd_[a] = true;
+    if (a >= ADDR_NETWORK) haveSel_ = false;
     return r;
 }
 
 Result Master::ReqUd2(uint8_t a, Frame& rsp, int retries)
 {
-    uint8_t c = fcb_[a] ? (uint8_t)(C_REQ_UD2 | 0x20) : C_REQ_UD2;
-    Result r = Exchange(MakeShort(c, a), true, rsp, retries, nullptr);
-    if (r != Result::Ok) return r;
-    if (rsp.type != FrameType::Long || (rsp.c & 0xCF) != C_RSP_UD) {
-        Log(LogKind::Warn, TR("Unerwartete Antwort auf REQ_UD2", "Unexpected reply to REQ_UD2"));
-        Unexpected();
-        return Result::Invalid;
+    uint8_t c = fcbReq_[a] ? (uint8_t)(C_REQ_UD2 | 0x20) : C_REQ_UD2;
+    Result r = Exchange(MakeShort(c, a), true, rsp, retries, nullptr,
+                        [this, a](const Frame& rx, std::wstring& why) { return IsDataFrom(a, rx, why); });
+    if (r == Result::Ok) fcbReq_[a] = !fcbReq_[a];
+    return r;
+}
+
+Result Master::ReqUd2Single(uint8_t a, Frame& rsp, int retries)
+{
+    struct Flag {
+        bool& f;
+        explicit Flag(bool& b) : f(b) { f = true; }
+        ~Flag() { f = false; }
+    } flag(single_);
+    Result r = ReqUd2(a, rsp, retries);
+    if (r != Result::Ok || port_.SeesParity()) return r;
+    // Antworten zwei Zaehler im Gleichtakt, stimmt die Pruefsumme der Ueberlagerung manchmal zufaellig. An einem COM-Anschluss
+    // faellt das am Paritaetsbit auf; ein Gateway meldet solche Fehler oft nicht. Dann muss die naechste Antwort dazu passen.
+    const ExchangeInfo info = last_;
+    const int odd = odd_;
+    const Fault oddFault = oddFault_;
+    Frame next;
+    SecondaryAddress x, y;
+    r = ReqUd2(a, next, retries);
+    if (!odd_) oddFault_ = oddFault;
+    odd_ += odd;
+    if (r == Result::Ok) {
+        if (!AddressFromResponse(rsp, x) || !AddressFromResponse(next, y) || AddressText(x) == AddressText(y)) return r;
+        Log(LogKind::Warn, Fmt(TR("zwei Antworten nacheinander mit verschiedener Kennung (%s, %s): mindestens zwei Geräte antworten",
+                                  "two replies in a row with different identification (%s, %s): at least two devices answer"),
+                               AddressText(x).c_str(), AddressText(y).c_str()));
+        last_.fault = Fault::Extra;
+        last_.second = true;
+        return Result::Collision;
     }
-    fcb_[a] = !fcb_[a];
+    if (NoData(r, last_, next)) {
+        last_ = info;                                  // keine weiteren Daten: Das widerspricht der ersten Antwort nicht
+        why_.clear();
+        return Result::Ok;
+    }
+    rsp = next;
     return r;
 }
 
 Result Master::SendAck(uint8_t a, uint8_t ci, const Bytes& data, int retries)
 {
-    uint8_t c = fcb_[a] ? (uint8_t)(C_SND_UD | 0x20) : C_SND_UD;
+    uint8_t c = fcbSnd_[a] ? (uint8_t)(C_SND_UD | 0x20) : C_SND_UD;
     Frame f;
-    Result r = Exchange(MakeLong(c, a, ci, data), a != ADDR_BROADCAST, f, retries, nullptr);
+    Result r = Exchange(MakeLong(c, a, ci, data), a != ADDR_BROADCAST, f, retries, nullptr,
+                        [this](const Frame& rx, std::wstring& why) { return IsAck(rx, why); });
+    if (r == Result::Invalid && last_.fault == Fault::Unexpected)
+        why_ += TR(". Ob der Zähler den Befehl ausgeführt hat, ist damit offen; wiederholt wird er nicht. Neu auslesen zeigt es.",
+                   ". Whether the meter has executed the command is therefore open; it is not repeated. Reading again shows it.");
     if (r != Result::Ok || a == ADDR_BROADCAST) return r;
-    if (f.type != FrameType::Ack) {
-        Log(LogKind::Warn, TR("Statt der Bestätigung (E5) kam ein anderes Telegramm", "Received another frame instead of the acknowledge (E5)"));
-        Unexpected();
-        return Result::Invalid;
-    }
-    fcb_[a] = !fcb_[a];
+    fcbSnd_[a] = !fcbSnd_[a];
+    if (a == ADDR_NETWORK && ci != CI_SELECT) haveSel_ = false;      // das Schreiben kann die Kennung geaendert haben
     return r;
 }
 
@@ -513,22 +682,241 @@ Result Master::SndUd(uint8_t a, uint8_t ci, const Bytes& data) { return SendAck(
 Result Master::Select(const SecondaryAddress& s, int retries)
 {
     Frame f;
-    Result r = Exchange(MakeLong(C_SND_UD, ADDR_NETWORK, CI_SELECT, s.Encode()), true, f, retries, nullptr);
+    haveSel_ = false;
+    Result r = Exchange(MakeLong(C_SND_UD, ADDR_NETWORK, CI_SELECT, s.Encode()), true, f, retries, nullptr,
+                        [this](const Frame& rx, std::wstring& why) { return IsAck(rx, why); });
     if (r != Result::Ok) return r;
-    if (f.type != FrameType::Ack) {
-        Unexpected();
-        return Result::Invalid;
-    }
-    fcb_[ADDR_NETWORK] = true;
+    sel_ = s;
+    haveSel_ = true;
+    fcbReq_[ADDR_NETWORK] = fcbSnd_[ADDR_NETWORK] = true;
     return r;
 }
 
-Result Master::Address(const Target& t)
+Result Master::Address(const Target& t, int retries)
 {
     if (!t.secondary) return Result::Ok;
-    Result r = Select(t.sec);
+    Result r = Select(t.sec, retries);
     if (r == Result::NoReply) Log(LogKind::Warn, TR("Kein Zähler mit dieser Sekundäradresse gefunden", "No meter found with this secondary address"));
     return r;
+}
+
+Result Master::AddressForWrite(const Target& t, Target* exact, int retries, int accept)
+{
+    if (exact) *exact = t;
+    if (!t.secondary && t.primary == ADDR_BROADCAST)
+        return exact ? SndNke(t.primary) : Result::Ok;       // SND_NKE: sonst gaelte das Schreiben als Wiederholung des vorigen Rundrufs
+    if (const std::wstring no = NotWritable(t, opt_.de); !no.empty()) return Refuse(no);
+    if (retries < 0) retries = std::max(opt_.retries, 3);
+    return t.secondary ? SecondaryForWrite(t, exact, retries, accept) : PrimaryForWrite(t, exact, retries, accept);
+}
+
+// Bestaetigungen (E5) mehrerer Zaehler ueberlagern sich unauffaellig, Daten nicht: Nur eine fehlerfreie Datenantwort zeigt, dass genau
+// einer gemeint ist. garbled: Art der Stoerung, falls der letzte Versuch gar keine Antwort brachte
+std::wstring Master::NotSingle(const std::wstring& addr, Fault garbled) const
+{
+    if (last_.second)
+        return Fmt(TR("Auf Adresse %s antworten mindestens zwei Geräte. Alle würden die Änderung übernehmen.",
+                      "At least two devices answer at address %s. All of them would accept the change."), addr.c_str());
+    if (last_.fault == Fault::Unexpected && !why_.empty())
+        return why_ + TR(". Welcher Zähler die Änderung übernehmen würde, ist damit offen.", ". Which meter would accept the change is therefore open.");
+    return Fmt(TR("Auf Adresse %s kam keine fehlerfreie Antwort (%s). Ob dort mehrere Zähler antworten, ist so nicht zu erkennen; alle würden die Änderung übernehmen.",
+                  "Address %s gave no clean reply (%s). Whether several meters answer there cannot be told this way; all of them would accept the change."),
+               addr.c_str(), FaultText(last_.fault == Fault::None || last_.fault == Fault::NoReply ? garbled : last_.fault, opt_.de));
+}
+
+// Nach einer Stoerung: Antwortet der Zaehler dreimal in Folge fehlerfrei? Bei zwei Zaehlern mit derselben Kennung stimmt die Pruefsumme
+// der Ueberlagerung hoechstens ab und zu, eine schlechte Leitung schafft es in einem der drei Anlaeufe
+Result Master::Steady(const SecondaryAddress& s)
+{
+    struct Flag {
+        bool& f;
+        explicit Flag(bool& b) : f(b) { f = true; }
+        ~Flag() { f = false; }
+    } flag(single_);
+    Result r = Result::Invalid;
+    for (int run = 0; run < 3; ++run) {
+        for (int i = 0; i < 3; ++i) {
+            Frame f;
+            r = Select(s, 0);
+            if (r == Result::Ok) r = ReqUd2(ADDR_NETWORK, f, 0);
+            if (r != Result::Ok) break;
+        }
+        if (r == Result::Ok || r == Result::Cancelled || r == Result::PortError || last_.second) return r;
+    }
+    return Result::Invalid;
+}
+
+Result Master::SecondaryForWrite(const Target& t, Target* exact, int retries, int accept)
+{
+    const std::wstring addr = AddressText(t.sec);
+    const bool whole = Complete(t.sec), sure = accept & DOUBT_TARGET;
+    const wchar_t* full = TR(" Dafür die Sekundäradresse vollständig angeben: Kennnummer, Hersteller, Version, Medium.",
+                             " Enter the complete secondary address for this: ID, manufacturer, version, medium.");
+    const wchar_t* hint = whole ? TwinHint(opt_.de) : FindHint(opt_.de);
+    Frame f;
+    Result r = Address(t, retries);
+    if (r == Result::Collision || r == Result::Invalid) return Refuse(NotSingle(addr, oddFault_) + hint);
+    if (r != Result::Ok) return r;
+    int odd = odd_;                                          // gestoerte Antworten auf Auswahl und Datenabfrage zusammen
+    Fault oddFault = oddFault_;
+    r = ReqUd2Single(ADDR_NETWORK, f, retries);
+    if (r == Result::Cancelled || r == Result::PortError) return r;
+    odd += odd_;
+    if (odd_) oddFault = oddFault_;
+    Target x = t;
+    if (r == Result::Ok) {
+        SecondaryAddress have;
+        const bool known = AddressFromResponse(f, have);
+        if (!known && !whole)
+            return Refuse(Fmt(TR("Die Antwort von %s enthält keine Kennung. Ob genau dieser Zähler gemeint ist, lässt sich nicht prüfen.",
+                                 "The reply from %s contains no identification. Whether exactly this meter is meant cannot be checked."), addr.c_str()) + full);
+        if (known && have.man != 0xFFFF) x.sec = have;        // die feste Datenstruktur nennt nur die Kennnummer, und die stimmt
+        x.primary = f.a;                                     // nur zum Wiedererkennen (BaudFree)
+        if (odd) {
+            r = Steady(x.sec);
+            if (r == Result::Cancelled || r == Result::PortError) return r;
+            if (last_.second) return Refuse(NotSingle(AddressText(x.sec), oddFault) + TwinHint(opt_.de));
+            if (r != Result::Ok && !sure)
+                return Refuse(Fmt(TR("Auf Adresse %s kommen mal gestörte (%s), mal fehlerfreie Antworten. Ob mehrere Zähler diese Kennung tragen, ist so nicht "
+                                     "zu erkennen; alle würden die Änderung übernehmen.",
+                                     "Address %s gives garbled replies (%s) at times and clean ones at others. Whether several meters carry this identification "
+                                     "cannot be told this way; all of them would accept the change."),
+                                  AddressText(x.sec).c_str(), FaultText(oddFault, opt_.de)) + TwinHint(opt_.de), DOUBT_TARGET);
+        }
+    } else if (!odd && NoData(r, last_, f)) {
+        const std::wstring s = Fmt(TR("Adresse %s wurde bestätigt, es kamen aber keine Daten. Welche Zähler dort hören, ist so nicht zu erkennen.",
+                                      "Address %s was acknowledged, but no data arrived. Which meters listen there cannot be told this way."), addr.c_str());
+        if (!whole) return Refuse(s + full);
+        if (!sure) return Refuse(s + TR(" Alle würden die Änderung übernehmen.", " All of them would accept the change."), DOUBT_TARGET);
+        Log(LogKind::Warn, s);                               // Geraete ohne Messwerte; genauer als vollstaendig geht die Adresse nicht
+    } else {
+        return Refuse(NotSingle(addr, oddFault) + hint);
+    }
+    // Noch einmal auswaehlen: Das FCB beginnt neu, und bei unvollstaendiger Adresse ist nur noch der gemeint, der geantwortet hat
+    r = Select(x.sec, retries);
+    if (r == Result::NoReply && !whole)
+        return Refuse(Fmt(TR("Auf %s antwortete %s. Mit dieser vollständigen Adresse ausgewählt, antwortet aber kein Zähler. Welcher Zähler die Änderung übernehmen würde, ist damit offen.",
+                             "%s was answered by %s. Selected by this complete address, however, no meter answers. Which meter would accept the change is therefore open."),
+                          addr.c_str(), AddressText(x.sec).c_str()) + FindHint(opt_.de));
+    if (r == Result::Ok && exact) *exact = x;
+    return r;
+}
+
+Result Master::PrimaryForWrite(const Target& t, Target* exact, int retries, int accept)
+{
+    const std::wstring addr = std::to_wstring(t.primary);
+    const bool test = t.primary == ADDR_TEST, expect = !Any(t.sec), sure = accept & DOUBT_TARGET;
+    int odd = 0;                                             // gestoerte Antworten bei allen Anfragen zusammen
+    Fault oddFault = Fault::None;
+    auto note = [&] {
+        odd += odd_;
+        if (odd_) oddFault = oddFault_;
+    };
+    Frame f;
+    // SND_NKE an 254 nur, wenn sonst keine Antwort kommt: Ein PadPuls mit mehreren Eingaengen antwortet dort mit dem zuletzt gewaehlten,
+    // und ob er sich das ueber SND_NKE hinweg merkt, steht nicht im Handbuch
+    bool acked = false;
+    Result r = Result::NoReply;
+    if (test) {
+        r = ReqUd2Single(t.primary, f, retries);
+        note();
+    }
+    if (r == Result::NoReply) {
+        r = SndNke(t.primary, 1);
+        if (r == Result::Cancelled || r == Result::PortError) return r;
+        note();
+        acked = r == Result::Ok;
+        if (!test || acked) {
+            r = ReqUd2Single(t.primary, f, retries);
+            note();
+        }
+    }
+    if (r == Result::Cancelled || r == Result::PortError) return r;
+
+    if (r == Result::Ok) {
+        Target x = t;
+        const bool known = AddressFromResponse(f, x.sec);
+        if (expect && !(known && Matches(t.sec, x.sec)))
+            return Refuse(Fmt(TR("An Adresse %s antwortet nicht mehr der erwartete Zähler: erwartet %s, gelesen %s. Bitte neu lesen und dann erneut schreiben.",
+                                 "The expected meter no longer answers at address %s: expected %s, read %s. Please read again and then repeat the write."),
+                              addr.c_str(), AddressText(t.sec).c_str(), known ? AddressText(x.sec).c_str() : TR("eine Antwort ohne Kennung", "a reply without identification")));
+        bool deaf = false;                                   // reagiert nicht auf seine Sekundaeradresse
+        if (exact && known && !HasWildcard(x.sec.id) && (test || odd || !acked)) {
+            // Hoert der Zaehler auf seine Kennung, dann darueber schreiben: Ein zweiter, der eben nur geschwiegen hat, ist damit nicht gemeint.
+            // Bestaetigt er SND_NKE nicht, steht nur nach einer Auswahl fest, dass sein FCB neu beginnt
+            Frame g;
+            r = Select(x.sec, 1);
+            note();
+            deaf = r == Result::NoReply;
+            if (r == Result::Ok) {
+                r = ReqUd2Single(ADDR_NETWORK, g, retries);
+                note();
+                if (r == Result::Ok && odd_) r = Steady(x.sec);
+                if (r == Result::Ok) r = Select(x.sec, retries);
+            }
+            if (r == Result::Cancelled || r == Result::PortError) return r;
+            if (r == Result::Ok) {
+                Log(LogKind::Info, Fmt(TR("Geschrieben wird über die Sekundäradresse %s, damit nur dieser Zähler gemeint ist",
+                                          "Writing goes through the secondary address %s so that only this meter is meant"), AddressText(x.sec).c_str()));
+                x.secondary = true;
+                x.primary = f.a;
+                *exact = x;
+                return r;
+            }
+            if (last_.second) return Refuse(NotSingle(AddressText(x.sec), oddFault) + TwinHint(opt_.de));
+        }
+        auto doubt = [&] {
+            return Refuse(Fmt(TR("Auf Adresse %s kam erst nach gestörten Antworten (%s) eine fehlerfreie%s. Ob dort noch ein Zähler hört, ist so nicht zu "
+                                 "erkennen; alle würden die Änderung übernehmen.",
+                                 "Address %s gave a clean reply only after garbled ones (%s)%s. Whether another meter listens there cannot be told this way; "
+                                 "all of them would accept the change."),
+                              addr.c_str(), FaultText(oddFault, opt_.de),
+                              deaf ? TR(", und auf seine Sekundäradresse reagiert dieser Zähler nicht", ", and this meter does not react to its secondary address") : L""),
+                          DOUBT_TARGET);
+        };
+        if (odd && !sure) return doubt();
+        if (!exact) return Result::Ok;
+        if (test) {
+            // Ohne Sekundaeradresse bleibt es bei 254. Vor dem Schreiben muss SND_NKE das FCB zuruecksetzen; danach muss noch derselbe antworten
+            const Result n = SndNke(t.primary, 1);
+            if (n == Result::Cancelled || n == Result::PortError) return n;
+            acked = n == Result::Ok;
+            Frame g;
+            SecondaryAddress now;
+            r = ReqUd2Single(t.primary, g, retries);
+            if (r == Result::Cancelled || r == Result::PortError) return r;
+            note();
+            if (r != Result::Ok) return Refuse(NotSingle(addr, oddFault) + FindHint(opt_.de));
+            if (g.a != f.a || AddressFromResponse(g, now) != known || (known && AddressText(now) != AddressText(x.sec)))
+                return Refuse(Fmt(TR("An Adresse 254 antwortete erst das Gerät mit Primäradresse %u, nach SND_NKE das mit Primäradresse %u. Dafür die Primäradresse "
+                                     "des Zählers (0 bis 250) eingeben.",
+                                     "At address 254 the device with primary address %u answered first, after SND_NKE the one with primary address %u. Enter the "
+                                     "primary address of the meter (0 to 250) for this."),
+                                  f.a, g.a));
+            if (odd && !sure) return doubt();
+        }
+        *exact = x;
+    } else if (!odd && NoData(r, last_, f)) {
+        if (r == Result::NoReply && !acked) return r;        // niemand da
+        const std::wstring s = Fmt(TR("Adresse %s wurde bestätigt, es kamen aber keine Daten. Welche Zähler dort hören, ist so nicht zu erkennen.",
+                                      "Address %s was acknowledged, but no data arrived. Which meters listen there cannot be told this way."), addr.c_str());
+        if (expect)
+            return Refuse(s + TR(" Dafür die Sekundäradresse vollständig angeben: Kennnummer, Hersteller, Version, Medium.",
+                                 " Enter the complete secondary address for this: ID, manufacturer, version, medium."));
+        if (test) return Refuse(s + TR(" Dafür die Primäradresse des Zählers (0 bis 250) eingeben.", " Enter the primary address of the meter (0 to 250) for this."));
+        if (!sure) return Refuse(s + TR(" Alle würden die Änderung übernehmen.", " All of them would accept the change."), DOUBT_TARGET);
+        Log(LogKind::Warn, s);                               // Geraete ohne Messwerte sind nur ueber die Primaeradresse zu erreichen
+    } else {
+        return Refuse(NotSingle(addr, oddFault) + FindHint(opt_.de));
+    }
+    if (!exact) return Result::Ok;
+    // Direkt vor dem Schreiben: Ein Zaehler, der sich nur ein FCB fuer beide Richtungen merkt, hielte 73 nach 7B sonst fuer eine Wiederholung
+    r = SndNke(t.primary, acked ? 1 : 0);
+    if (r == Result::Cancelled || r == Result::PortError) return r;
+    if (r != Result::Ok)
+        Log(LogKind::Warn, TR("SND_NKE blieb ohne Bestätigung. Ob der Zähler den folgenden Befehl ausführt oder für eine Wiederholung des vorigen hält, zeigt nur das Auslesen danach.",
+                              "SND_NKE was not acknowledged. Whether the meter executes the next command or takes it for a repetition of the previous one is only shown by reading afterwards."));
+    return Result::Ok;
 }
 
 Result Master::ReadAll(const Target& t, bool nkeFirst, bool allTelegrams, std::vector<Telegram>& out)
@@ -543,7 +931,7 @@ Result Master::ReadAll(const Target& t, bool nkeFirst, bool allTelegrams, std::v
         if (r != Result::Ok) Log(LogKind::Warn, TR("SND_NKE blieb ohne Bestätigung – lese trotzdem", "SND_NKE was not acknowledged – reading anyway"));
     }
     const uint8_t a = Addr(t);
-    for (int i = 0; i < 16; ++i) {
+    for (int i = 1;; ++i) {
         Frame f;
         r = ReqUd2(a, f);
         if (r != Result::Ok) return r;
@@ -551,44 +939,199 @@ Result Master::ReadAll(const Target& t, bool nkeFirst, bool allTelegrams, std::v
         DecodeResponse(f, tg, opt_.de);
         out.push_back(std::move(tg));
         if (!allTelegrams || !out.back().moreFollows) break;
+        if (i == MAX_TELEGRAMS) {
+            const std::wstring s = Fmt(TR("nach %d Telegrammen abgebrochen, der Zähler kündigt noch weitere an", "stopped after %d telegrams, the meter announces more"), i);
+            Log(LogKind::Warn, TR("Auslesen unvollständig: ", "Readout incomplete: ") + s);
+            if (out.back().error.empty()) out.back().error = s;
+            break;
+        }
         Log(LogKind::Info, TR("Der Zähler meldet weitere Telegramme – lese das nächste", "The meter reports more telegrams – reading the next one"));
     }
     return Result::Ok;
 }
 
-Result Master::ChangeBaud(const Target& t, int newBaud)
+Result Master::Answers(const Target& t, int retries)
 {
-    uint8_t ci = BaudCI(newBaud);
-    if (!ci) return Result::Invalid;
-    if (port_.FixedSettings()) {
-        // transparentes Gateway: der Zaehler waere danach nicht mehr erreichbar, bis jemand das Gateway umstellt
-        Log(LogKind::Error, TR("Baudrate nicht umgestellt: Über ein transparentes Gateway lässt sich der Zähler danach nicht mehr erreichen. "
-                               "Dafür das Gateway mit RFC 2217 anlegen oder einen Pegelwandler am PC verwenden.",
-                               "Baud rate not changed: through a transparent gateway the meter could not be reached afterwards. "
-                               "Add the gateway with RFC 2217 or use a level converter at the PC for this."));
+    if (t.secondary) return Select(t.sec, retries);
+    if (retries < 0) retries = opt_.retries;
+    const bool known = !Any(t.sec);
+    const Result n = SndNke(t.primary, known ? std::min(retries, 1) : retries);
+    if (n == Result::Cancelled || n == Result::PortError || (n == Result::Ok && !known)) return n;
+    Frame f;
+    Result r = ReqUd2(t.primary, f, retries);
+    if (r == Result::Cancelled || r == Result::PortError) return r;
+    SecondaryAddress have;
+    if (r == Result::Ok && known && AddressFromResponse(f, have) && !Matches(t.sec, have)) {
+        why_ = Fmt(TR("Unter Adresse %s antwortet ein anderer Zähler: erwartet %s, gelesen %s", "A different meter answers at address %s: expected %s, read %s"),
+                   std::to_wstring(t.primary).c_str(), AddressText(t.sec).c_str(), AddressText(have).c_str());
+        Log(LogKind::Warn, why_);
+        last_.fault = Fault::Unexpected;
         return Result::Invalid;
     }
-    Result r = Address(t);
-    if (r != Result::Ok) return r;
-    r = SendAck(Addr(t), ci, {}, -1);
-    if (r != Result::Ok) return r;
-    Sleep(150);
-    if (!SetBaud(newBaud)) return Result::PortError;
-    Log(LogKind::Info, Fmt(TR("Schnittstelle auf %d Baud umgestellt – prüfe die Verbindung …", "Port switched to %d baud – checking the connection …"), newBaud));
-    if (Addr(t) == ADDR_BROADCAST) return Result::Ok;
-    return t.secondary ? Select(t.sec) : SndNke(t.primary);
+    // Eines von beiden genuegt: Bei schlechter Leitung kommt die Bestaetigung durch, die lange Datenantwort aber nicht
+    return n == Result::Ok ? n : r;
 }
 
-void Master::Unexpected()
+namespace {
+std::wstring PortCannot(int baud, bool isDe)
 {
-    last_.fault = Fault::Unexpected;
-    if (lastCounted_ && ctr_.ok > 0) {
-        --ctr_.ok;
-        if (last_.replyMs >= 0 && ctr_.replyN > 0) {
-            --ctr_.replyN;
-            ctr_.replySum -= last_.replyMs;
+    return Fmt(TD("Der Anschluss lässt sich nicht auf %d Baud stellen (Grund im Protokoll). Der Zähler wäre nach dem Umstellen nicht mehr erreichbar.",
+                  "The port cannot be set to %d baud (reason in the log). The meter could not be reached after the change."), baud);
+}
+} // namespace
+
+Result Master::BaudFree(const Target& x, int baud, int accept)
+{
+    const int old = opt_.baud;
+    if (baud == old) return Result::Ok;
+    if (!SetBaud(baud)) return port_.Alive() && SetBaud(old) ? Refuse(PortCannot(baud, opt_.de)) : Result::PortError;
+    const std::wstring addr = x.secondary ? AddressText(x.sec) : std::to_wstring(x.primary);
+    Log(LogKind::Info, Fmt(TR("Antwortet unter Adresse %s mit %d Baud schon jemand?", "Does anyone already answer at address %s at %d baud?"), addr.c_str(), baud));
+    // Zweimal keine Antwort: frei. Eine einzelne gestoerte kann auch eine Stoerung sein, zwei gelten als belegt
+    int silent = 0, garbled = 0;
+    Fault fault = Fault::None;
+    Frame f;
+    Result r = Result::NoReply;
+    while (r != Result::Ok && silent < 2 && garbled < 2) {
+        r = x.secondary ? Select(x.sec, 0) : (silent + garbled) % 2 ? ReqUd2(x.primary, f, 0) : SndNke(x.primary, 0);
+        if (r == Result::Ok || r == Result::Cancelled || r == Result::PortError) break;
+        if (r == Result::NoReply || last_.fault == Fault::Low) ++silent;
+        else if (last_.fault == Fault::Unexpected) r = Result::Ok;      // fehlerfreies Telegramm, nur nicht das gefragte: Da ist jemand
+        else {
+            ++garbled;
+            fault = last_.fault;
         }
     }
+    SecondaryAddress have;
+    bool known = false;
+    if (r == Result::Ok) {
+        // Manche Zaehler erkennen die Baudrate selbst und antworten mit jeder: Dann ist es derselbe
+        r = ReqUd2Single(Addr(x), f, 1);
+        known = r == Result::Ok && AddressFromResponse(f, have) && !Any(x.sec);
+        if ((r == Result::Collision || r == Result::Invalid) && last_.fault != Fault::Unexpected) {
+            garbled = 2;
+            fault = last_.fault;
+        } else if (r != Result::Cancelled && r != Result::PortError) {
+            r = Result::Ok;
+        }
+    }
+    const bool back = SetBaud(old);
+    if (r == Result::PortError || !back) return Result::PortError;
+    if (r == Result::Cancelled) return r;
+    if (r != Result::Ok && garbled < 2) return Result::Ok;              // niemand
+    if (known && Matches(x.sec, have) && (!x.secondary || f.a == x.primary)) {
+        Log(LogKind::Info, Fmt(TR("Es ist derselbe Zähler: Er antwortet auch mit %d Baud", "It is the same meter: it answers at %d baud too"), baud));
+        return Result::Ok;
+    }
+    if (r == Result::Ok && !known) {
+        if (accept & DOUBT_BAUD) return Result::Ok;
+        return Refuse(Fmt(TR("Mit %d Baud antwortet unter Adresse %s schon ein Gerät. Ob es derselbe Zähler ist, lässt sich ohne Kennung nicht feststellen. "
+                             "Wäre es ein zweiter, ließen sich beide nach dem Umstellen nicht mehr trennen.",
+                             "At %d baud a device already answers at address %s. Whether it is the same meter cannot be determined without an identification. "
+                             "If it were a second one, the two could no longer be told apart after the change."), baud, addr.c_str()), DOUBT_BAUD);
+    }
+    std::wstring s = r == Result::Ok
+        ? Fmt(TR("Mit %d Baud antwortet unter Adresse %s schon ein anderes Gerät (%s). Nach dem Umstellen wären dort zwei, die sich nicht mehr trennen lassen.",
+                 "At %d baud another device already answers at address %s (%s). After the change there would be two that can no longer be told apart."),
+              baud, addr.c_str(), AddressText(have).c_str())
+        : Fmt(TR("Mit %d Baud kommen unter Adresse %s gestörte Antworten (%s). Nach dem Umstellen wäre der Zähler dort nicht eindeutig zu erreichen.",
+                 "At %d baud garbled replies arrive at address %s (%s). After the change the meter could not be reached there unambiguously."),
+              baud, addr.c_str(), FaultText(fault, opt_.de));
+    if (!x.secondary)
+        s += TR(" Dafür die vollständige Sekundäradresse des Zählers verwenden (Kennnummer, Hersteller, Version, Medium) oder zuerst jedem Gerät eine eigene "
+                "Primäradresse geben.",
+                " Use the complete secondary address of the meter for this (ID, manufacturer, version, medium) or first give each device its own primary "
+                "address.");
+    return Refuse(s);
+}
+
+Result Master::ChangeBaud(const Target& t, int newBaud, int accept)
+{
+    if (!BaudCI(newBaud)) return Result::Invalid;
+    if (port_.FixedSettings())
+        // transparentes Gateway: der Zaehler waere danach nicht mehr erreichbar, bis jemand das Gateway umstellt
+        return Refuse(TR("Über ein transparentes Gateway lässt sich der Zähler nach dem Umstellen der Baudrate nicht mehr erreichen. "
+                         "Dafür das Gateway mit RFC 2217 anlegen oder einen Pegelwandler am PC verwenden.",
+                         "Through a transparent gateway the meter could not be reached after changing the baud rate. "
+                         "Add the gateway with RFC 2217 or use a level converter at the PC for this."));
+    const int old = opt_.baud;
+    if (newBaud != old) {
+        // Zuerst, damit der Bus gar nicht erst gefragt wird, wenn es am Anschluss scheitert
+        const bool can = SetBaud(newBaud);
+        if (!port_.Alive() || !SetBaud(old)) return Result::PortError;
+        if (!can) return Refuse(PortCannot(newBaud, opt_.de));
+    }
+    Target x = t;
+    if (Addr(t) != ADDR_BROADCAST) {
+        Result r = AddressForWrite(t, &x, -1, accept);
+        if (r == Result::Ok) r = BaudFree(x, newBaud, accept);
+        if (r != Result::Ok) return r;
+    }
+    return SwitchBaud(x, newBaud);
+}
+
+Result Master::SwitchBaud(const Target& x, int newBaud)
+{
+    const uint8_t ci = BaudCI(newBaud);
+    if (!ci) return Result::Invalid;
+    const int old = opt_.baud;
+    const bool all = Addr(x) == ADDR_BROADCAST;
+    auto answers = [&](int baud) {
+        if (!SetBaud(baud)) return Result::PortError;
+        Log(LogKind::Info, Fmt(TR("Schnittstelle auf %d Baud gestellt – antwortet der Zähler?", "Port set to %d baud – does the meter answer?"), baud));
+        return Answers(x);
+    };
+    // Ab dem Senden kann der Zaehler umgestellt sein: erst klaeren, womit er antwortet, dann abbrechen
+    struct KeepGoing {
+        bool& f;
+        const bool before;
+        explicit KeepGoing(bool& b) : f(b), before(b) {}
+        ~KeepGoing() { f = before; }
+    } keep(ignoreCancel_);
+    Result r = Result::NoReply, sent = Result::NoReply, back = Result::PortError;
+    std::wstring other;                                      // z. B. ein anderer Zaehler
+    for (bool again = false;; again = true) {
+        // Auswahl bzw. SND_NKE direkt davor: Das FCB beginnt neu (siehe AddressForWrite)
+        const Result ready = x.secondary ? Select(x.sec) : SndNke(x.primary, 1);
+        if (!again && (ready == Result::Cancelled || ready == Result::PortError || (x.secondary && ready != Result::Ok))) return ready;
+        ignoreCancel_ = true;
+        back = Result::PortError;
+        sent = SendAck(Addr(x), ci, {}, -1);
+        Sleep(150);
+        if (sent != Result::PortError && all) {
+            const ExchangeInfo blind = last_;
+            if (!SetBaud(newBaud)) return Result::PortError;
+            last_ = blind;
+            Log(LogKind::Warn, Fmt(TR("Schnittstelle auf %d Baud umgestellt. Den Rundruf bestätigt kein Zähler – ob sie umgestellt haben, zeigt erst das Auslesen.",
+                                      "Port switched to %d baud. No meter acknowledges the broadcast – only reading shows whether they have switched."), newBaud));
+            return Result::Ok;
+        }
+        r = sent == Result::PortError ? sent : answers(newBaud);
+        if (r == Result::Ok) return r;
+        other = last_.fault == Fault::Unexpected ? why_ : std::wstring();
+        if (r != Result::PortError) back = newBaud != old ? answers(old) : r;
+        // Ohne Bestaetigung auf SND_NKE ist offen, welches FCB der Zaehler erwartet. Hat er den Befehl nur bestaetigt, gilt es beim zweiten Mal
+        if (again || back != Result::Ok || sent != Result::Ok || ready == Result::Ok) break;
+        Log(LogKind::Info, TR("SND_NKE blieb ohne Bestätigung, der Befehl wurde bestätigt, aber nicht ausgeführt – sende ihn mit gewechseltem FCB noch einmal",
+                              "SND_NKE was not acknowledged, the command was acknowledged but not executed – sending it again with the FCB toggled"));
+    }
+    if (back == Result::Ok) {
+        why_ = Fmt(sent == Result::Ok ? TR("Der Zähler hat die Umstellung auf %d Baud bestätigt, antwortet aber weiter mit %d Baud. Er hat die neue Baudrate nicht übernommen.",
+                                           "The meter acknowledged the change to %d baud but still answers at %d baud. It has not adopted the new baud rate.")
+                                      : TR("Der Zähler hat die Umstellung auf %d Baud nicht bestätigt und antwortet weiter mit %d Baud. Ob er die neue Baudrate kann, steht in seinem Datenblatt.",
+                                           "The meter did not acknowledge the change to %d baud and still answers at %d baud. Whether it supports the new baud rate is in its data sheet."),
+                   newBaud, old);
+    } else {
+        const std::wstring reason = !other.empty() ? other : ResultText(r == Result::PortError || back != Result::PortError ? r : back, opt_.de);
+        why_ = Fmt(TR("Die Umstellung auf %d Baud ist gesendet, aber nicht geprüft (%s). Mit welcher Baudrate der Zähler jetzt antwortet, ist offen: in Frage "
+                      "kommen %d und %d Baud. „Bus durchsuchen“ mit „Baudrate des Zählers an der Adresse oben suchen“ stellt es fest.",
+                      "The change to %d baud was sent but not verified (%s). Which baud rate the meter answers at now is open: %d and %d baud are possible. "
+                      "“Scan bus” with “Search the baud rate of the meter at the address above” finds out."),
+                   newBaud, reason.c_str(), old, newBaud);
+        if (back == Result::PortError) r = back;
+    }
+    Log(LogKind::Error, why_);
+    return r;
 }
 
 int Master::Listen(uint8_t* buf, size_t n, DWORD timeoutMs, DWORD& uartFlags)
@@ -614,6 +1157,7 @@ bool Master::SetBaud(int baud)
         Log(LogKind::Error, err);
         return false;
     }
+    if (const std::wstring n = port_.TakeNote(); !n.empty()) Log(LogKind::Warn, n);
     opt_.baud = baud;
     if (!port_.FastTimeout()) Sleep(50);           // Leitung nach dem Umschalten ruhig werden lassen
     port_.Purge();
@@ -626,6 +1170,15 @@ Result Master::Raw(const Bytes& tx, bool expectReply, Frame& rx)
 }
 
 // ================================================================== Bus-Suche
+
+std::wstring FoundAddress(const Found& f)
+{
+    if (f.ambiguous) return {};
+    if (!f.viaSecondary) return std::to_wstring(f.primary);
+    SecondaryAddress s = f.sec;
+    if (s.man == 0xFFFF) s.version = s.medium = 0xFF;      // feste Datenstruktur: Die Antwort nennt nur die Kennnummer zuverlaessig
+    return AddressText(s);
+}
 
 Result ScanPrimary(Master& m, int from, int to, bool readInfo, const FoundFn& found, const ProgressFn& progress)
 {
@@ -640,11 +1193,12 @@ Result ScanPrimary(Master& m, int from, int to, bool readInfo, const FoundFn& fo
         Found fd;
         fd.primary = (uint8_t)a;
         if (r != Result::Ok) {
-            fd.note = TD("gestörte Antwort – ob mehrere Geräte diese Adresse haben, zeigt die Sekundärsuche",
-                         "garbled reply – a secondary scan shows whether several devices have this address");
+            fd.ambiguous = true;
+            fd.note = TD("Antwort gestört – ob mehrere Geräte antworten, zeigt die Sekundärsuche",
+                         "reply garbled – a secondary scan shows whether several devices answer");
         } else if (readInfo) {
             Frame f;
-            Result r2 = m.ReqUd2((uint8_t)a, f, retries);
+            Result r2 = m.ReqUd2Single((uint8_t)a, f, retries);
             if (r2 == Result::Cancelled || r2 == Result::PortError) return r2;
             if (r2 == Result::Ok) {
                 Telegram tg;
@@ -656,10 +1210,18 @@ Result ScanPrimary(Master& m, int from, int to, bool readInfo, const FoundFn& fo
                     fd.sec.version = tg.h.fixed ? 0xFF : tg.h.version;
                     fd.sec.medium = tg.h.medium;
                 }
-            } else if (r2 == Result::Collision || r2 == Result::Invalid) {
+                if (m.Trouble())
+                    fd.note = TD("fehlerfrei erst nach einer gestörten Antwort – ob mehrere Geräte antworten, zeigt die Sekundärsuche",
+                                 "clean only after a garbled reply – a secondary scan shows whether several devices answer");
+            } else if (m.Last().fault == Fault::Unexpected) {
+                // gueltiges Telegramm, aber nicht von dieser Adresse (oder nur eine Bestaetigung: dann liefert der Zaehler keine Daten)
+                fd.ambiguous = f.type != FrameType::Ack;
+                fd.note = m.Why();
+            } else if (r2 != Result::NoReply && m.Last().fault != Fault::Low) {
                 // Bestaetigungen (E5) ueberlagern sich unauffaellig, Datentelegramme nicht
-                fd.note = TD("Bestätigung sauber, Daten gestört – ob mehrere Geräte diese Adresse haben, zeigt die Sekundärsuche",
-                             "acknowledge clean, data garbled – a secondary scan shows whether several devices have this address");
+                fd.ambiguous = true;
+                fd.note = TD("Daten gestört – ob mehrere Geräte antworten, zeigt die Sekundärsuche",
+                             "data garbled – a secondary scan shows whether several devices answer");
             } else {
                 fd.note = std::wstring(TD("Lesen: ", "reading: ")) + ResultText(r2, isDe);
             }
@@ -679,6 +1241,32 @@ struct SecScan {
     SecondaryAddress base;
     int probes = 0;
     bool isDe;
+    std::vector<SecondaryAddress> seen;       // gefundene Kennungen
+    struct Other {
+        SecondaryAddress have;
+        std::wstring pattern;
+    };
+    std::vector<Other> others;                // antworten auf ein Muster, das nicht zu ihrer Kennung passt
+
+    static bool Same(const SecondaryAddress& a, const SecondaryAddress& b)
+    {
+        return memcmp(a.id, b.id, 4) == 0 && a.man == b.man && a.version == b.version && a.medium == b.medium;
+    }
+
+    // Zaehler, die nur mit unpassender Kennung geantwortet haben, trotzdem nennen
+    void ReportOthers()
+    {
+        for (const Other& o : others) {
+            if (std::any_of(seen.begin(), seen.end(), [&](const SecondaryAddress& s) { return Same(s, o.have); })) continue;
+            seen.push_back(o.have);
+            Found fd;
+            fd.viaSecondary = fd.haveSec = fd.ambiguous = true;
+            fd.sec = o.have;
+            fd.note = Fmt(TD("antwortet auf das Suchmuster %s, obwohl diese Kennnummer nicht dazu passt",
+                             "answers to the search pattern %s although this ID does not match it"), o.pattern.c_str());
+            found(fd);
+        }
+    }
 
     Result Probe(const std::wstring& pattern, int topIndex)
     {
@@ -692,11 +1280,14 @@ struct SecScan {
         if (r == Result::NoReply) return Result::Ok;
         if (m.Last().fault == Fault::Low) return Result::Ok;   // Pegel 0 ist keine Kollision: nicht weiter verzweigen
         size_t f = pattern.find(L'F');
+        bool silent = false;
         if (r == Result::Ok) {                 // eine Bestaetigung – es kann trotzdem mehr als ein Geraet sein
             Frame fr;
-            Result r2 = m.ReqUd2(ADDR_NETWORK, fr, 1);
+            Result r2 = m.ReqUd2Single(ADDR_NETWORK, fr, 1);
             if (r2 == Result::Cancelled || r2 == Result::PortError) return r2;
-            if (r2 == Result::Ok) {
+            // Erst gestoert, dann fehlerfrei: Meint das Muster mehrere Zaehler, kann einer davon gerade geschwiegen haben. Weiter verzweigen
+            const bool mixed = r2 == Result::Ok && m.Trouble() && f != std::wstring::npos;
+            if (r2 == Result::Ok && !mixed) {
                 Telegram tg;
                 DecodeResponse(fr, tg, isDe);
                 Found fd;
@@ -708,20 +1299,34 @@ struct SecScan {
                     fd.sec.man = tg.h.fixed ? 0xFFFF : tg.h.man;
                     fd.sec.version = tg.h.fixed ? 0xFF : tg.h.version;
                     fd.sec.medium = tg.h.medium;
+                    AddressFromResponse(fr, s);
+                    seen.push_back(s);
                 } else {
                     fd.sec = s;
+                    fd.ambiguous = f != std::wstring::npos;
                     fd.note = TD("Antwort ohne Kopf", "reply without header");
                 }
                 found(fd);
                 return Result::Ok;
             }
             if (r2 == Result::NoReply) return Result::Ok;
+            if (!mixed && m.Last().fault == Fault::Unexpected) {
+                silent = fr.type == FrameType::Ack;
+                if (!silent) {
+                    // Gueltige Daten, aber von einem Zaehler, den das Muster nicht meint: nicht weiter verzweigen
+                    SecondaryAddress have;
+                    if (AddressFromResponse(fr, have)) others.push_back({ have, pattern });
+                    return Result::Ok;
+                }
+            }
         }
         if (f == std::wstring::npos) {        // Kennnummer vollstaendig und trotzdem Kollision
             Found fd;
             fd.viaSecondary = true;
             fd.sec = s;
-            fd.note = TD("mehrere Geräte mit gleicher Kennnummer", "several devices with the same ID");
+            fd.ambiguous = !silent;
+            fd.note = silent ? TD("bestätigt die Auswahl, liefert aber keine Daten", "acknowledges the selection but delivers no data")
+                             : TD("mehrere Geräte mit gleicher Kennnummer", "several devices with the same ID");
             found(fd);
             return Result::Ok;
         }
@@ -743,8 +1348,9 @@ Result ScanSecondary(Master& m, const std::wstring& mask, const SecondaryAddress
     for (wchar_t c : mask)
         if (c != L' ') p += (wchar_t)towupper(c);
     if (p.size() != 8) return Result::Invalid;
-    SecScan s{ m, found, progress, filter, 0, m.De() };
+    SecScan s{ m, found, progress, filter, 0, m.De(), {}, {} };
     Result r = s.Probe(p, -1);
+    s.ReportOthers();
     if (r == Result::Ok) {
         m.SndNke(ADDR_NETWORK, 0);            // Auswahl aufheben
         if (progress) progress(10, 10, L"");
@@ -756,7 +1362,7 @@ Result ScanSecondary(Master& m, const std::wstring& mask, const SecondaryAddress
 
 const int kBaudSearchOrder[8] = { 2400, 9600, 300, 1200, 4800, 19200, 38400, 600 };
 
-Result FindBaud(Master& m, const Target& t, int& found, const ProgressFn& progress, int skip)
+Result FindBaud(Master& m, const Target& t, int& found, const ProgressFn& progress, int skip, bool thorough)
 {
     const bool isDe = m.De();
     found = 0;
@@ -767,24 +1373,33 @@ Result FindBaud(Master& m, const Target& t, int& found, const ProgressFn& progre
         return Result::NoReply;
     }
     const int before = m.Baud();
-    const int total = skip ? 7 : 8;
+    const int passes = thorough && !t.secondary ? 2 : 1, total = (skip ? 7 : 8) * passes;
     int pos = 0, garbled = 0;
-    for (int b : kBaudSearchOrder) {
-        if (b == skip) continue;
-        if (m.Cancelled()) return Result::Cancelled;
-        if (progress) progress(pos, total, Fmt(TD("%d Baud", "%d baud"), b));
-        ++pos;
-        if (!m.SetBaud(b)) return Result::PortError;
-        m.Log(LogKind::Info, Fmt(TD("Baudrate-Suche: %d Baud", "Baud rate search: %d baud"), b));
-        // Ein Zaehler mit anderer Baudrate sieht nur Stoerzeichen und schweigt. Eine gestoerte Antwort heisst
-        // also: hier hat jemand verstanden (vermutlich mehrere Geraete an derselben Adresse).
-        Result r = t.secondary ? m.Select(t.sec, 1) : m.SndNke(t.primary, 1);
-        if (r == Result::Cancelled || r == Result::PortError) return r;
-        if (r == Result::Ok) {
-            found = b;
-            break;
+    std::wstring cannot;                               // Baudraten, die der Anschluss nicht kann
+    for (int pass = 0; pass < passes && !found && !garbled; ++pass) {
+        for (int b : kBaudSearchOrder) {
+            if (b == skip) continue;
+            if (m.Cancelled()) return Result::Cancelled;
+            if (progress) progress(pos, total, Fmt(TD("%d Baud", "%d baud"), b));
+            ++pos;
+            if (!m.SetBaud(b)) {
+                if (!m.PortAlive()) return Result::PortError;
+                if (!pass) cannot += (cannot.empty() ? L"" : L", ") + std::to_wstring(b);
+                continue;
+            }
+            m.Log(LogKind::Info, Fmt(pass ? TD("Baudrate-Suche: %d Baud, Datenabfrage ohne SND_NKE", "Baud rate search: %d baud, data request without SND_NKE")
+                                          : TD("Baudrate-Suche: %d Baud", "Baud rate search: %d baud"), b));
+            // Ein Zaehler mit anderer Baudrate sieht nur Stoerzeichen und schweigt. Eine gestoerte Antwort heisst
+            // also: hier hat jemand verstanden (vermutlich mehrere Geraete an derselben Adresse).
+            Frame f;
+            Result r = t.secondary ? m.Select(t.sec, 1) : pass ? m.ReqUd2(t.primary, f, 0) : m.SndNke(t.primary, 1);
+            if (r == Result::Cancelled || r == Result::PortError) return r;
+            if (r == Result::Ok) {
+                found = b;
+                break;
+            }
+            if ((r == Result::Collision || r == Result::Invalid) && m.Last().fault != Fault::Low && !garbled) garbled = b;
         }
-        if ((r == Result::Collision || r == Result::Invalid) && m.Last().fault != Fault::Low && !garbled) garbled = b;
     }
     if (!found && garbled) {
         found = garbled;
@@ -793,6 +1408,8 @@ Result FindBaud(Master& m, const Target& t, int& found, const ProgressFn& progre
                                     "No clean reply; the first garbled one came at %d baud – continuing at this baud rate"), garbled));
     }
     if (progress) progress(total, total, L"");
+    if (!cannot.empty())
+        m.Log(LogKind::Warn, Fmt(TD("Nicht geprüft, weil der Anschluss sie nicht kann: %s Baud", "Not checked because the port does not support them: %s baud"), cannot.c_str()));
     if (!found) {
         m.SetBaud(before);
         m.Log(LogKind::Warn, TD("Mit keiner Baudrate eine Antwort", "No reply at any baud rate"));

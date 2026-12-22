@@ -95,6 +95,15 @@ bool ReadUtf8File(const std::wstring& path, std::wstring& text)
     return true;
 }
 
+// Auf dem Datentraeger angekommen? Bei Netzlaufwerken zeigt sich ein Schreibfehler oft erst hier. Dateisysteme, die das nicht
+// kennen (manche virtuellen Laufwerke), gelten als in Ordnung.
+static bool Flushed(HANDLE h)
+{
+    if (FlushFileBuffers(h)) return true;
+    const DWORD e = GetLastError();
+    return e == ERROR_INVALID_FUNCTION || e == ERROR_NOT_SUPPORTED;
+}
+
 bool WriteUtf8File(const std::wstring& path, const std::wstring& text)
 {
     int n = WideCharToMultiByte(CP_UTF8, 0, text.c_str(), (int)text.size(), nullptr, 0, nullptr, nullptr);
@@ -106,7 +115,7 @@ bool WriteUtf8File(const std::wstring& path, const std::wstring& text)
     if (h == INVALID_HANDLE_VALUE) return false;
     DWORD w = 0;
     bool ok = WriteFile(h, b.data(), (DWORD)b.size(), &w, nullptr) && w == b.size();
-    ok = FlushFileBuffers(h) && ok;
+    ok = Flushed(h) && ok;
     CloseHandle(h);
     if (ok) ok = MoveFileExW(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0;
     if (!ok) DeleteFileW(tmp.c_str());
@@ -158,26 +167,43 @@ Append AppendCsv(const std::wstring& path, const std::vector<std::wstring>& head
     }
     if (exists && std::find(headers.begin(), headers.end(), first) == headers.end()) return Append::HeaderMismatch;
     // nur anhaengen; andere duerfen weiter lesen (Excel-Vorschau), aber nicht gleichzeitig schreiben
-    HANDLE h = CreateFileW(path.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    HANDLE h = CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (h == INVALID_HANDLE_VALUE) {
         if (winErr) *winErr = GetLastError();
         return Append::Failed;
     }
     LARGE_INTEGER size{};
-    GetFileSizeEx(h, &size);
     std::wstring text = rows;
     std::string b;
-    if (size.QuadPart == 0) {
-        b = "\xEF\xBB\xBF";
+    bool known = GetFileSizeEx(h, &size) != FALSE;
+    if (known && !exists) {                      // neu, leer oder nur eine BOM
+        if (size.QuadPart == 0) b = "\xEF\xBB\xBF";
         text = (headers.empty() ? std::wstring() : headers[0] + L"\r\n") + rows;
+    } else if (known) {
+        // Endet die letzte Zeile ohne Zeilenumbruch (von Hand oder mit anderen Programmen bearbeitet)? Dann erst abschliessen.
+        LARGE_INTEGER end;
+        end.QuadPart = size.QuadPart - 1;
+        char last = 0;
+        DWORD got = 0;
+        known = SetFilePointerEx(h, end, nullptr, FILE_BEGIN) && ReadFile(h, &last, 1, &got, nullptr) && got == 1;
+        if (known && last != '\n' && last != '\r') text = L"\r\n" + rows;
+    }
+    if (!known || !SetFilePointerEx(h, size, nullptr, FILE_BEGIN)) {
+        if (winErr) *winErr = GetLastError();
+        CloseHandle(h);
+        return Append::Failed;
     }
     int n = WideCharToMultiByte(CP_UTF8, 0, text.c_str(), (int)text.size(), nullptr, 0, nullptr, nullptr);
     size_t off = b.size();
     b.resize(off + (size_t)std::max(n, 0));
     if (n > 0) WideCharToMultiByte(CP_UTF8, 0, text.c_str(), (int)text.size(), b.data() + off, n, nullptr, nullptr);
     DWORD w = 0;
-    bool ok = b.empty() || (WriteFile(h, b.data(), (DWORD)b.size(), &w, nullptr) && w == b.size());
-    if (!ok && winErr) *winErr = GetLastError();
+    bool ok = b.empty() || (WriteFile(h, b.data(), (DWORD)b.size(), &w, nullptr) && w == b.size() && Flushed(h));
+    if (!ok) {
+        if (winErr) *winErr = GetLastError();
+        // z. B. Laufwerk voll: keine halbe Zeile stehen lassen, der Aufrufer schreibt spaeter alles noch einmal
+        if (SetFilePointerEx(h, size, nullptr, FILE_BEGIN)) SetEndOfFile(h);
+    }
     CloseHandle(h);
     return ok ? Append::Ok : Append::Failed;
 }
@@ -186,6 +212,12 @@ uint64_t NextSlot(uint64_t after, int minutes)
 {
     const uint64_t step = (uint64_t)std::max(minutes, 1) * 60ull * 10000000ull;
     return (after / step + 1) * step;
+}
+
+uint64_t SlotAfterClockBack(uint64_t next, uint64_t back, int minutes)
+{
+    const uint64_t shift = back + 2 * 10000000ull;               // 2 s Spiel: back ist nur so genau wie der Takt, der den Sprung bemerkt
+    return next > shift ? NextSlot(next - shift, minutes) : next;
 }
 
 uint64_t LocalNow()
@@ -392,7 +424,8 @@ Summary Summarize(const std::vector<Telegram>& ts)
     }
     auto pick = [&](Quantity q, int strict) -> const Record* {
         for (const Record* r : recs) {
-            if (!r->numeric || r->function != 0 || r->storage != 0 || Classify(*r) != q) continue;
+            // Nicht lesbar: trotzdem der Hauptwert. Der naechste Datensatz waere eine andere Groesse
+            if ((!r->numeric && !r->unreadable) || r->function != 0 || r->storage != 0 || Classify(*r) != q) continue;
             if (strict >= 1 && (r->tariff != 0 || r->subunit != 0)) continue;
             if (strict >= 2 && !r->note.empty()) continue;          // z. B. "pro Stunde": kein Zaehlerstand
             return r;
@@ -405,7 +438,7 @@ Summary Summarize(const std::vector<Telegram>& ts)
             if ((main = pick(q, strict)) != nullptr) break;
     if (!main)
         for (const Record* r : recs)
-            if (r->numeric && r->function == 0 && r->storage == 0) {
+            if ((r->numeric || r->unreadable) && r->function == 0 && r->storage == 0) {
                 main = r;
                 break;
             }
@@ -415,7 +448,7 @@ Summary Summarize(const std::vector<Telegram>& ts)
         s.quantity = main->name;
         s.value = main->value;
         s.unit = main->unit;
-        s.numeric = true;
+        s.numeric = main->numeric;
         s.number = main->number;
         sub = main->subunit;
         const Quantity q = Classify(*main);
@@ -442,6 +475,18 @@ Summary Summarize(const std::vector<Telegram>& ts)
     return s;
 }
 
+std::wstring IdentityMismatch(const Meter& mt, const Summary& s, bool de)
+{
+    if (!s.header) return {};
+    uint8_t want[4], have[4];
+    const bool ids = mbus::ParseBcdId(mt.id, want, false) && mbus::ParseBcdId(s.id, have, false);
+    if (ids && memcmp(want, have, 4) != 0)
+        return Fmt(TD("andere Kennnummer: gelesen %s, in der Liste steht %s", "different ID: read %s, the list says %s"), s.id.c_str(), mt.id.c_str());
+    if (!mt.man.empty() && !s.man.empty() && mt.man != s.man)
+        return Fmt(TD("anderer Hersteller: gelesen %s, in der Liste steht %s", "different manufacturer: read %s, the list says %s"), s.man.c_str(), mt.man.c_str());
+    return {};
+}
+
 // ================================================================== Ablesung
 
 Result ReadMeter(mbus::Master& m, const Meter& mt, bool nke, bool allTele, bool autoBaud, std::vector<Telegram>& out, int& foundBaud, std::wstring& err)
@@ -459,7 +504,13 @@ Result ReadMeter(mbus::Master& m, const Meter& mt, bool nke, bool allTele, bool 
                   baud, m.Baud());
         return Result::Invalid;
     }
-    if (!m.SetBaud(baud)) return Result::PortError;
+    if (!m.SetBaud(baud)) {
+        if (!m.PortAlive()) return Result::PortError;
+        // nur dieser Zaehler ist so nicht zu lesen; die anderen in der Liste schon
+        err = Fmt(TD("Der Anschluss lässt sich nicht auf die %d Baud dieses Zählers stellen (Grund im Protokoll).",
+                     "The port cannot be set to the %d baud of this meter (reason in the log)."), baud);
+        return Result::Invalid;
+    }
     Result r = m.ReadAll(t, nke, allTele, out);
     if (r == Result::NoReply && autoBaud && !m.Cancelled()) {
         m.Log(LogKind::Info, Fmt(TD("Keine Antwort mit %d Baud – suche die Baudrate", "No reply at %d baud – searching the baud rate"), baud));
@@ -472,6 +523,7 @@ Result ReadMeter(mbus::Master& m, const Meter& mt, bool nke, bool allTele, bool 
             r = m.ReadAll(t, nke, allTele, out);
         }
     }
+    if (r == Result::Invalid) err = m.Why();              // z. B. Antwort eines anderen Zaehlers
     return r;
 }
 

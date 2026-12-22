@@ -5,16 +5,16 @@ Small portable Windows tool to **read and configure M-Bus meters** (EN 13757-2/-
 **Download:** portable version under [Releases](https://github.com/MatzeRunner8/MBusConfBox/releases).
 Deutsch: [README.de.md](README.de.md)
 
-Version 1.6.1 (build 22)
+Version 1.6.2 (build 23)
 
 ## Features
 
 - **Read** – all records in plain text: quantity, value, unit, function, storage, tariff, subunit and raw bytes. Multi-telegram replies are fetched completely. Copy or save as CSV.
-- **Scan bus** – primary addresses 0–250 or secondary addresses with wildcard search (e.g. `FFFFFFFF`, `1234FFFF`), optionally one manufacturer only. Double-click takes over the address, “Add to meter list” takes over the results. Also finds the **baud rate** of a meter (300 to 38400 baud).
-- **Meter list** – your meters with name, location, address and baud rate, stored in `MBusConfBox-meters.csv` next to the EXE (also editable in Excel). “Read all” reads them one after the other into one table: meter reading, due-date value and due date, meter time and status per meter. If a meter does not answer, the other baud rates are tried and the list is corrected. Save the reading as CSV for Excel, one row per meter or one row per value. The columns “Success” and “Reply time” count every telegram of the session – in continuous mode they reveal meters with a bad connection.
-- **Cyclic reading** – reads the meter list every 1 minute to 24 hours, on the full minute, quarter hour or hour, and appends every reading to a history file (`MBusConfBox-history.csv`, CSV for Excel) – e.g. to watch consumption or flow temperature over days. While it runs, the PC does not go to sleep. If the file is open in Excel, the rows are added as soon as it is closed again; nothing is lost.
+- **Scan bus** – primary addresses 0–250 or secondary addresses with wildcard search (e.g. `FFFFFFFF`, `1234FFFF`), optionally one manufacturer only. Double-click takes over the address, “Add to meter list” takes over the results. If the reply of an address is garbled, for example because several meters answer there, the result says so and cannot be taken over as an address. Also finds the **baud rate** of a meter (300 to 38400 baud).
+- **Meter list** – your meters with name, location, address and baud rate, stored in `MBusConfBox-meters.csv` next to the EXE (also editable in Excel). “Read all” reads them one after the other into one table: meter reading, due-date value and due date, meter time and status per meter. If a meter does not answer, the other baud rates are tried and the list is corrected. If a different meter than the one entered answers at the address, the status says so, and the list only changes if you confirm. Save the reading as CSV for Excel, one row per meter or one row per value. The columns “Success” and “Reply time” count every telegram of the session – in continuous mode they reveal meters with a bad connection.
+- **Cyclic reading** – reads the meter list every 1 minute to 24 hours, on the full minute, quarter hour or hour, and appends every reading to a history file (`MBusConfBox-history.csv`, CSV for Excel) – e.g. to watch consumption or flow temperature over days. While it runs, the PC does not go to sleep. Continuous reading stays on the port that was selected at the start: if the port is missing, the missed reading is entered in the history with time and reason. Once a COM port is back, the reading is made up for; with a gateway, reading continues at the next scheduled time. If the file is open in Excel, the rows are added as soon as it is closed again, at the latest on exit to a file of their own. Sample values from the simulator go to a separate history file (`MBusConfBox-history-Simulator.csv`), never between real readings.
 - **Radio meters (wM-Bus)** – receives wireless M-Bus meters with a USB stick (IMST iM871A, Amber AMB8465 or CUL with culfw) in mode C1, T1 or S1: ID, manufacturer, device, meter reading, encryption, signal strength and all records. Decrypts AES-128 (OMS security modes 5 and 7, AES-CTR of the ELL) with one key per meter; compact telegrams (e.g. Kamstrup) are decoded once a full telegram of the meter has arrived. Paste a telegram from another program as hex to decode it; save the list as CSV. See below.
-- **Address and ID** – change primary address, ID, manufacturer, version, medium and baud rate of the meter.
+- **Address and ID** – change primary address, ID, manufacturer, version, medium and baud rate of the meter. See “Writing” below.
 - **Pulse adapters (Relay)** – reads and configures Relay PadPuls M1, M2 and M4: primary address, ID, medium, unit, counter reading, pulse value as a fraction (e.g. 5/2 × 1 l), tariff A/B, extended pulse sampling, device clock and next due date; freeze values, short/long telegram, erase monthly values, write protection. Shows the device clock, due-date value, serial number and monthly values. See below.
 - **Commands** – SND_NKE, application reset with subcode, deselect; manufacturer commands for Relay pulse adapters (freeze values, long/short telegram, write protection).
 - **Write record** – e.g. set counter values of pulse adapters (BCD or integer, storage/tariff/subunit, unit and resolution) with a preview of the telegram bytes.
@@ -36,6 +36,22 @@ Version 1.6.1 (build 22)
 | `255` | broadcast without reply, commands only |
 | `12345678` | secondary address (ID) |
 | `12345678 ABC 01 07` | secondary address with manufacturer, version, medium (`*` = any) |
+| `1234FFFF` | secondary address with wildcards (`F`), for reading only |
+
+## Writing
+
+Before MBusConfBox changes a meter, it asks at the address you entered. It only writes if the answer leaves one clear target:
+
+- **Primary address or complete secondary address:** if no error-free reply comes back, for example because two meters share the address, it does not write.
+- **Cannot be told for certain:** if a device only acknowledges and sends no data, or if garbled and clean replies alternate, MBusConfBox gives the reason and asks whether to send anyway.
+- **ID without manufacturer, version or medium:** it selects the meter that answers by its complete secondary address.
+- **Wildcards (`F`) in the ID:** not allowed for writing.
+- **254:** only after asking you, and only if exactly one meter answers. If that meter reacts to its secondary address, the command goes there instead of to 254.
+- **Through a network gateway:** two replies in a row must give the same identification, because many gateways do not report garbled characters.
+- **255 (broadcast):** only after asking you. No meter acknowledges the command, so MBusConfBox reports “sent, not confirmed”.
+- **Baud rate:** if another device already answers at this address at the new baud rate, the meter is not switched. Afterwards it checks which baud rate the meter answers at.
+
+For pulse adapters, the device that was read last must be the one that answers. Only “Own telegram” goes to a primary address without asking there first.
 
 ## USB level converters
 
@@ -50,13 +66,13 @@ The Micro-Master needs the “Silicon Labs CP210x” driver. Without it the conv
 Enter name, IP address or host name and port of the gateway on the page **Network gateways** and choose the mode:
 
 - **Transparent (TCP)** – the gateway passes the bytes through unchanged. Baud rate and parity (M-Bus: 8E1) are set in the gateway itself, usually on its web page; the baud rate above must match it. Over a transparent gateway MBusConfBox therefore neither searches nor changes the baud rate of a meter – afterwards the meter would no longer be reachable. Optical probe wake-up and RTS for inductive heads are not possible.
-- **RFC 2217** (Telnet with COM port control) – MBusConfBox sets baud rate and parity itself, as on a COM port; baud rate search and change work. If the gateway does not support RFC 2217, the connection test says so.
+- **RFC 2217** (Telnet with COM port control) – MBusConfBox sets baud rate and parity itself, as on a COM port; baud rate search and change work. If the gateway does not support RFC 2217 or does not confirm the baud rate, the connection test says so. If it reports a different baud rate than requested, MBusConfBox does not open the port.
 
 “Test connection” only connects (with negotiation for RFC 2217) and disconnects again; it does not ask any meter. A gateway is connected for each job and released afterwards, so that a central unit or another program can use it in between. The gateways are stored in `MBusConfBox.ini`.
 
 ## Relay pulse adapters
 
-The page **Pulse adapters (Relay)** reads the PadPuls at the port and address above. Writing is only possible afterwards: manufacturer, version and input are taken from the device’s reply, and before writing MBusConfBox shows a summary with the telegram bytes. With address 254 (only one device on the bus) “Input” selects which input of a PadPuls M2/M4 answers; with a primary or secondary address, the input with that address answers.
+The page **Pulse adapters (Relay)** reads the PadPuls at the port and address above. Writing is only possible afterwards: manufacturer, version and input are taken from the device’s reply, and before writing MBusConfBox shows a summary with the telegram bytes. It takes no settings from an incomplete reply. Clock and due date range from 2000 to 2099. With address 254 (only one device on the bus) “Input” selects which input of a PadPuls M2/M4 answers; with a primary or secondary address, the input with that address answers.
 
 **Write protection** (0F 55): afterwards the device accepts no settings any more. It can only be removed with the Unprotect button inside the sealed housing – not via the bus. MBusConfBox asks before setting it and then locks “Write” and “Erase monthly values”.
 
@@ -87,11 +103,11 @@ Runs on Windows 7 SP1, 8.1, 10 and 11 (64-bit); dark mode needs Windows 10 versi
 
 Own development (clean room). Procedure and timing (reply timeout, retries, FCB, optical wake-up), the Relay manufacturer commands and the PadPuls settings were derived from an analysis of the program MBConf; no third-party code was copied. Wireless M-Bus follows EN 13757-4/-7 and the OMS specification; some sample radio telegrams in the simulator come from the test data of the open-source project wmbusmeters.
 
-**Not tested with real meters** – so far it has only been checked against the built-in simulators (179 automatic checks). This also applies to network gateways, Relay pulse adapters and radio sticks: none of them has been tried with real hardware yet. Read first and compare before writing to important meters.
+**Not tested with real meters** – so far it has only been checked against the built-in simulators (332 automatic checks). This also applies to network gateways, Relay pulse adapters and radio sticks: none of them has been tried with real hardware yet. Read first and compare before writing to important meters.
 
 ## Build
 
-Visual Studio 2026 (Build Tools) with C++ tools, then `build.bat`. Output: `build\bin\MBusConfBox.exe` plus the test tool `build\test\mbuscli.exe` (`mbuscli selftest`). After linking, `tools\check_imports.ps1` checks that the EXE only uses Windows functions that Windows 7 already has (list: `tools\win7-imports.txt`).
+Visual Studio 2026 (Build Tools) with C++ tools, then `build.bat`. Output: `build\bin\MBusConfBox.exe` plus the test tool `build\test\mbuscli.exe` (`mbuscli selftest`; `mbuscli selftest ?` lists the groups, which can also be run one at a time or in parallel). After linking, `tools\check_imports.ps1` checks that the EXE only uses Windows functions that Windows 7 already has (list: `tools\win7-imports.txt`).
 
 ## License
 

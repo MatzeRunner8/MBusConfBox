@@ -46,7 +46,9 @@ struct Frame {
 };
 
 Bytes MakeShort(uint8_t c, uint8_t a);
-Bytes MakeLong(uint8_t c, uint8_t a, uint8_t ci, const Bytes& data);   // ohne Daten = Control-Frame
+// ohne Daten = Control-Frame. Das Laengenfeld ist ein Byte: hoechstens 252 Datenbytes, sonst leeres Ergebnis
+constexpr size_t MAX_DATA = 252;
+Bytes MakeLong(uint8_t c, uint8_t a, uint8_t ci, const Bytes& data);
 
 enum class Parse { NeedMore, Ok, Bad };
 // Sucht am Anfang von p ein vollstaendiges Telegramm. Bei Ok/Bad steht in used, wie viele Bytes
@@ -73,6 +75,13 @@ struct SecondaryAddress {
     Bytes Encode() const;
     std::wstring Text() const;                            // "12345678 REL v01 Wasser" ...
 };
+std::wstring AddressText(const SecondaryAddress& s);      // "12345678 REL 01 07" (wie die Adresszeile), * = beliebig
+bool HasWildcard(const uint8_t id[4]);                    // Kennnummer mit F-Stellen: kann mehrere Zaehler meinen
+// Kennung aus dem Kopf einer Antwort; false = kein Kopf mit Kennnummer. Die feste Datenstruktur nennt nur die
+// Kennnummer, Hersteller, Version und Medium bleiben dann FF (unbekannt).
+bool AddressFromResponse(const Frame& f, SecondaryAddress& s);
+// Passt eine gelesene Kennung zur Auswahl? F-Stellen sowie FFFF/FF gelten auf beiden Seiten als beliebig bzw. unbekannt
+bool Matches(const SecondaryAddress& select, const SecondaryAddress& have);
 
 // ------------------------------------------------------------------ Anwendungsschicht
 struct Header {
@@ -94,6 +103,7 @@ struct Record {
     std::wstring value;       // fertig formatierter Wert
     std::wstring note;        // Zusatz aus VIFE (z. B. "pro Stunde")
     bool numeric = false;
+    bool unreadable = false;  // Zahl mit ungueltigen BCD-Ziffern: value zeigt die Rohziffern
     double number = 0;        // Wert in "unit" (nur wenn numeric)
 };
 
@@ -113,6 +123,8 @@ std::wstring FunctionName(int f, bool de);
 std::wstring HexString(const uint8_t* p, size_t n);
 inline std::wstring HexString(const Bytes& b) { return HexString(b.data(), b.size()); }
 bool ParseHex(const std::wstring& s, Bytes& out);
+// Ganze Zahl von 0 bis max aus einem Eingabefeld (Leerzeichen aussen erlaubt); false bei anderen Zeichen und bei Ueberlauf
+bool ParseUInt(const std::wstring& s, unsigned long long& v, unsigned long long max);
 
 // Datentyp-Aufbau (DIF/VIF) eines Schreib-Datensatzes; fuer die Standard-Schreibbefehle
 Bytes CmdSetPrimary(uint8_t newAddr);                    // DIF 01 VIF 7A

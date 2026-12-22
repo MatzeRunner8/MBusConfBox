@@ -18,6 +18,13 @@ uint64_t Bcd(const Bytes& b)
     return v;
 }
 
+bool Digits(const Bytes& b)                          // nur Dezimalziffern?
+{
+    for (uint8_t x : b)
+        if ((x >> 4) > 9 || (x & 15) > 9) return false;
+    return true;
+}
+
 uint64_t Bin(const Bytes& b)
 {
     uint64_t v = 0;
@@ -45,7 +52,7 @@ Date TypeF(const Bytes& b)
     d.day = b[2] & 0x1F;
     d.month = b[3] & 0x0F;
     d.year = 2000 + (((b[2] & 0xE0) >> 5) | ((b[3] & 0xF0) >> 1));
-    d.valid = d.day >= 1 && d.day <= 31 && d.month >= 1 && d.month <= 12 && d.minute < 60 && d.hour < 24;
+    d.valid = d.day >= 1 && d.day <= 31 && d.month >= 1 && d.month <= 12 && d.minute < 60 && d.hour < 24 && d.year <= MAX_YEAR;
     return d;
 }
 
@@ -56,7 +63,7 @@ Date TypeG(const Bytes& b)
     d.day = b[0] & 0x1F;
     d.month = b[1] & 0x0F;
     d.year = 2000 + (((b[0] & 0xE0) >> 5) | ((b[1] & 0xF0) >> 1));
-    d.valid = d.day >= 1 && d.day <= 31 && d.month >= 1 && d.month <= 12;
+    d.valid = d.day >= 1 && d.day <= 31 && d.month >= 1 && d.month <= 12 && d.year <= MAX_YEAR;
     return d;
 }
 
@@ -128,6 +135,44 @@ std::wstring DateText(const Date& d, bool withTime)
     return b;
 }
 
+bool ParseDateText(const std::wstring& s, Date& d, bool withTime)
+{
+    d = Date{};
+    int v[5] = {}, n = 0;
+    size_t i = 0;
+    // Zahlen durch ".", ".", Leerzeichen und ":" getrennt; Leerzeichen dazwischen sind erlaubt
+    static const wchar_t sep[] = { L'.', L'.', L' ', L':' };
+    const int want = withTime ? 5 : 3;
+    auto skip = [&] { while (i < s.size() && (s[i] == L' ' || s[i] == L'\t')) ++i; };
+    for (;;) {
+        skip();
+        const size_t from = i;
+        while (i < s.size() && s[i] >= L'0' && s[i] <= L'9' && i - from < 4) v[n] = v[n] * 10 + (s[i++] - L'0');
+        if (i == from) return false;
+        if (++n == want) break;
+        const bool blank = i < s.size() && (s[i] == L' ' || s[i] == L'\t');
+        skip();
+        if (sep[n - 1] == L' ') {
+            if (!blank) return false;
+        } else if (i >= s.size() || s[i++] != sep[n - 1]) {
+            return false;
+        }
+    }
+    skip();
+    if (i != s.size()) return false;
+    const int dd = v[0], mm = v[1], yy = v[2] < 100 ? v[2] + 2000 : v[2];
+    static const int dim[] = { 31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31 };
+    if (yy < MIN_YEAR || yy > MAX_YEAR || mm < 1 || mm > 12 || dd < 1 || dd > dim[mm - 1] || v[3] > 23 || v[4] > 59) return false;
+    if (mm == 2 && dd == 29 && yy % 4 != 0) return false;                     // 2000 bis 2099: jedes vierte Jahr
+    d.year = yy;
+    d.month = mm;
+    d.day = dd;
+    d.hour = v[3];
+    d.minute = v[4];
+    d.valid = true;
+    return true;
+}
+
 bool Parse(const std::vector<mbus::Telegram>& ts, State& s, std::wstring& why, bool de)
 {
     s = State{};
@@ -150,12 +195,26 @@ bool Parse(const std::vector<mbus::Telegram>& ts, State& s, std::wstring& why, b
     s.medium = h.medium;
     s.status = h.status;
     s.access = h.access;
+    // Aus einer unvollstaendigen Antwort keine Einstellungen uebernehmen (fehlende Werte wuerden sonst als 0 geschrieben)
+    for (const mbus::Telegram& t : ts)
+        if (!t.error.empty()) {
+            why = TR("Antwort unvollständig: ", "Reply incomplete: ") + t.error;
+            return false;
+        }
+    if (ts.back().moreFollows) {
+        why = TR("Antwort unvollständig: Das Gerät kündigt weitere Telegramme an.", "Reply incomplete: the device announces more telegrams.");
+        return false;
+    }
     bool counter = false;
     for (const mbus::Telegram& t : ts) {
         for (const mbus::Record& r : t.records) {
             const uint8_t v0 = r.vib.empty() ? 0xFF : r.vib[0];
             const bool unitVif = r.vib.size() == 1 && (v0 <= 0x1F || v0 == 0x6E);
             if (!counter && unitVif && ((s.model != Model::M1 && r.dib == Bytes{ 0x0C }) || (s.model == Model::M1 && r.dib == Bytes{ 0x06 }))) {
+                if (s.model != Model::M1 && !Digits(r.data)) {
+                    why = TR("Zählerstand nicht lesbar: ", "Counter reading not readable: ") + r.value;
+                    return false;
+                }
                 s.vif = v0;
                 s.counter = s.model == Model::M1 ? Bin(r.data) : Bcd(r.data);
                 counter = true;
@@ -164,14 +223,12 @@ bool Parse(const std::vector<mbus::Telegram>& ts, State& s, std::wstring& why, b
             } else if (Is(r, { 0x42 }, { 0x6C })) {
                 s.lastDue = TypeG(r.data);
             } else if (r.dib == Bytes{ 0x4C } && unitVif) {
-                s.dueValue = Bcd(r.data);
-                s.haveDue = true;
+                s.haveDue = Digits(r.data);
+                s.dueValue = s.haveDue ? Bcd(r.data) : 0;
             } else if (Is(r, { 0x42 }, { 0xEC, 0x7E })) {
                 s.nextDue = TypeG(r.data);
             } else if (Is(r, { 0x0C }, { 0x78 })) {
-                wchar_t b[16];
-                swprintf_s(b, L"%08llu", (unsigned long long)Bcd(r.data));
-                s.fabNo = b;
+                s.fabNo = r.value;
             } else if (Is(r, { 0x0D }, { 0xFD, 0x0F })) {
                 s.software = r.value;
             } else if (Is(r, { 0x01 }, { 0xFD, 0x17 }) && !r.data.empty()) {
@@ -186,9 +243,15 @@ bool Parse(const std::vector<mbus::Telegram>& ts, State& s, std::wstring& why, b
             s.numerator = md[1];
             s.denominator = md[2];
         } else if (s.model != Model::M1 && md.size() >= 3) {
+            if (!Digits({ md[1] })) {
+                wchar_t b[128];
+                swprintf_s(b, de ? L"Impulswertigkeit nicht lesbar: Zähler %02X ist keine Dezimalzahl." : L"Pulse value not readable: numerator %02X is not a decimal number.", md[1]);
+                why = b;
+                return false;
+            }
             s.haveInfo = true;
             s.info = md[0];
-            s.numerator = (int)Bcd(Bytes{ md[1] });
+            s.numerator = (int)Bcd({ md[1] });
             s.denominator = md[2] ? md[2] : 256;
             if (md.size() >= 4) s.pstat = md[3];
             s.port = s.model == Model::M4 ? (s.info & 3) : (s.info & 1);
@@ -200,6 +263,15 @@ bool Parse(const std::vector<mbus::Telegram>& ts, State& s, std::wstring& why, b
     s.longMode = !s.fabNo.empty() || s.monthly > 0;
     if (!counter) {
         why = TR("Zählerstand fehlt in der Antwort.", "Counter reading missing in the reply.");
+        return false;
+    }
+    if (!s.haveInfo) {
+        why = TR("Herstellerdaten (0F) fehlen in der Antwort: Eingang und Impulswertigkeit sind nicht bekannt.",
+                 "Manufacturer data (0F) missing in the reply: input and pulse value are not known.");
+        return false;
+    }
+    if (s.port >= Ports(s.model)) {
+        why = TR("Die Antwort nennt einen Eingang, den das Gerät nicht hat.", "The reply names an input the device does not have.");
         return false;
     }
     s.ok = true;
@@ -258,6 +330,11 @@ bool BuildWrite(const Settings& s, Bytes& d, std::wstring& err, bool de)
             err = TR("Uhrzeit und nächsten Stichtag angeben.", "Enter the time and the next due date.");
             return false;
         }
+        for (const Date* x : { &s.now, &s.nextDue })
+            if (x->year < MIN_YEAR || x->year > MAX_YEAR) {          // PutF/PutG schreiben nur zwei Jahresstellen
+                err = TR("Uhrzeit und Stichtag: nur Jahre von 2000 bis 2099.", "Time and due date: only years from 2000 to 2099.");
+                return false;
+            }
         d.insert(d.end(), { 0x04, 0x6D });
         PutF(d, s.now);
         d.insert(d.end(), { 0x42, 0x6C });

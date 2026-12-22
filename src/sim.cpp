@@ -2,7 +2,7 @@
 //
 // Ein gedachter Strang mit sechs Zaehlern und zwei Relay-Impulsadaptern (PadPuls M2 mit zwei Kanaelen,
 // PadPuls M1), damit sich die Oberflaeche ohne Pegelwandler ausprobieren laesst. Der Zustand (Adressen, IDs, Baudraten, Zaehlerstaende) gilt fuer die ganze Programmsitzung.
-// Antworten mehrerer Zaehler werden wie auf dem echten Bus bitweise UND-verknuepft (Kollision).
+// Antworten mehrerer Zaehler werden wie auf dem echten Bus bitweise UND-verknuepft (Kollision), auch das Paritaetsbit.
 // Fuer die Fehlersuche lassen sich typische Fehlerbilder nachstellen (SetSimulatorFault).
 #include "port.h"
 #include "mbus.h"
@@ -123,6 +123,15 @@ void InitBus()
         c1.monthly[k] = 4100 - 25 * (uint64_t)k;
         c2.monthly[k] = 77001 - 400 * (uint64_t)k;
     }
+}
+
+// Gerade Paritaet: Das Paritaetsbit ist 1, wenn das Zeichen eine ungerade Zahl Einsen hat
+uint8_t Odd(uint8_t x)
+{
+    x ^= x >> 4;
+    x ^= x >> 2;
+    x ^= x >> 1;
+    return x & 1;
 }
 
 void PutBcd(Bytes& b, uint64_t v, int bytes)
@@ -543,9 +552,16 @@ private:
         if (replies.empty()) return;
         size_t len = 0;
         for (const Bytes& r : replies) len = std::max(len, r.size());
-        Bytes out(len, 0xFF);                                     // Ruhepegel = 1, gesendete 0 gewinnt
+        Bytes out(len, 0xFF), parity(len, 1);                     // Ruhepegel = 1, gesendete 0 gewinnt
         for (const Bytes& r : replies)
-            for (size_t i = 0; i < r.size(); ++i) out[i] &= r[i];
+            for (size_t i = 0; i < r.size(); ++i) {
+                out[i] &= r[i];
+                parity[i] &= Odd(r[i]);
+            }
+        // Passt das Paritaetsbit der Ueberlagerung nicht zum Zeichen, meldet der Empfaenger einen Fehler. Die Pruefsumme allein
+        // genuegt nicht: Sie stimmt bei zwei Zaehlern im Gleichtakt in bis zu 4 % der Faelle zufaellig.
+        for (size_t i = 0; i < len; ++i)
+            if (parity[i] != Odd(out[i])) flags_ |= CE_RXPARITY;
         // Stoerungen: einzelne Bits kippen (Pruefsumme falsch), der Empfaenger meldet Paritaets-/Rahmenfehler
         const SimFault f = Fault();
         int chance = 0;

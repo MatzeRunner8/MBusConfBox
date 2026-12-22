@@ -36,13 +36,18 @@ public:
     virtual DWORD FastTimeout() const { return 0; }
     // Netzwerk-Gateway: keine Wartezeit fuer die Busspannung, Antwortzeiten enthalten die Netzlaufzeit
     virtual bool IsNetwork() const { return false; }
+    // Meldet der Anschluss Paritaetsfehler zuverlaessig? Viele Gateways nicht, macOS auch an USB-Adaptern nicht
+    virtual bool SeesParity() const { return !IsNetwork(); }
     // Netzwerk-Gateway ohne RFC 2217: Baudrate und Paritaet stellt man im Gateway ein, nicht hier
     virtual bool FixedSettings() const { return false; }
+    // Hinweis nach Open/Configure, z. B. fehlende Bestaetigung des Gateways (leer = keiner); jeder kommt nur einmal
+    virtual std::wstring TakeNote() { return {}; }
 };
 
 struct PortInfo {
     std::wstring name;        // "COM3" oder "SIM"
     std::wstring label;       // "COM3 – USB-Serial (CH340)"
+    std::wstring id;          // Geraet dahinter (Windows: Instanz-ID), leer = unbekannt
 };
 
 // Vorhandene COM-Ports (Registrierung + Geraete-Manager-Namen), numerisch sortiert
@@ -89,7 +94,9 @@ std::unique_ptr<Port> CreateNetwork(const std::wstring& name);
 // passender Anschluss zum Namen: "SIM", "tcp://…", "rfc2217://…" oder ein COM-Port
 std::unique_ptr<Port> Create(const std::wstring& name);
 // Verbindung pruefen: aufbauen, bei RFC 2217 aushandeln, wieder trennen. Ergebnis als Text.
-bool TestNetwork(const std::wstring& name, int baud, std::wstring& text, bool de);
+// Unconfirmed: Verbindung und RFC 2217 stehen, das Gateway hat die Baudrate aber nicht bestaetigt.
+enum class NetTest { Failed, Unconfirmed, Ok };
+NetTest TestNetwork(const std::wstring& name, int baud, std::wstring& text, bool de);
 
 // Stellt einen Anschluss (z. B. den Simulator) als TCP-Server bereit, wie ein Netzwerk-Gateway.
 // Fuer den Selbsttest und "mbuscli serve"; lauscht nur auf 127.0.0.1, ausser any = true.
@@ -100,13 +107,16 @@ public:
     void Stop();
     int LocalPort() const { return port_; }
     int Clients() const { return clients_; }
+    // Selbsttest, RFC 2217: Gateway ohne Bestaetigungen bzw. eines, das nur diese Baudrate kann (0 = alle)
+    void Emulate(bool noAck, int onlyBaud) { noAck_ = noAck, onlyBaud_ = onlyBaud; }
 
 private:
     static DWORD WINAPI Run(void* p);
     void Serve(uintptr_t s);
     uintptr_t listen_ = ~(uintptr_t)0;
     HANDLE thread_ = nullptr;
-    volatile bool stop_ = false;
+    volatile bool stop_ = false, noAck_ = false;
+    volatile int onlyBaud_ = 0;
     bool rfc_ = false;
     int port_ = 0;
     volatile int clients_ = 0;

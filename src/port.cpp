@@ -218,8 +218,11 @@ std::vector<PortInfo> Enumerate()
             if (!SetupDiGetDevicePropertyW(di, &dd, &DEVPKEY_Device_BusReportedDeviceDesc, &pt, (BYTE*)bus, sizeof bus - sizeof(wchar_t), nullptr, 0) ||
                 pt != DEVPROP_TYPE_STRING)
                 bus[0] = 0;
+            wchar_t inst[512] = {};
+            if (!SetupDiGetDeviceInstanceIdW(di, &dd, inst, _countof(inst), nullptr)) inst[0] = 0;
             for (PortInfo& p : out)
                 if (_wcsicmp(p.name.c_str(), pn) == 0) {
+                    p.id = inst;
                     std::wstring f = fn;
                     std::wstring tail = L" (" + p.name + L")";     // "(COM3)" am Ende nicht doppelt zeigen
                     if (f.size() > tail.size() && _wcsicmp(f.c_str() + f.size() - tail.size(), tail.c_str()) == 0) f.resize(f.size() - tail.size());

@@ -132,32 +132,49 @@ struct Ui {
         wmKeyDel, wmHexLbl, wmHex, wmDecode;
 } u;
 
-struct Job {
-    std::wstring title, port;
-    port::Port* dev = nullptr;                  // gehoert g_dev; bleibt nach dem Auftrag offen
+// Was ein Auftrag ausser seiner Arbeit mitbringt. Es steht vor dem Start fest: Waehrend einer Rueckfrage laeuft das Programm weiter, und
+// der Dauerbetrieb kann einen eigenen Auftrag beginnen. Wer danach noch an g_job schriebe, traefe den falschen
+struct JobOpt {
+    std::wstring port;                          // fester Anschluss; leer = der oben gewaehlte
+    int progress = ProgScan;                    // was die Statuszeile waehrend des Auftrags zeigt
     bool quiet = false;                         // Fehler nur protokollieren, kein Meldungsfenster
-    mbus::Options opt;
-    std::function<Result(mbus::Master&)> work;
+    bool diag = false;                          // Pruefung der Seite "Fehlersuche": Ergebnis steht in deren Liste
+    bool write = false;                         // aendert einen Zaehler: den Grund eines Fehlschlags als Meldung zeigen
+    bool readAfter = false;                     // nach Erfolg neu lesen (Menue "Einstellungen")
     std::function<void()> onOk;                 // im Oberflaechen-Thread nach Erfolg
     std::function<void(Result)> onDone;         // im Oberflaechen-Thread nach jedem Ende (auch Fehler, Abbruch)
-    bool readAfter = false;
-    bool diag = false;                          // Pruefung der Seite "Fehlersuche": Ergebnis steht in deren Liste
+    std::function<void(int)> again;             // derselbe Auftrag noch einmal, mit diesem bestaetigten Zweifel (mbus::Doubt)
+};
+
+struct Job : JobOpt {
+    std::wstring title;
+    port::Port* dev = nullptr;                  // gehoert g_dev; bleibt nach dem Auftrag offen
+    mbus::Options opt;
+    std::function<Result(mbus::Master&)> work;
     Result result = Result::Ok;
+    int doubt = mbus::DOUBT_NONE;               // Zweifel, an dem er scheiterte und den der Benutzer ausraeumen kann
     std::wstring openError;
+    std::wstring why;                           // Grund in Worten (Master::Why), z. B. warum nicht gesendet wurde
+    bool blind = false;                         // gesendet, ohne dass ein Zaehler bestaetigt (Rundruf)
 };
 
 // Zaehlerliste: Eintrag der Datei plus Ergebnis der letzten Ablesung in dieser Sitzung
 struct MeterRow {
     meters::Meter m;
     bool pending = false, read = false;
+    bool sim = false;                           // die Ablesung stammt vom Simulator
+    int readBaud = 0;                           // Baudrate, mit der er geantwortet hat (0 = keine Antwort)
     Result result = Result::Ok;
     std::wstring when, error;
+    std::wstring mismatch;                      // Kennung der Ablesung passt nicht zum Eintrag: Unterschied in Worten
     meters::Summary sum;
     std::vector<mbus::Telegram> tele;
     mbus::Counters ctr;                         // Statistik aller Ablesungen dieser Sitzung (Telegramme einzeln)
 };
 struct MeterDone {                              // vom Ablese-Thread an die Oberflaeche
-    int key = 0, newBaud = 0;
+    int key = 0;
+    int baud = 0, newBaud = 0;                  // gefragt mit baud; newBaud: er antwortete mit einer anderen
+    bool sim = false;
     Result result = Result::Ok;
     std::wstring when, error;
     std::vector<mbus::Telegram> tele;
@@ -172,13 +189,17 @@ UINT g_dpi = 96;
 bool g_de = true;
 int g_page = PgRead;
 std::vector<Ctl> g_ctl;
-std::vector<port::PortInfo> g_ports;
+std::vector<port::PortInfo> g_ports;            // Auswahlliste oben: COM-Anschluesse, Gateways, Simulator
+std::vector<port::PortInfo> g_com;              // vorhandene COM-Anschluesse beim letzten Einlesen
+bool g_devicesChanged = false;                  // waehrend eines Auftrags oder einer Rueckfrage kam oder ging ein Geraet: danach neu einlesen
+int g_asking = 0;                               // offene Meldungsfenster: So lange bleiben die Auswahl oben und die Listen, wie sie sind
 std::vector<mbus::Telegram> g_tele;
 std::vector<mbus::Found> g_found;
 std::vector<uint8_t> g_medCodes;
 std::unique_ptr<Job> g_job;
 std::unique_ptr<port::Port> g_dev;              // zuletzt benutzter Anschluss, bleibt offen (Busspannung an)
 std::wstring g_devName;
+std::wstring g_released;                        // vom Benutzer fuer andere Programme freigegeben: nicht von selbst wieder oeffnen
 std::vector<drivers::Adapter> g_adapters;       // Seite "Adapter und Treiber"
 std::vector<std::wstring> g_noDriverSeen;       // schon gemeldete Adapter ohne Treiber (Instanz-IDs)
 HANDLE g_drvThread = nullptr;
@@ -190,8 +211,13 @@ bool g_closing = false;
 int g_rowH = 23;
 std::vector<MeterRow> g_meters;
 int g_meterKey = 0;
+bool g_metersDirty = false;                     // letzte Aenderung der Zaehlerliste ist noch nicht gespeichert
+bool g_metersUnread = false;                    // Datei beim Start nicht lesbar: vor dem Ueberschreiben sichern
 int g_progressKind = ProgScan;
 int g_mtOk = 0, g_mtFail = 0;                   // Ergebnis der laufenden Ablesung
+std::vector<int> g_mtOther;                     // darin: Zaehler (Schluessel) mit einer anderen Kennung als in der Liste
+std::wstring g_mtWhy;                           // Grund, wenn Zaehler wegen des Anschlusses nicht mehr gefragt wurden
+bool g_mtNone = false;                          // dann: kein einziger wurde gefragt
 std::vector<diag::Finding> g_findings;          // Seite "Fehlersuche"
 size_t g_runStart = 0;                          // erster Eintrag der laufenden Pruefung
 
@@ -214,6 +240,7 @@ std::wstring GatewayLabel(const Gateway& g)
 relay::State g_rl;
 bool g_rlHave = false;                          // g_rl gilt fuer Anschluss g_rlPort und Adresse g_rlAddr
 std::wstring g_rlWhy, g_rlHint, g_rlAddr, g_rlPort;
+std::wstring g_rlWhen;                          // Zeit der Ablesung: Der Zaehlerstand geht beim Schreiben mit, spaetere Impulse gehen verloren
 bool g_rlNowAuto = true;                        // Uhrzeitfeld folgt der PC-Uhr (nicht von Hand geaendert)
 std::vector<uint8_t> g_rlMed;                   // Medium-Codes der Auswahlliste
 
@@ -255,14 +282,21 @@ struct Cycle {
     bool running = false;                       // ein Durchlauf liest gerade
     bool allRec = false;                        // Format der Verlaufsdatei: eine Zeile je Wert
     int minutes = 15;
+    std::wstring port, portLabel, portId;       // fester Anschluss: beim Start gewaehlt, mit dem Geraet, das dort hing
     std::wstring path;
     std::vector<int> keys;                      // Zaehler (Schluessel) des Dauerbetriebs
     std::vector<int> done;                      // im laufenden Durchlauf gelesen
     uint64_t next = 0, started = 0, since = 0;  // Ortszeit in 100 ns
+    uint64_t clock = 0, up = 0;                 // Ortszeit und Laufzeit des PCs beim letzten Takt: So faellt eine zurueckgestellte Uhr auf
+    uint64_t retryAt = 0;                       // Laufzeit, ab der eine gesperrte Verlaufsdatei wieder versucht wird
+    uint64_t brokeAt = 0;                       // Laufzeit, zu der eine Ablesung an einem Anschluss scheiterte, den Windows noch meldete
+    bool missed = false;                        // Anschluss fehlte: Ablesung nachholen, sobald er wieder da ist
+    bool catchUp = false;                       // der laufende Durchlauf holt nach (nur einmal je Termin)
     int runs = 0, rows = 0;
+    int lost = 0;                               // ausgefallene Ablesungen: kein Zaehler gefragt, weil der Anschluss fehlte
     std::wstring pending;                       // noch nicht geschriebene Zeilen (Datei gesperrt)
     int pendingRows = 0;
-    bool lockWarned = false;
+    std::wstring fileWhy;                       // warum die Verlaufsdatei die Zeilen gerade nicht annimmt (leer = alles in Ordnung)
     std::wstring info;                          // zuletzt angezeigter Zustand
 } g_cyc;
 
@@ -295,13 +329,23 @@ std::wstring Trim(const std::wstring& s)
     return a == std::wstring::npos ? L"" : s.substr(a, b - a + 1);
 }
 
+std::wstring FirstLine(const std::wstring& s)
+{
+    const size_t n = s.find_first_of(L"\r\n");
+    return n == std::wstring::npos ? s : s.substr(0, n);
+}
+
 bool Checked(HWND h) { return SendMessageW(h, BM_GETCHECK, 0, 0) == BST_CHECKED; }
 void SetCheck(HWND h, bool on) { SendMessageW(h, BM_SETCHECK, on ? BST_CHECKED : BST_UNCHECKED, 0); }
 int ComboSel(HWND h) { return (int)SendMessageW(h, CB_GETCURSEL, 0, 0); }
 
+// Solange das Fenster offen ist, laufen Zeitgeber, Geraetemeldungen und der Dauerbetrieb weiter (siehe g_asking, StartJob)
 int MsgBox(const std::wstring& text, UINT flags)
 {
-    return DarkMessageBox(g_wnd, text, APP_NAME, flags, TR("&Ja", "&Yes"), TR("&Nein", "&No"), L"OK", TR("Abbrechen", "Cancel"));
+    ++g_asking;
+    const int r = DarkMessageBox(g_wnd, text, APP_NAME, flags, TR("&Ja", "&Yes"), TR("&Nein", "&No"), L"OK", TR("Abbrechen", "Cancel"));
+    if (--g_asking == 0 && !g_thread && std::exchange(g_devicesChanged, false)) SetTimer(g_wnd, TIMER_DEVCHANGE, 100, nullptr);
+    return r;
 }
 
 // ----------------------------------------------------------------------- Einstellungen (INI neben der EXE)
@@ -694,47 +738,67 @@ int DropWidth(HWND cb, const std::vector<port::PortInfo>& ports)
     return w + S(30);
 }
 
+int FindPort(const std::vector<port::PortInfo>& list, const std::wstring& name)
+{
+    for (int i = 0; i < (int)list.size(); ++i)
+        if (_wcsicmp(list[i].name.c_str(), name.c_str()) == 0) return i;
+    return -1;
+}
+
+// COM-Anschluss, der gerade nicht vorhanden ist (abgezogen oder an diesem PC nie da gewesen)
+bool PortMissing(const std::wstring& name)
+{
+    return !name.empty() && !port::IsSimulator(name) && !port::IsNetwork(name) && FindPort(g_com, name) < 0;
+}
+
+// Anschlussliste in die Auswahl eintragen und want waehlen. Fehlt er, bleibt er als "nicht angeschlossen" gewaehlt: Auf einen
+// anderen Anschluss oder den Simulator wechselt nur der Benutzer, sonst kaemen die Werte unbemerkt von einem anderen Bus.
+// none: Auswahl, solange noch nichts gewaehlt ist (-1 = keine)
+void FillPortCombo(HWND cb, std::vector<port::PortInfo>& list, const std::wstring& want, int none)
+{
+    int pick = want.empty() ? none : FindPort(list, want);
+    if (pick < 0 && !want.empty()) {
+        list.insert(list.begin(), { want, want + TR(" – nicht angeschlossen", " – not connected") });
+        pick = 0;
+    }
+    SendMessageW(cb, CB_RESETCONTENT, 0, 0);
+    for (const port::PortInfo& pi : list) SendMessageW(cb, CB_ADDSTRING, 0, (LPARAM)pi.label.c_str());
+    SendMessageW(cb, CB_SETCURSEL, pick, 0);
+    // aufgeklappte Liste so breit, dass lange Geraetenamen ganz lesbar sind
+    SendMessageW(cb, CB_SETDROPPEDWIDTH, DropWidth(cb, list), 0);
+}
+
 // Funkstick: dieselben COM-Anschluesse wie oben, dazu der Funk-Simulator (Standard, solange nichts gewaehlt ist)
-void FillRadioPorts(const std::vector<port::PortInfo>& com)
+void FillRadioPorts()
 {
     if (!u.wmPort) return;
-    std::wstring cur = g_set.wmPort.empty() ? L"SIM" : g_set.wmPort;
     const int sel = ComboSel(u.wmPort);
-    if (sel >= 0 && sel < (int)g_radioPorts.size()) cur = g_radioPorts[sel].name;
-    g_radioPorts = com;
+    const std::wstring want = sel >= 0 && sel < (int)g_radioPorts.size() ? g_radioPorts[sel].name : g_set.wmPort;
+    g_radioPorts = g_com;
     g_radioPorts.push_back({ L"SIM", TR("SIM – Funk-Simulator (Beispielzähler)", "SIM – radio simulator (sample meters)") });
-    SendMessageW(u.wmPort, CB_RESETCONTENT, 0, 0);
-    int pick = (int)g_radioPorts.size() - 1;
-    for (int i = 0; i < (int)g_radioPorts.size(); ++i) {
-        SendMessageW(u.wmPort, CB_ADDSTRING, 0, (LPARAM)g_radioPorts[i].label.c_str());
-        if (_wcsicmp(g_radioPorts[i].name.c_str(), cur.c_str()) == 0) pick = i;
-    }
-    SendMessageW(u.wmPort, CB_SETCURSEL, pick, 0);
-    SendMessageW(u.wmPort, CB_SETDROPPEDWIDTH, DropWidth(u.wmPort, g_radioPorts), 0);
+    FillPortCombo(u.wmPort, g_radioPorts, want, (int)g_radioPorts.size() - 1);
 }
 
 void FillPorts()
 {
-    std::wstring cur;
-    int sel = ComboSel(u.port);
-    if (sel >= 0 && sel < (int)g_ports.size()) cur = g_ports[sel].name;
-    const std::vector<port::PortInfo> com = port::Enumerate();
-    g_ports = com;
+    std::wstring want = g_set.port;             // zuletzt gewaehlter Anschluss (kommt z. B. nach dem Wiedereinstecken zurueck)
+    const int none = g_ports.empty() && want.empty() ? 0 : -1;       // nur beim ersten Start ist der erste Anschluss vorgewaehlt
+    g_com = port::Enumerate();
+    g_ports = g_com;
     for (const Gateway& g : g_gws) g_ports.push_back({ port::NetworkName(g.a), GatewayLabel(g) });     // Seite "Netzwerk-Gateways"
+    if (port::IsNetwork(want) && FindPort(g_ports, want) < 0) want.clear();                            // Gateway aus der Liste entfernt
     g_ports.push_back({ L"SIM", TR("SIM – Simulator (ohne Zähler ausprobieren)", "SIM – simulator (try without a meter)") });
-    // zuerst der zuletzt gewaehlte Anschluss (kommt z. B. nach dem Wiedereinstecken zurueck; auch der Simulator)
-    for (const auto& pi : g_ports)
-        if (!g_set.port.empty() && _wcsicmp(pi.name.c_str(), g_set.port.c_str()) == 0) cur = g_set.port;
-    SendMessageW(u.port, CB_RESETCONTENT, 0, 0);
-    int pick = 0;
-    for (int i = 0; i < (int)g_ports.size(); ++i) {
-        SendMessageW(u.port, CB_ADDSTRING, 0, (LPARAM)g_ports[i].label.c_str());
-        if (_wcsicmp(g_ports[i].name.c_str(), cur.c_str()) == 0) pick = i;
-    }
-    SendMessageW(u.port, CB_SETCURSEL, pick, 0);
-    // aufgeklappte Liste so breit, dass lange Geraetenamen ganz lesbar sind
-    SendMessageW(u.port, CB_SETDROPPEDWIDTH, DropWidth(u.port, g_ports), 0);
-    FillRadioPorts(com);
+    FillPortCombo(u.port, g_ports, want, none);
+    const int pick = ComboSel(u.port);
+    g_set.port = pick >= 0 ? g_ports[pick].name : std::wstring();
+    FillRadioPorts();
+}
+
+// Name des oben gewaehlten Anschlusses, leer = keiner gewaehlt
+std::wstring TopPortName()
+{
+    const int pi = ComboSel(u.port);
+    return pi >= 0 && pi < (int)g_ports.size() ? g_ports[pi].name : std::wstring();
 }
 
 // ----------------------------------------------------------------------- Protokoll und Statuszeile
@@ -958,14 +1022,7 @@ void UpdateTexts()
 
 // ----------------------------------------------------------------------- Datensatz bauen
 
-bool ParseUInt(const std::wstring& s, unsigned long long& v, unsigned long long max)
-{
-    std::wstring t = Trim(s);
-    if (t.empty() || t.size() > 20 || !std::all_of(t.begin(), t.end(), iswdigit)) return false;
-    wchar_t* e = nullptr;
-    v = wcstoull(t.c_str(), &e, 10);
-    return e && !*e && v <= max;
-}
+using mbus::ParseUInt;
 
 bool BuildRecord(Bytes& out, std::wstring& err)
 {
@@ -1093,6 +1150,9 @@ DWORD WINAPI JobProc(void* p)
         j->dev->Close();
     } else {
         j->result = j->work(m);
+        j->why = m.Why();
+        if (j->result == Result::Refused) j->doubt = m.Unsure();
+        j->blind = j->result == Result::Ok && m.Last().blind;
         m.Close();
         if (j->result == Result::PortError) j->dev->Close();      // beim naechsten Auftrag neu oeffnen
     }
@@ -1100,14 +1160,14 @@ DWORD WINAPI JobProc(void* p)
     return 0;
 }
 
+// portName: fester Anschluss oder leer, dann der oben gewaehlte
 bool CollectOptions(mbus::Options& o, std::wstring& portName)
 {
-    int pi = ComboSel(u.port);
-    if (pi < 0 || pi >= (int)g_ports.size()) {
+    if (portName.empty()) portName = TopPortName();
+    if (portName.empty()) {
         MsgBox(TR("Bitte einen Anschluss wählen.", "Please choose a port."), MB_OK | MB_ICONWARNING);
         return false;
     }
-    portName = g_ports[pi].name;
     int bi = ComboSel(u.baud);
     o.baud = kBauds[bi < 0 ? 3 : bi];
     o.retries = std::max(0, ComboSel(u.retries));
@@ -1137,27 +1197,39 @@ bool CollectTarget(mbus::Target& t, bool forRead)
 
 bool DriverInstallRunning();
 
-void StartJob(const std::wstring& title, std::function<Result(mbus::Master&)> work, std::function<void()> onOk = nullptr, bool readAfter = false,
-              bool quiet = false)
+// Was gerade keinen neuen Auftrag zulaesst (leer = nichts)
+std::wstring BusyWith()
 {
-    if (g_thread) return;
-    if (DriverInstallRunning()) {
-        if (!quiet) SetStatus(0, TR("Bitte warten – der Treiber wird gerade installiert …", "Please wait – the driver is being installed …"));
-        return;
-    }
-    if (g_gwTesting) {
-        if (!quiet) SetStatus(0, TR("Bitte warten – das Gateway wird gerade geprüft …", "Please wait – the gateway is being tested …"));
-        return;
+    if (g_thread) return Fmt(TR("Es läuft schon ein Auftrag: %s.", "A job is already running: %s."), g_job ? g_job->title.c_str() : L"?");
+    if (DriverInstallRunning()) return TR("Der Treiber wird gerade installiert.", "The driver is being installed right now.");
+    if (g_gwTesting) return TR("Das Gateway wird gerade geprüft.", "The gateway is being tested right now.");
+    return {};
+}
+
+// true: Dieser Auftrag laeuft. false: Er hat nicht begonnen, und der Benutzer weiss es (ausser bei quiet)
+bool StartJob(const std::wstring& title, std::function<Result(mbus::Master&)> work, JobOpt o = {})
+{
+    if (const std::wstring busy = BusyWith(); !busy.empty()) {
+        if (o.quiet) return false;
+        if (g_thread || o.write)                 // waehrend einer Rueckfrage begonnen, z. B. vom Dauerbetrieb: nicht stillschweigend uebergehen
+            MsgBox(title + (o.write ? TR(": nicht gesendet", ": not sent") : TR(": nicht gestartet", ": not started")) + L"\n\n" + busy +
+                       TR(" Bitte danach noch einmal versuchen.", " Please try again afterwards."),
+                   MB_OK | MB_ICONWARNING);
+        else
+            SetStatus(0, TR("Bitte warten: ", "Please wait: ") + busy);
+        return false;
     }
     auto j = std::make_unique<Job>();
-    if (!CollectOptions(j->opt, j->port)) return;
+    static_cast<JobOpt&>(*j) = std::move(o);
+    if (!CollectOptions(j->opt, j->port)) return false;
     if (g_radio && !port::IsSimulator(j->port) && _wcsicmp(g_radio->port.c_str(), j->port.c_str()) == 0) {
-        if (!quiet)
+        if (!j->quiet)
             MsgBox(Fmt(TR("%s ist gerade vom Funkempfang belegt (Seite „Funkzähler“).", "%s is in use by radio reception (page “Radio meters”)."),
                        j->port.c_str()),
                    MB_OK | MB_ICONWARNING);
-        return;
+        return false;
     }
+    if (_wcsicmp(g_released.c_str(), j->port.c_str()) == 0) g_released.clear();      // wird jetzt wieder gebraucht
     if (!g_dev || _wcsicmp(g_devName.c_str(), j->port.c_str()) != 0) {
         if (g_dev) g_dev->Close();
         g_dev = port::Create(j->port);
@@ -1165,11 +1237,9 @@ void StartJob(const std::wstring& title, std::function<Result(mbus::Master&)> wo
     }
     j->dev = g_dev.get();
     j->opt.keepOpen = !port::IsNetwork(j->port);   // Gateways nach jedem Auftrag freigeben: viele nehmen nur eine Verbindung an
-    j->quiet = quiet;
     j->title = title;
     j->work = std::move(work);
-    j->onOk = std::move(onOk);
-    j->readAfter = readAfter;
+    g_progressKind = j->progress;
     g_cancel = false;
     LogUi(mbus::LogKind::Info, Fmt(L"%s – %s, %d Baud%s", title.c_str(), j->port.c_str(), j->opt.baud,
                                    j->opt.opto ? TR(", Optokopf", ", optical head") : L""));
@@ -1182,6 +1252,7 @@ void StartJob(const std::wstring& title, std::function<Result(mbus::Master&)> wo
         SetRunning(false);
         SetStatus(0, TR("Fehler", "Error"));
     }
+    return g_thread != nullptr;
 }
 
 void StartRead()
@@ -1203,17 +1274,36 @@ void StartRead()
 void OpenPortEarly()
 {
     if (g_thread) return;
-    int pi = ComboSel(u.port);
-    if (pi < 0 || pi >= (int)g_ports.size() || port::IsSimulator(g_ports[pi].name) || port::IsNetwork(g_ports[pi].name)) return;
-    if (g_dev && g_dev->IsOpen() && _wcsicmp(g_devName.c_str(), g_ports[pi].name.c_str()) == 0) return;
-    StartJob(TR("Anschluss öffnen", "Open port"), [](mbus::Master&) { return Result::Ok; }, nullptr, false, true);
+    const std::wstring name = TopPortName();
+    if (name.empty() || port::IsSimulator(name) || port::IsNetwork(name) || PortMissing(name)) return;
+    if (_wcsicmp(g_released.c_str(), name.c_str()) == 0) return;       // sonst naehme ihn jedes angesteckte Geraet dem anderen Programm wieder weg
+    if (g_dev && g_dev->IsOpen() && _wcsicmp(g_devName.c_str(), name.c_str()) == 0) return;
+    JobOpt o;
+    o.quiet = true;
+    StartJob(TR("Anschluss öffnen", "Open port"), [](mbus::Master&) { return Result::Ok; }, std::move(o));
 }
 
+// Der oben gewaehlte Anschluss bleibt zu, bis ihn ein Auftrag braucht oder der Benutzer ihn neu waehlt
 void ReleasePort()
 {
-    if (g_thread || !g_dev || !g_dev->IsOpen()) return;
+    if (g_thread) {
+        MsgBox(TR("Der Anschluss ist noch nicht freigegeben.\n\n", "The port is not released yet.\n\n") + BusyWith() +
+                   TR(" Bitte danach noch einmal versuchen.", " Please try again afterwards."),
+               MB_OK | MB_ICONINFORMATION);
+        return;
+    }
+    g_released = TopPortName();
+    if (!g_dev || !g_dev->IsOpen()) {
+        SetStatus(0, TR("Kein Anschluss geöffnet – nichts freizugeben", "No port open – nothing to release"));
+        return;
+    }
     g_dev->Close();
-    LogUi(mbus::LogKind::Info, g_devName + TR(" freigegeben", " released"));
+    std::wstring s = g_devName + TR(" freigegeben", " released");
+    if (g_cyc.on && g_cyc.next && _wcsicmp(g_cyc.port.c_str(), g_devName.c_str()) == 0)
+        s += Fmt(TR(" – der Dauerbetrieb öffnet ihn zur nächsten Ablesung %s wieder", " – continuous reading opens it again for the next reading %s"),
+                 meters::SlotText(g_cyc.next, g_de).c_str());
+    LogUi(mbus::LogKind::Info, s);
+    SetStatus(0, s);
 }
 
 // ----------------------------------------------------------------------- Adapter und Treiber
@@ -1384,12 +1474,22 @@ void AnnounceMissingDrivers()
 // Ein Geraet kam oder ging: Adapter- und Anschlussliste nachziehen, gewaehlten Anschluss wieder oeffnen
 void OnDevicesChanged()
 {
-    FillAdapters();
-    AnnounceMissingDrivers();
-    if (g_thread) return;
-    if (g_dev && g_dev->IsOpen() && !g_dev->Alive()) {
+    if (!g_thread && g_dev && g_dev->IsOpen() && !g_dev->Alive()) {
         g_dev->Close();
         LogUi(mbus::LogKind::Info, g_devName + TR(" wurde getrennt", " was disconnected"));
+    }
+    if (g_asking) {
+        // Erst nach der Antwort: Die Frage gilt fuer den Anschluss, der jetzt oben steht. Der Dauerbetrieb erfaehrt es trotzdem gleich
+        g_devicesChanged = true;
+        g_com = port::Enumerate();
+        UpdateCycleUi();
+        return;
+    }
+    FillAdapters();
+    AnnounceMissingDrivers();
+    if (g_thread) {
+        g_devicesChanged = true;                // nach dem Auftrag nachholen
+        return;
     }
     if (!g_drvPending.empty()) {
         const drivers::Adapter* a = FindAdapter(g_drvPending);
@@ -1461,7 +1561,7 @@ void StartPowerJob()
 {
     int i = SelectedAdapter();
     if (g_drvThread || i < 0 || g_adapters[i].power == drivers::Adapter::Power::Unknown) return;
-    const drivers::Adapter& a = g_adapters[i];
+    const drivers::Adapter a = g_adapters[i];   // Kopie: Die Liste kann neu eingelesen werden, solange die Rueckfrage offen ist
     const bool allow = a.power == drivers::Adapter::Power::Off;
     std::wstring q = allow
         ? Fmt(TR("Energiesparen für „%s“ wieder erlauben?\n\nWindows schaltet den Adapter dann nach kurzer Ruhe wieder ab; beim Relay Micro-Master fällt "
@@ -1480,7 +1580,7 @@ void StartPowerJob()
                  "“Allow the computer to turn off this device to save power” in Device Manager. The adapter then draws power from the USB port "
                  "all the time (a little more battery use on a laptop). You can undo it here at any time.\n\nWindows asks for administrator rights."),
               a.name.c_str());
-    if (MsgBox(q, MB_YESNO | MB_ICONQUESTION) != IDYES) return;
+    if (MsgBox(q, MB_YESNO | MB_ICONQUESTION) != IDYES || g_drvThread) return;
     auto j = std::make_unique<DrvJob>();
     j->power = true;
     j->allow = allow;
@@ -1615,34 +1715,71 @@ void UseAdapterPort()
 {
     int i = SelectedAdapter();
     if (i < 0 || g_adapters[i].port.empty() || g_thread) return;
+    g_released.clear();
     g_set.port = g_adapters[i].port;
     FillPorts();
     UpdatePortStatus();
     OpenPortEarly();
 }
 
-// Schreibauftrag an die eingestellte Adresse; vorher ggf. auswaehlen
+// Adresse fuer einen Schreibbefehl: Platzhalter ablehnen, bei 254 und 255 (alle Zaehler) nachfragen. Ob an der Adresse genau
+// ein Zaehler antwortet, prueft danach der Auftrag (Master::AddressForWrite). expect: Kennung, die dort antworten muss.
+bool CollectWriteTarget(mbus::Target& t, const mbus::SecondaryAddress* expect = nullptr)
+{
+    if (!CollectTarget(t, false)) return false;
+    if (expect) t.sec = *expect;
+    if (const std::wstring no = mbus::NotWritable(t, g_de); !no.empty()) {
+        MsgBox(no, MB_OK | MB_ICONWARNING);
+        SetFocus(u.addr);
+        return false;
+    }
+    if (t.secondary || t.primary <= 250) return true;
+    return MsgBox(t.primary == mbus::ADDR_TEST
+                      ? TR("Auf Adresse 254 reagieren alle angeschlossenen Zähler. Sie ist für den Fall gedacht, dass genau ein Zähler am Bus hängt.\n\n"
+                           "MBusConfBox fragt vorher dort nach. Antworten mehrere, sendet es nicht; ist es nicht sicher zu erkennen, fragt es noch einmal.\n\n"
+                           "Fortfahren?",
+                           "All connected meters react to address 254. It is meant for the case that exactly one meter is on the bus.\n\n"
+                           "MBusConfBox asks there first. If several answer, it does not send; if this cannot be told for certain, it asks you again.\n\n"
+                           "Continue?")
+                      : TR("Adresse 255 ist ein Rundruf: Alle Zähler führen den Befehl aus, keiner bestätigt ihn. Ob er angekommen ist, zeigt erst "
+                           "das Auslesen.\n\nTrotzdem senden?",
+                           "Address 255 is a broadcast: all meters execute the command, none acknowledges it. Whether it arrived is only shown by "
+                           "reading the meters.\n\nSend anyway?"),
+                  MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) == IDYES;
+}
+
+// Auftrag, der einen Zaehler aendert. Scheitert er nur an einem Zweifel, den der Benutzer ausraeumen kann (mbus::Doubt), fragt WM_APP_DONE
+// nach und startet ihn mit accept noch einmal
+struct WriteJob {
+    std::wstring title;
+    std::function<Result(mbus::Master&, int accept)> work;
+    std::function<void()> onOk;
+    bool readAfter = false;
+};
+
+void RunWrite(const WriteJob& w, int accept = mbus::DOUBT_NONE)
+{
+    JobOpt o;
+    o.write = true;
+    o.readAfter = w.readAfter;
+    o.onOk = w.onOk;
+    o.again = [w, accept](int doubt) { RunWrite(w, accept | doubt); };
+    StartJob(w.title, [work = w.work, accept](mbus::Master& m) { return work(m, accept); }, std::move(o));
+}
+
+// Schreibauftrag an die eingestellte Adresse, nur wenn dort genau ein Zaehler (bei expect: genau dieser) antwortet oder der
+// Benutzer zugestimmt hat (Rundruf, Zweifel)
 void StartWrite(const std::wstring& title, std::function<Result(mbus::Master&, uint8_t)> fn, std::function<void()> onOk = nullptr,
-                bool readAfter = true, bool warnAll = false)
+                bool readAfter = true, const mbus::SecondaryAddress* expect = nullptr)
 {
     mbus::Target t;
-    if (!CollectTarget(t, false)) return;
-    if (!t.secondary && t.primary == mbus::ADDR_TEST && warnAll &&
-        MsgBox(TR("Auf Adresse 254 reagieren alle angeschlossenen Zähler. Nur verwenden, wenn genau ein Zähler am Bus hängt.\n\nTrotzdem senden?",
-                  "All connected meters react to address 254. Only use it with exactly one meter on the bus.\n\nSend anyway?"),
-               MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES)
-        return;
-    if (!t.secondary && t.primary == mbus::ADDR_BROADCAST &&
-        MsgBox(TR("Adresse 255 ist ein Rundruf: Alle Zähler führen den Befehl aus, keiner bestätigt ihn.\n\nTrotzdem senden?",
-                  "Address 255 is a broadcast: all meters execute the command, none acknowledges it.\n\nSend anyway?"),
-               MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES)
-        return;
-    bool again = readAfter && !(!t.secondary && t.primary == mbus::ADDR_BROADCAST);
-    StartJob(title, [t, fn](mbus::Master& m) {
-        Result r = m.Address(t);
-        if (r != Result::Ok) return r;
-        return fn(m, m.Addr(t));
-    }, std::move(onOk), again);
+    if (!CollectWriteTarget(t, expect)) return;
+    const bool all = !t.secondary && t.primary == mbus::ADDR_BROADCAST;
+    RunWrite({ title, [t, fn](mbus::Master& m, int accept) {
+        mbus::Target x;
+        const Result r = m.AddressForWrite(t, &x, -1, accept);
+        return r == Result::Ok ? fn(m, m.Addr(x)) : r;
+    }, std::move(onOk), readAfter && !all });
 }
 
 void StartScan()
@@ -1674,14 +1811,14 @@ void StartScan()
             return;
         }
     }
-    g_found.clear();
-    ListView_DeleteAllItems(u.scList);
     bool readInfo = Checked(u.scRead);
-    g_progressKind = ProgScan;
-    StartJob(TR("Bus durchsuchen", "Scan bus"), [=](mbus::Master& m) {
-        if (sec) return mbus::ScanSecondary(m, mask, filter, PostFound, PostProgress);
-        return mbus::ScanPrimary(m, (int)from, (int)to, readInfo, PostFound, PostProgress);
-    });
+    if (!StartJob(TR("Bus durchsuchen", "Scan bus"), [=](mbus::Master& m) {
+            if (sec) return mbus::ScanSecondary(m, mask, filter, PostFound, PostProgress);
+            return mbus::ScanPrimary(m, (int)from, (int)to, readInfo, PostFound, PostProgress);
+        }))
+        return;                                  // die bisherigen Treffer bleiben
+    g_found.clear();                             // die neuen kommen als Nachrichten, also erst nach dieser Zeile
+    ListView_DeleteAllItems(u.scList);
 }
 
 int BaudIndex(int baud)
@@ -1720,30 +1857,36 @@ void StartBaudSearch()
     mbus::Target t;
     if (!CollectTarget(t, true)) return;
     auto found = std::make_shared<int>(0);
+    auto clean = std::make_shared<bool>(true);
     const std::wstring addr = t.Text();
-    g_progressKind = ProgBaud;
-    StartJob(TR("Baudrate suchen", "Search baud rate"), [t, found](mbus::Master& m) {
-        return mbus::FindBaud(m, t, *found, PostProgress);
-    }, [found, addr] {
+    JobOpt o;
+    o.progress = ProgBaud;
+    o.onOk = [found, clean, addr] {
         SendMessageW(u.baud, CB_SETCURSEL, BaudIndex(*found), 0);
         UpdatePortStatus();
+        if (!*clean) {
+            SetStatus(0, Fmt(TR("Baudrate suchen: gestörte Antwort mit %d Baud", "Search baud rate: garbled reply at %d baud"), *found));
+            MsgBox(Fmt(TR("Mit %d Baud kam von Adresse %s eine gestörte Antwort, mit keiner Baudrate eine fehlerfreie.\n\nDort versteht also mindestens ein "
+                          "Gerät %d Baud. Die Baudrate oben steht jetzt auf diesem Wert.\n\nNächster Schritt: „Sekundäradressen“ auf dieser Seite zeigt, "
+                          "ob dort mehrere Zähler antworten.",
+                          "At %d baud address %s gave a garbled reply, at no baud rate a clean one.\n\nSo at least one device there understands %d baud. The "
+                          "baud rate above is now set to this value.\n\nNext step: “Secondary addresses” on this page shows whether several meters answer "
+                          "there."),
+                       *found, addr.c_str(), *found),
+                   MB_OK | MB_ICONWARNING);
+            return;
+        }
         SetStatus(0, Fmt(TR("Baudrate gefunden: %d Baud", "Baud rate found: %d baud"), *found));
         MsgBox(Fmt(TR("Der Zähler an Adresse %s antwortet mit %d Baud.\n\nDie Baudrate oben steht jetzt auf %d Baud.",
                       "The meter at address %s answers at %d baud.\n\nThe baud rate above is now set to %d baud."),
                    addr.c_str(), *found, *found),
                MB_OK | MB_ICONINFORMATION);
-    });
-}
-
-// Adresse eines Treffers: Primaeradresse, wenn sie eindeutig ist, sonst die Sekundaeradresse
-std::wstring FoundAddress(const mbus::Found& f)
-{
-    if (!f.viaSecondary && f.note.empty()) return std::to_wstring(f.primary);
-    std::wstring a = mbus::BcdId(f.sec.id);
-    a += f.sec.man != 0xFFFF ? L" " + mbus::ManufacturerString(f.sec.man) : L" *";
-    a += f.sec.version != 0xFF ? Fmt(L" %02X", f.sec.version) : L" *";
-    a += f.sec.medium != 0xFF ? Fmt(L" %02X", f.sec.medium) : L" *";
-    return a;
+    };
+    StartJob(TR("Baudrate suchen", "Search baud rate"), [t, found, clean](mbus::Master& m) {
+        const Result r = mbus::FindBaud(m, t, *found, PostProgress, 0, true);      // auch Zaehler, die SND_NKE nicht bestaetigen
+        *clean = m.Last().fault == mbus::Fault::None;                              // sonst gab es nur gestoerte Antworten
+        return r;
+    }, std::move(o));
 }
 
 void UseFound()
@@ -1753,7 +1896,21 @@ void UseFound()
         MsgBox(TR("Bitte zuerst einen Treffer in der Liste wählen.", "Please select a result in the list first."), MB_OK | MB_ICONINFORMATION);
         return;
     }
-    const std::wstring a = FoundAddress(g_found[i]);
+    const mbus::Found& f = g_found[i];
+    const std::wstring a = mbus::FoundAddress(f);
+    if (a.empty()) {                             // mehrdeutig: kein Ziel, an das man schreiben oder dessen Werte man zuordnen koennte
+        std::wstring s = f.viaSecondary ? Fmt(TR("Der Treffer %s steht nicht für genau einen Zähler: %s.", "The result %s does not stand for exactly one meter: %s."),
+                                              mbus::BcdId(f.sec.id).c_str(), f.note.c_str())
+                                        : Fmt(TR("Die Primäradresse %u steht nicht für genau einen Zähler: %s.", "The primary address %u does not stand for exactly one meter: %s."),
+                                              f.primary, f.note.c_str());
+        s += f.viaSecondary ? TR("\n\nEr lässt sich deshalb nicht als Adresse übernehmen.", "\n\nIt can therefore not be taken over as an address.")
+                            : TR("\n\nEr lässt sich deshalb nicht als Adresse übernehmen. Die Suche über „Sekundäradressen“ zeigt jeden Zähler einzeln mit "
+                                 "seiner Kennnummer.",
+                                 "\n\nIt can therefore not be taken over as an address. The search via “Secondary addresses” shows each meter "
+                                 "separately with its ID.");
+        MsgBox(s, MB_OK | MB_ICONWARNING);
+        return;
+    }
     SetWindowTextW(u.addr, a.c_str());
     SetStatus(0, TR("Adresse übernommen: ", "Address taken over: ") + a);
 }
@@ -1769,14 +1926,14 @@ void WritePrimary()
     }
     mbus::Target t;
     std::wstring err;
-    bool primTarget = mbus::ParseTarget(GetText(u.addr), t, err, g_de) && !t.secondary;
+    // Rundruf: bleibt oben stehen, denn ob ein Zaehler die neue Adresse hat, ist nicht bestaetigt
+    bool primTarget = mbus::ParseTarget(GetText(u.addr), t, err, g_de) && !t.secondary && t.primary != mbus::ADDR_BROADCAST;
     uint8_t na = (uint8_t)a;
     StartWrite(Fmt(TR("Primäradresse %u schreiben", "Write primary address %u"), na),
                [na](mbus::Master& m, uint8_t addr) { return m.SndUd(addr, mbus::CI_DATA_SEND, mbus::CmdSetPrimary(na)); },
                [na, primTarget] {
                    if (primTarget) SetWindowTextW(u.addr, std::to_wstring(na).c_str());
-               },
-               true, true);
+               });
 }
 
 void WriteSecondary()
@@ -1811,8 +1968,7 @@ void WriteSecondary()
                [data](mbus::Master& m, uint8_t addr) { return m.SndUd(addr, mbus::CI_DATA_SEND, data); },
                [secTarget, newAddr] {
                    if (secTarget) SetWindowTextW(u.addr, newAddr.c_str());
-               },
-               true, true);
+               });
 }
 
 void WriteBaud()
@@ -1822,9 +1978,11 @@ void WriteBaud()
     int nb = kBauds[bi];
     if (RefuseOnTransparentGateway(false)) return;
     mbus::Target t;
-    if (!CollectTarget(t, false)) return;
-    StartJob(Fmt(TR("Baudrate %d einstellen", "Set baud rate %d"), nb), [t, nb](mbus::Master& m) { return m.ChangeBaud(t, nb); },
-             [bi] { SendMessageW(u.baud, CB_SETCURSEL, bi, 0); });
+    if (!CollectWriteTarget(t)) return;
+    RunWrite({ Fmt(TR("Baudrate %d einstellen", "Set baud rate %d"), nb), [t, nb](mbus::Master& m, int accept) { return m.ChangeBaud(t, nb, accept); }, [bi] {
+        SendMessageW(u.baud, CB_SETCURSEL, bi, 0);
+        UpdatePortStatus();
+    } });
 }
 
 std::wstring ProtectWarning()
@@ -1847,7 +2005,7 @@ void RelayCommand(int which)
         Result r = m.SndUd(a, mbus::CI_DATA_SEND, { 0x01, 0x7F, 0x00 });
         if (r != Result::Ok) return r;
         return m.SndUd(a, mbus::CI_APP_RESET, { (uint8_t)(which == 1 ? 0x30 : 0x20) });
-    }, nullptr, which != 3, true);
+    }, nullptr, which != 3);
 }
 
 void AppReset()
@@ -1856,7 +2014,7 @@ void AppReset()
     if (i < 0) i = 0;
     Bytes data;
     if (kReset[i].code >= 0) data.push_back((uint8_t)kReset[i].code);
-    StartWrite(L"Application Reset", [data](mbus::Master& m, uint8_t a) { return m.SndUd(a, mbus::CI_APP_RESET, data); }, nullptr, false, false);
+    StartWrite(L"Application Reset", [data](mbus::Master& m, uint8_t a) { return m.SndUd(a, mbus::CI_APP_RESET, data); }, nullptr, false);
 }
 
 void SendNke()
@@ -1886,8 +2044,7 @@ void WriteRecord()
     if (MsgBox(TR("Diesen Datensatz an den Zähler schreiben?\n\n", "Write this record to the meter?\n\n") + mbus::HexString(data),
                MB_YESNO | MB_ICONQUESTION) != IDYES)
         return;
-    StartWrite(TR("Datensatz schreiben", "Write record"), [data](mbus::Master& m, uint8_t a) { return m.SndUd(a, mbus::CI_DATA_SEND, data); },
-               nullptr, true, true);
+    StartWrite(TR("Datensatz schreiben", "Write record"), [data](mbus::Master& m, uint8_t a) { return m.SndUd(a, mbus::CI_DATA_SEND, data); });
 }
 
 void SendRaw()
@@ -1904,6 +2061,7 @@ void SendRaw()
         }
     }
     Bytes c, ci, data;
+    bool write = false;
     if (!full) {
         if (!mbus::ParseHex(GetText(u.rwC), c) || c.size() != 1 || !mbus::ParseHex(GetText(u.rwCi), ci) || ci.size() > 1 ||
             !mbus::ParseHex(GetText(u.rwData), data)) {
@@ -1916,13 +2074,26 @@ void SendRaw()
             MsgBox(TR("Daten gehen nur zusammen mit einem CI-Feld.", "Data needs a CI field."), MB_OK | MB_ICONWARNING);
             return;
         }
-        if (!CollectTarget(t, false)) return;
+        if (data.size() > mbus::MAX_DATA) {
+            MsgBox(Fmt(TR("Das sind %u Datenbytes. In ein Telegramm passen höchstens %u.", "These are %u data bytes. A frame holds at most %u."),
+                       (unsigned)data.size(), (unsigned)mbus::MAX_DATA),
+                   MB_OK | MB_ICONWARNING);
+            SetFocus(u.rwData);
+            return;
+        }
+        write = !ci.empty() && (c[0] & 0xDF) == mbus::C_SND_UD;      // kann den Zaehler aendern: dieselben Rueckfragen wie sonst beim Schreiben
+        if (write ? !CollectWriteTarget(t) : !CollectTarget(t, false)) return;
     }
-    StartJob(TR("Eigenes Telegramm", "Own telegram"), [=](mbus::Master& m) {
+    auto work = [=](mbus::Master& m, int accept) {
         Bytes frame = tx;
         if (needTarget) {
-            Result r = m.Address(t);
+            // An 0 bis 250 geht das Telegramm ohne Vorabfrage hinaus: Deren SND_NKE wuerde das FCB aendern, das hier von Hand im C-Feld steht
+            const bool ask = write && (t.secondary || t.primary == mbus::ADDR_TEST);
+            Result r = ask ? m.AddressForWrite(t, nullptr, -1, accept) : m.Address(t);
             if (r != Result::Ok) return r;
+            if (write && !ask && t.primary != mbus::ADDR_BROADCAST)
+                m.Log(mbus::LogKind::Info, Fmt(m.De() ? L"Eigenes Telegramm: ob unter Adresse %u genau ein Zähler antwortet, wird dabei nicht geprüft"
+                                                      : L"Own telegram: whether exactly one meter answers at address %u is not checked here", t.primary));
             uint8_t a = m.Addr(t);
             frame = ci.empty() ? mbus::MakeShort(c[0], a) : mbus::MakeLong(c[0], a, ci[0], data);
         }
@@ -1935,7 +2106,9 @@ void SendRaw()
             PostMessageW(g_wnd, WM_APP_READ, 0, (LPARAM)ts);
         }
         return r;
-    });
+    };
+    if (write) RunWrite({ TR("Eigenes Telegramm", "Own telegram"), work });
+    else StartJob(TR("Eigenes Telegramm", "Own telegram"), [work](mbus::Master& m) { return work(m, mbus::DOUBT_NONE); });
 }
 
 // ----------------------------------------------------------------------- Kopieren, Speichern
@@ -1969,20 +2142,41 @@ std::wstring RecordsTable(wchar_t sep)
     return out;
 }
 
+// Text in die Zwischenablage; false = nicht kopiert (Grund im Protokoll)
+bool CopyText(const std::wstring& t)
+{
+    bool open = false;
+    for (int i = 0; i < 5 && !open; ++i) {               // ein anderes Programm hat sie manchmal kurz in Gebrauch
+        if (i) Sleep(20);
+        open = OpenClipboard(g_wnd) != 0;
+    }
+    DWORD err = open ? 0 : GetLastError();
+    if (open) {
+        const size_t bytes = (t.size() + 1) * sizeof(wchar_t);
+        HGLOBAL g = EmptyClipboard() ? GlobalAlloc(GMEM_MOVEABLE, bytes) : nullptr;
+        bool ok = false;
+        if (void* mem = g ? GlobalLock(g) : nullptr) {
+            memcpy(mem, t.c_str(), bytes);
+            GlobalUnlock(g);
+            ok = SetClipboardData(CF_UNICODETEXT, g) != nullptr;      // danach gehoert der Speicher Windows
+        }
+        if (!ok) {
+            err = GetLastError();
+            if (g) GlobalFree(g);
+        }
+        CloseClipboard();
+        if (ok) return true;
+    }
+    LogUi(mbus::LogKind::Warn, Fmt(TR("Nicht in die Zwischenablage kopiert (Fehler %lu).", "Not copied to the clipboard (error %lu)."), err));
+    return false;
+}
+
 void CopyRecords()
 {
     if (g_tele.empty()) return;
-    std::wstring t = InfoText() + L"\r\n\r\n" + RecordsTable(L'\t');
-    if (!OpenClipboard(g_wnd)) return;
-    EmptyClipboard();
-    HGLOBAL g = GlobalAlloc(GMEM_MOVEABLE, (t.size() + 1) * sizeof(wchar_t));
-    if (g) {
-        memcpy(GlobalLock(g), t.c_str(), (t.size() + 1) * sizeof(wchar_t));
-        GlobalUnlock(g);
-        SetClipboardData(CF_UNICODETEXT, g);
-    }
-    CloseClipboard();
-    SetStatus(0, TR("Datensätze in die Zwischenablage kopiert", "Records copied to the clipboard"));
+    SetStatus(0, CopyText(InfoText() + L"\r\n\r\n" + RecordsTable(L'\t'))
+                     ? TR("Datensätze in die Zwischenablage kopiert", "Records copied to the clipboard")
+                     : TR("Datensätze nicht kopiert – die Zwischenablage nimmt sie gerade nicht an", "Records not copied – the clipboard does not accept them right now"));
 }
 
 bool SaveUtf8(const std::wstring& path, const std::wstring& text)
@@ -2064,7 +2258,8 @@ void LoadMeters()
     std::vector<meters::Meter> v;
     std::wstring err;
     if (!meters::Load(MetersPath(), v, err, g_de)) {
-        if (!err.empty()) LogUi(mbus::LogKind::Error, err);
+        g_metersUnread = !err.empty();
+        if (g_metersUnread) LogUi(mbus::LogKind::Error, err);
         return;
     }
     for (meters::Meter& m : v) {
@@ -2075,12 +2270,30 @@ void LoadMeters()
     }
 }
 
+// false: Fehler steht in Statuszeile und Protokoll; g_metersDirty bleibt gesetzt, beim Beenden fragt WM_CLOSE nach
 bool SaveMeters()
 {
+    const std::wstring path = MetersPath();
     std::vector<meters::Meter> v;
     for (const MeterRow& r : g_meters) v.push_back(r.m);
-    if (meters::Save(MetersPath(), v, g_de)) return true;
-    std::wstring s = TR("Die Zählerliste ließ sich nicht speichern: ", "The meter list could not be saved: ") + MetersPath();
+    std::wstring s = TR("Die Zählerliste ließ sich nicht speichern: ", "The meter list could not be saved: ") + path;
+    g_metersDirty = true;
+    if (g_metersUnread && GetFileAttributesW(path.c_str()) != INVALID_FILE_ATTRIBUTES) {
+        // Beim Start war die Datei nicht lesbar, ihre Zaehler fehlen also in der Liste: nicht ueberschreiben, sondern beiseitelegen
+        SYSTEMTIME st;
+        GetLocalTime(&st);
+        const std::wstring old = path.substr(0, path.find_last_of(L'.')) + Fmt(TR("-alt_%04d-%02d-%02d_%02d%02d%02d.csv", "-old_%04d-%02d-%02d_%02d%02d%02d.csv"),
+                                                                              st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
+        if (MoveFileW(path.c_str(), old.c_str()))
+            LogUi(mbus::LogKind::Warn, TR("Die beim Start nicht lesbare Zählerliste liegt jetzt in ", "The meter list that could not be read at start is now in ") + old);
+        else
+            s += TR(" (die Datei war beim Start nicht lesbar und bleibt unverändert)", " (the file could not be read at start and stays unchanged)");
+    }
+    g_metersUnread = g_metersUnread && GetFileAttributesW(path.c_str()) != INVALID_FILE_ATTRIBUTES;
+    if (!g_metersUnread && meters::Save(path, v, g_de)) {
+        g_metersDirty = false;
+        return true;
+    }
     LogUi(mbus::LogKind::Error, s);
     SetStatus(0, s);
     return false;
@@ -2111,21 +2324,31 @@ std::wstring MeterStatus(const MeterRow& r)
     else s = TR("gelesen (ohne Kennnummer)", "read (without ID)");
     if (!r.error.empty()) s += L" – " + r.error;
     if (r.result == Result::Ok && !r.sum.note.empty()) s += L" – " + r.sum.note;
+    if (!r.mismatch.empty()) s = TR("Achtung, ", "Caution, ") + r.mismatch + TR(" – Zählerstatus: ", " – meter status: ") + s;
+    if (r.sim) s += L" · Simulator";            // auch in CSV und Verlauf: keine Messwerte
     return s;
+}
+
+// Medium in Worten: gelesen, sonst wie in der Liste
+std::wstring ReadMediumName(const MeterRow& r)
+{
+    return r.read && r.result == Result::Ok && r.sum.header ? std::wstring(mbus::MediumName(r.sum.medium, g_de)) : MeterMediumName(r.m);
 }
 
 std::wstring MeterCell(const MeterRow& r, int col)
 {
     const meters::Meter& m = r.m;
-    const bool ok = r.read && r.result == Result::Ok;
+    const bool ok = r.read && r.result == Result::Ok, head = ok && r.sum.header;
     switch (col) {
     case 0: return m.name;
     case 1: return m.location;
     case 2: return m.address;
     case 3: return std::to_wstring(m.baud);
-    case 4: return m.id;
-    case 5: return m.man;
-    case 6: return m.medium.empty() ? L"" : m.medium + L" – " + MeterMediumName(m);
+    case 4: return m.id.empty() && head ? r.sum.id : m.id;             // Liste; ohne Eintrag das Gelesene (z. B. vom Simulator)
+    case 5: return m.man.empty() && head ? r.sum.man : m.man;
+    case 6:
+        if (!m.medium.empty()) return m.medium + L" – " + MeterMediumName(m);
+        return head ? Fmt(L"%02X – ", r.sum.medium) + ReadMediumName(r) : L"";
     case 7: return ok ? r.sum.quantity : L"";
     case 8: return ok ? r.sum.value : L"";
     case 9: return ok ? r.sum.unit : L"";
@@ -2161,7 +2384,10 @@ void SelectMeter(int i)
 void UpdateMeterRow(int i)
 {
     if (i < 0 || i >= ListView_GetItemCount(u.mtList)) return;
-    for (int c = 0; c < kMeterCols; ++c) ListView_SetItemText(u.mtList, i, c, (LPWSTR)MeterCell(g_meters[i], c).c_str());
+    for (int c = 0; c < kMeterCols; ++c) {
+        const std::wstring s = MeterCell(g_meters[i], c);        // festhalten: ListView_SetItemText ist ein Makro aus zwei Anweisungen, ein
+        ListView_SetItemText(u.mtList, i, c, (LPWSTR)s.c_str()); // Zwischenwert waere schon freigegeben, wenn die Liste ihn liest
+    }
 }
 
 void FillMeters()
@@ -2240,10 +2466,10 @@ void AddMeter()
     if (!CollectMeterFields(r.m) || !ConfirmDuplicate(FindMeterByAddress(r.m.address, -1), r.m.address)) return;
     r.m.key = ++g_meterKey;
     g_meters.push_back(std::move(r));
-    SaveMeters();
+    const bool saved = SaveMeters();
     FillMeters();
     SelectMeter((int)g_meters.size() - 1);
-    SetStatus(0, TR("Zähler eingetragen: ", "Meter added: ") + MeterLabel(g_meters.back().m));
+    if (saved) SetStatus(0, TR("Zähler eingetragen: ", "Meter added: ") + MeterLabel(g_meters.back().m));
 }
 
 void ChangeMeter()
@@ -2255,6 +2481,12 @@ void ChangeMeter()
     }
     meters::Meter m;
     if (!CollectMeterFields(m) || !ConfirmDuplicate(FindMeterByAddress(m.address, sel[0]), m.address)) return;
+    if (g_thread) {                              // waehrend der Rueckfrage begonnen: Der Dauerbetrieb liest noch unter der alten Adresse
+        MsgBox(TR("Zähler ändern: nicht geändert\n\n", "Change meter: not changed\n\n") + BusyWith() +
+                   TR(" Bitte danach noch einmal auf „Ändern“ drücken.", " Please press “Change” again afterwards."),
+               MB_OK | MB_ICONWARNING);
+        return;
+    }
     MeterRow& r = g_meters[sel[0]];
     m.key = r.m.key;
     if (m.address == r.m.address) {
@@ -2262,16 +2494,17 @@ void ChangeMeter()
         m.man = r.m.man;
         m.medium = r.m.medium;
     } else {                                     // anderer Zaehler: alte Ablesung gilt nicht mehr
-        r.read = false;
+        r.read = r.sim = false;
         r.tele.clear();
         r.sum = {};
         r.error.clear();
+        r.mismatch.clear();
     }
     r.m = m;
-    SaveMeters();
+    const bool saved = SaveMeters();
     FillMeters();
     SelectMeter(sel[0]);
-    SetStatus(0, TR("Zähler geändert: ", "Meter changed: ") + MeterLabel(r.m));
+    if (saved) SetStatus(0, TR("Zähler geändert: ", "Meter changed: ") + MeterLabel(r.m));
 }
 
 void RemoveMeters()
@@ -2346,7 +2579,7 @@ void FoundToMeters()
     for (int i : idx) {
         const mbus::Found& f = g_found[i];
         MeterRow r;
-        r.m.address = FoundAddress(f);
+        r.m.address = mbus::FoundAddress(f);              // leer, wenn der Treffer nicht eindeutig ist: wird uebersprungen
         r.m.baud = baud;
         if (f.haveSec || f.viaSecondary) {
             r.m.id = mbus::BcdId(f.sec.id);
@@ -2367,7 +2600,7 @@ void FoundToMeters()
         g_meters.push_back(std::move(r));
         ++added;
     }
-    if (added) SaveMeters();
+    const bool saved = !added || SaveMeters();
     FillMeters();
     std::wstring s = Fmt(TR("%d Zähler in die Zählerliste übernommen", "%d meter(s) added to the meter list"), added);
     if (skipped) s += Fmt(TR(", %d schon vorhanden oder ohne eindeutige Adresse", ", %d already listed or without a unique address"), skipped);
@@ -2376,7 +2609,7 @@ void FoundToMeters()
         ShowPage(PgMeters);
         SelectMeter((int)g_meters.size() - 1);
     }
-    SetStatus(0, s);
+    if (saved) SetStatus(0, s);
 }
 
 std::wstring NowText()
@@ -2387,7 +2620,49 @@ std::wstring NowText()
                 : Fmt(L"%04d-%02d-%02d %02d:%02d:%02d", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond);
 }
 
-bool StartReadMeterList(const std::vector<int>& idx, const std::wstring& title, bool quiet);
+bool StartReadMeterList(const std::vector<int>& idx, const std::wstring& title, JobOpt o);
+
+// Gelesene Kennung und Baudrate in den Eintrag uebernehmen; true = etwas hat sich geaendert
+bool TakeReadIdentity(MeterRow& r)
+{
+    const meters::Meter old = r.m;
+    if (r.readBaud) r.m.baud = r.readBaud;
+    if (r.sum.header) {
+        r.m.id = r.sum.id;
+        if (!r.sum.man.empty()) r.m.man = r.sum.man;
+        r.m.medium = Fmt(L"%02X", r.sum.medium);
+    }
+    r.mismatch.clear();
+    return r.m.baud != old.baud || r.m.id != old.id || r.m.man != old.man || r.m.medium != old.medium;
+}
+
+// Nach einer Ablesung von Hand: Kennungen, die nicht zur Liste passen, nur auf Wunsch uebernehmen
+void AskOtherIdentity()
+{
+    std::vector<std::pair<int, std::wstring>> asked;         // Zaehler und die Abweichung, nach der gefragt wird
+    std::wstring list;
+    for (int key : std::exchange(g_mtOther, {}))
+        if (const int i = MeterIndex(key); i >= 0 && !g_meters[i].mismatch.empty()) {
+            asked.emplace_back(key, g_meters[i].mismatch);
+            if (asked.size() <= 8) list += L"\n• " + MeterLabel(g_meters[i].m) + L": " + g_meters[i].mismatch;
+        }
+    if (asked.empty() || g_closing) return;
+    if (asked.size() > 8) list += Fmt(TR("\n• und %u weitere", "\n• and %u more"), (unsigned)asked.size() - 8);
+    if (MsgBox(TR("Unter diesen Adressen hat ein anderer Zähler geantwortet, als in der Liste steht:\n",
+                  "At these addresses another meter answered than the one in the list:\n") + list +
+                   TR("\n\nSind die Zähler getauscht worden? „Ja“ trägt die gelesenen Kennungen in die Zählerliste ein, „Nein“ lässt die Liste unverändert.",
+                      "\n\nWere the meters replaced? “Yes” enters the identifications just read into the meter list, “No” leaves the list unchanged."),
+               MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES)
+        return;
+    int n = 0;
+    for (const auto& [key, mismatch] : asked)                // solange die Frage offen war, kann der Dauerbetrieb neu gelesen haben
+        if (const int i = MeterIndex(key); i >= 0 && !g_meters[i].sim && g_meters[i].mismatch == mismatch) {
+            TakeReadIdentity(g_meters[i]);
+            UpdateMeterRow(i);
+            ++n;
+        }
+    if (SaveMeters()) SetStatus(0, Fmt(TR("%d Zähler der Liste mit der gelesenen Kennung eingetragen", "%d meter(s) of the list updated with the identification read"), n));
+}
 
 void StartReadMeters(bool selectedOnly)
 {
@@ -2406,19 +2681,30 @@ void StartReadMeters(bool selectedOnly)
         MsgBox(TR("Bitte zuerst Zähler in der Liste markieren.", "Please select meters in the list first."), MB_OK | MB_ICONINFORMATION);
         return;
     }
-    StartReadMeterList(idx, TR("Zählerliste auslesen", "Read meter list"), false);
+    JobOpt o;
+    o.onDone = [](Result) { AskOtherIdentity(); };
+    StartReadMeterList(idx, TR("Zählerliste auslesen", "Read meter list"), std::move(o));
 }
 
-// Die Zaehler idx (Positionen in g_meters) nacheinander lesen; quiet: Fehler nur protokollieren (Dauerbetrieb)
-bool StartReadMeterList(const std::vector<int>& idx, const std::wstring& title, bool quiet)
+// Die Zaehler idx (Positionen in g_meters) nacheinander lesen. o: im Dauerbetrieb quiet, mit festem Anschluss
+bool StartReadMeterList(const std::vector<int>& idx, const std::wstring& title, JobOpt o)
 {
     if (g_thread || idx.empty()) return false;
     std::vector<meters::Meter> todo;
     for (int i : idx) todo.push_back(g_meters[i].m);
     const bool nke = Checked(u.nke), all = Checked(u.allTele), autoBaud = Checked(u.mtAutoBaud);
-    g_progressKind = ProgMeters;
     g_mtOk = g_mtFail = 0;
-    StartJob(title, [todo, nke, all, autoBaud](mbus::Master& m) {
+    g_mtOther.clear();
+    g_mtWhy.clear();
+    g_mtNone = false;
+    o.progress = ProgMeters;
+    o.onOk = [] {
+        std::wstring s = Fmt(TR("Ablesung fertig: %d gelesen", "Reading finished: %d read"), g_mtOk);
+        if (g_mtFail) s += Fmt(TR(", %d ohne Antwort oder mit Fehler", ", %d without reply or with errors"), g_mtFail);
+        SetStatus(0, s);
+        LogUi(g_mtFail ? mbus::LogKind::Warn : mbus::LogKind::Info, s);
+    };
+    if (!StartJob(title, [todo, nke, all, autoBaud](mbus::Master& m) {
         const int n = (int)todo.size();
         for (int i = 0; i < n; ++i) {
             if (m.Cancelled()) return Result::Cancelled;
@@ -2427,6 +2713,8 @@ bool StartReadMeterList(const std::vector<int>& idx, const std::wstring& title, 
             m.Log(mbus::LogKind::Info, Fmt(TR("Zähler %d von %d: %s, %d Baud", "Meter %d of %d: %s, %d baud"), i + 1, n, MeterLabel(mt).c_str(), mt.baud));
             auto d = std::make_unique<MeterDone>();
             d->key = mt.key;
+            d->baud = mt.baud;
+            d->sim = m.Simulated();
             m.ResetCounters(mt.baud);               // nur Telegramme mit der Baudrate der Liste zaehlen (nicht die Baudrate-Suche)
             d->result = meters::ReadMeter(m, mt, nke, all, autoBaud, d->tele, d->newBaud, d->error);
             d->ctr = m.GetCounters();
@@ -2436,13 +2724,8 @@ bool StartReadMeterList(const std::vector<int>& idx, const std::wstring& title, 
             if (r == Result::Cancelled || r == Result::PortError) return r;
         }
         return Result::Ok;
-    }, [] {
-        std::wstring s = Fmt(TR("Ablesung fertig: %d gelesen", "Reading finished: %d read"), g_mtOk);
-        if (g_mtFail) s += Fmt(TR(", %d ohne Antwort oder mit Fehler", ", %d without reply or with errors"), g_mtFail);
-        SetStatus(0, s);
-        LogUi(g_mtFail ? mbus::LogKind::Warn : mbus::LogKind::Info, s);
-    }, false, quiet);
-    if (!g_thread) return false;
+    }, std::move(o)))
+        return false;
     for (int i : idx) {
         g_meters[i].pending = true;
         UpdateMeterRow(i);
@@ -2450,48 +2733,77 @@ bool StartReadMeterList(const std::vector<int>& idx, const std::wstring& title, 
     return true;
 }
 
-void OnMeterDone(MeterDone& d)
+void OnMeterDone(MeterDone& d, bool log = true)
 {
     (d.result == Result::Ok ? g_mtOk : g_mtFail)++;
     if (g_cyc.running) g_cyc.done.push_back(d.key);
     const int i = MeterIndex(d.key);
     if (i < 0) return;
     MeterRow& r = g_meters[i];
+    const bool good = d.result == Result::Ok;
     r.pending = false;
     r.read = true;
+    r.sim = d.sim;
     r.result = d.result;
     r.error = d.error;
     r.when = d.when;
     r.tele = std::move(d.tele);
     r.sum = meters::Summarize(r.tele);
+    r.readBaud = !good ? 0 : d.newBaud ? d.newBaud : d.baud;
+    r.mismatch = good ? meters::IdentityMismatch(r.m, r.sum, g_de) : std::wstring();
     r.ctr.attempts += d.ctr.attempts;
     r.ctr.ok += d.ctr.ok;
     r.ctr.replyN += d.ctr.replyN;
     r.ctr.replySum += d.ctr.replySum;
     r.ctr.replyMax = std::max(r.ctr.replyMax, d.ctr.replyMax);
-    bool changed = false;
-    if (d.result == Result::Ok && d.newBaud && d.newBaud != r.m.baud) {
-        LogUi(mbus::LogKind::Warn, Fmt(TR("%s antwortet mit %d statt %d Baud – in der Zählerliste geändert", "%s answers at %d instead of %d baud – changed in the meter list"),
-                                       MeterLabel(r.m).c_str(), d.newBaud, r.m.baud));
-        r.m.baud = d.newBaud;
-        changed = true;
-    }
-    if (d.result == Result::Ok && r.sum.header) {
-        const std::wstring med = Fmt(L"%02X", r.sum.medium);
-        if (r.m.id != r.sum.id || (!r.sum.man.empty() && r.m.man != r.sum.man) || r.m.medium != med) {
-            r.m.id = r.sum.id;
-            if (!r.sum.man.empty()) r.m.man = r.sum.man;
-            r.m.medium = med;
-            changed = true;
+    if (good) {
+        // Ein anderer Zaehler als eingetragen oder der Simulator: Die Liste bleibt, wie sie ist (die Kennung uebernimmt AskOtherIdentity)
+        const bool keep = r.sim || !r.mismatch.empty();
+        if (r.readBaud != r.m.baud)
+            LogUi(mbus::LogKind::Warn, Fmt(keep ? TR("%s antwortet mit %d statt %d Baud – Zählerliste unverändert", "%s answers at %d instead of %d baud – meter list unchanged")
+                                                : TR("%s antwortet mit %d statt %d Baud – in der Zählerliste geändert", "%s answers at %d instead of %d baud – changed in the meter list"),
+                                           MeterLabel(r.m).c_str(), r.readBaud, r.m.baud));
+        if (!r.mismatch.empty()) {
+            LogUi(mbus::LogKind::Warn, MeterLabel(r.m) + L": " + r.mismatch);
+            if (!r.sim) g_mtOther.push_back(d.key);
         }
+        if (!keep && TakeReadIdentity(r)) SaveMeters();
     }
-    if (changed) SaveMeters();
     UpdateMeterRow(i);
-    if (d.result == Result::Ok)
+    if (!log) return;
+    if (good)
         LogUi(mbus::LogKind::Info, MeterLabel(r.m) + L": " + (r.sum.quantity.empty() ? std::wstring(TR("kein Zählerstand erkannt", "no meter reading found"))
                                                                                       : r.sum.quantity + L" " + r.sum.value + L" " + r.sum.unit));
     else
         LogUi(mbus::LogKind::Warn, MeterLabel(r.m) + L": " + MeterStatus(r));
+}
+
+// Zaehler, die wegen des Anschlusses nicht gefragt werden konnten: Zeit und Grund gehoeren in Liste und Verlauf,
+// sonst stuende dort weiter die vorige Ablesung als Erfolg
+void FailMeters(const std::vector<int>& keys, const std::wstring& why)
+{
+    if (keys.empty()) return;
+    g_mtNone = g_mtOk + g_mtFail == 0;
+    g_mtWhy = why;
+    const std::wstring when = NowText();
+    for (int key : keys) {
+        MeterDone d;
+        d.key = key;
+        d.result = Result::PortError;
+        d.error = why;
+        d.when = when;
+        OnMeterDone(d, false);
+    }
+    LogUi(mbus::LogKind::Warn, Fmt(TR("%d Zähler nicht gelesen: %s", "%d meter(s) not read: %s"), (int)keys.size(), why.c_str()));
+}
+
+// Auftrag an der Schnittstelle gescheitert: Was noch wartet, wird nicht mehr gelesen
+void FailPendingMeters(const std::wstring& openError)
+{
+    std::vector<int> keys;
+    for (const MeterRow& r : g_meters)
+        if (r.pending) keys.push_back(r.m.key);
+    FailMeters(keys, openError.empty() ? std::wstring(TR("nicht mehr gefragt, der Anschluss ist ausgefallen", "no longer asked, the port failed")) : FirstLine(openError));
 }
 
 void ClearMeterPending()
@@ -2540,11 +2852,13 @@ std::wstring MetersHeader(wchar_t sep, bool allRec, bool de)
 std::wstring MeterRows(wchar_t sep, const MeterRow& r, bool allRec, int* count = nullptr)
 {
     const meters::Meter& m = r.m;
-    const bool ok = r.read && r.result == Result::Ok;
+    const bool ok = r.read && r.result == Result::Ok, head = ok && r.sum.header;
+    // Die Werte gehoeren zu dem Zaehler, der geantwortet hat: dessen Kennung in die Zeile, nicht die der Liste
+    const std::wstring id = head ? r.sum.id : m.id, man = head && !r.sum.man.empty() ? r.sum.man : m.man;
     std::wstring out;
     int n = 0;
     if (!allRec) {
-        out = CsvLine(sep, { m.name, m.location, m.address, std::to_wstring(m.baud), m.id, m.man, MeterMediumName(m), ok ? r.sum.quantity : L"",
+        out = CsvLine(sep, { m.name, m.location, m.address, std::to_wstring(ok ? r.readBaud : m.baud), id, man, ReadMediumName(r), ok ? r.sum.quantity : L"",
                              ok ? r.sum.value : L"", ok ? r.sum.unit : L"", ok ? r.sum.dueValue : L"", ok ? r.sum.dueDate : L"",
                              ok ? r.sum.meterTime : L"", r.read ? r.when : L"", MeterStatus(r) });
         n = 1;
@@ -2553,11 +2867,11 @@ std::wstring MeterRows(wchar_t sep, const MeterRow& r, bool allRec, int* count =
         if (ok)
             for (size_t ti = 0; ti < r.tele.size(); ++ti)
                 for (const mbus::Record& rec : r.tele[ti].records)
-                    out += CsvLine(sep, { m.name, m.location, m.address, m.id, when, status, std::to_wstring(++n), std::to_wstring(ti + 1), rec.name,
+                    out += CsvLine(sep, { m.name, m.location, m.address, id, when, status, std::to_wstring(++n), std::to_wstring(ti + 1), rec.name,
                                           rec.value, rec.unit, mbus::FunctionName(rec.function, g_de), std::to_wstring(rec.storage),
                                           std::to_wstring(rec.tariff), std::to_wstring(rec.subunit), rec.note });
         if (!n) {
-            out += CsvLine(sep, { m.name, m.location, m.address, m.id, when, status });
+            out += CsvLine(sep, { m.name, m.location, m.address, id, when, status, L"", L"", L"", L"", L"", L"", L"", L"", L"", L"" });   // 16 Spalten wie der Kopf
             n = 1;
         }
     }
@@ -2626,6 +2940,49 @@ std::wstring HistoryPath()
     return p;
 }
 
+// Pfad in Ordner (mit Schraegstrich), Name und Endung (mit Punkt) zerlegen
+void SplitPath(const std::wstring& path, std::wstring& dir, std::wstring& name, std::wstring& ext)
+{
+    const size_t s = path.find_last_of(L"\\/") + 1;            // npos + 1 = 0
+    const size_t dot = path.find_last_of(L'.');
+    const size_t e = dot == std::wstring::npos || dot <= s ? path.size() : dot;
+    dir = path.substr(0, s);
+    name = path.substr(s, e - s);
+    ext = path.substr(e);
+}
+
+const wchar_t kSimHistory[] = L"-Simulator";
+
+bool IsSimHistory(const std::wstring& path)
+{
+    std::wstring dir, name, ext;
+    SplitPath(path, dir, name, ext);
+    const size_t n = wcslen(kSimHistory);
+    return name.size() >= n && _wcsicmp(name.c_str() + name.size() - n, kSimHistory) == 0;
+}
+
+// Verlaufsdatei zum Anschluss: Beispielwerte des Simulators kommen in eine eigene Datei, nie in eine Messreihe
+std::wstring HistoryPathFor(const std::wstring& portName)
+{
+    const std::wstring p = HistoryPath();
+    if (!port::IsSimulator(portName) || IsSimHistory(p)) return p;
+    std::wstring dir, name, ext;
+    SplitPath(p, dir, name, ext);
+    return dir + name + kSimHistory + ext;
+}
+
+// Was am festen Anschluss des Dauerbetriebs nicht stimmt (leer = nichts), nach dem letzten Einlesen der Anschluesse
+std::wstring CyclePortProblem()
+{
+    if (port::IsSimulator(g_cyc.port) || port::IsNetwork(g_cyc.port)) return {};
+    const int i = FindPort(g_com, g_cyc.port);
+    if (i < 0) return g_cyc.port + TR(" ist nicht angeschlossen", " is not connected");
+    const port::PortInfo& now = g_com[i];
+    const bool ids = !now.id.empty() && !g_cyc.portId.empty();
+    if (ids ? _wcsicmp(now.id.c_str(), g_cyc.portId.c_str()) == 0 : now.label == g_cyc.portLabel) return {};
+    return Fmt(TR("an %s steckt jetzt ein anderes Gerät als beim Start", "%s is now a different device than at the start"), g_cyc.port.c_str());
+}
+
 std::vector<std::wstring> HistoryHeaders(bool allRec)
 {
     return { MetersHeader(L';', allRec, g_de), MetersHeader(L';', allRec, !g_de) };
@@ -2652,9 +3009,13 @@ void UpdateCycleUi()
     EnableWindow(u.mtHistBrowse, !g_cyc.on && !g_thread && !g_job);
     EnableWindow(u.mtAllRec, !g_cyc.on);            // das Format der Verlaufsdatei bleibt waehrend des Dauerbetriebs gleich
     std::wstring s;
+    const std::wstring lost = g_cyc.lost ? Fmt(TR(", %d ausgefallen", ", %d missed"), g_cyc.lost) : std::wstring();
     if (g_cyc.on) {
+        const std::wstring bad = CyclePortProblem();
         if (g_cyc.running)
             s = TR("Liest gerade …", "Reading …");
+        else if (!bad.empty() && g_cyc.next > meters::LocalNow())
+            s = bad + Fmt(TR(" – nächste Ablesung %s", " – next reading %s"), meters::SlotText(g_cyc.next, g_de).c_str());
         else if (g_cyc.next > meters::LocalNow())
             s = Fmt(TR("Nächste Ablesung %s", "Next reading %s"), meters::SlotText(g_cyc.next, g_de).c_str());
         else if (const wchar_t* why = CycleWaitReason())   // faellig, aber etwas anderes laeuft noch (next 0 = erste Ablesung)
@@ -2663,13 +3024,13 @@ void UpdateCycleUi()
                     why);
         else
             s = TR("Ablesung startet …", "Reading starts …");
-        s += L" · " + Readings(g_cyc.runs) + L", " + Rows(g_cyc.rows);
         if (g_cyc.pendingRows)
-            s += Fmt(TR(" · %s warten, die Datei ist gesperrt", " · %s waiting, the file is locked"), Rows(g_cyc.pendingRows).c_str());
+            s += Fmt(TR(" · %s noch nicht gespeichert: Die Datei %s", " · %s not saved yet: the file %s"), Rows(g_cyc.pendingRows).c_str(), g_cyc.fileWhy.c_str());
+        s += L" · " + (port::IsSimulator(g_cyc.port) ? std::wstring(L"Simulator") : g_cyc.port) + L" · " + Readings(g_cyc.runs) + lost + L", " + Rows(g_cyc.rows);
     } else if (g_cyc.running) {
         s = TR("Beendet – die letzte Ablesung wird noch eingetragen …", "Stopped – the last reading is still being added …");
-    } else if (g_cyc.runs) {
-        s = TR("Beendet – ", "Stopped – ") + Readings(g_cyc.runs) + L", " + Rows(g_cyc.rows);
+    } else if (g_cyc.runs || g_cyc.lost) {
+        s = TR("Beendet – ", "Stopped – ") + Readings(g_cyc.runs) + lost + L", " + Rows(g_cyc.rows);
         if (g_cyc.pendingRows) s += Fmt(TR(" · %s warten", " · %s waiting"), Rows(g_cyc.pendingRows).c_str());
     } else {
         s = TR("Aus. Jede Ablesung kommt ans Ende der Verlaufsdatei (zur vollen Minute, Viertelstunde, Stunde …).",
@@ -2681,6 +3042,8 @@ void UpdateCycleUi()
     }
 }
 
+void HistoryPendingDone();
+
 // Wartende Zeilen an die Verlaufsdatei haengen; false = Datei gesperrt oder Fehler (Zeilen bleiben vorgemerkt)
 bool WriteHistoryPending()
 {
@@ -2689,52 +3052,108 @@ bool WriteHistoryPending()
     const meters::Append r = meters::AppendCsv(g_cyc.path, HistoryHeaders(g_cyc.allRec), g_cyc.pending, &err);
     if (r == meters::Append::Ok) {
         g_cyc.rows += g_cyc.pendingRows;
-        g_cyc.pending.clear();
-        g_cyc.pendingRows = 0;
-        if (g_cyc.lockWarned) LogUi(mbus::LogKind::Info, TR("Verlaufsdatei wieder frei – Zeilen nachgetragen.", "History file free again – rows added."));
-        g_cyc.lockWarned = false;
+        HistoryPendingDone();
+        if (!g_cyc.fileWhy.empty())
+            LogUi(mbus::LogKind::Info, TR("Verlaufsdatei wieder beschreibbar – Zeilen nachgetragen.", "History file writable again – rows added."));
+        g_cyc.fileWhy.clear();
         return true;
     }
-    if (!g_cyc.lockWarned) {
-        g_cyc.lockWarned = true;
-        std::wstring why = r == meters::Append::HeaderMismatch ? std::wstring(TR("hat inzwischen andere Spalten.", "now has different columns."))
-                           : (err == ERROR_SHARING_VIOLATION || err == ERROR_LOCK_VIOLATION)
-                               ? std::wstring(TR("ist gesperrt – in Excel geöffnet?", "is locked – open in Excel?"))
-                               : Fmt(TR("lässt sich nicht schreiben (Fehler %lu).", "cannot be written (error %lu)."), err);
-        LogUi(mbus::LogKind::Warn, Fmt(TR("Die Verlaufsdatei %s %s Die Zeilen werden nachgetragen, sobald es geht.",
-                                          "The history file %s %s The rows are added as soon as possible."),
+    const std::wstring why = r == meters::Append::HeaderMismatch ? std::wstring(TR("hat inzwischen andere Spalten", "now has different columns"))
+                             : err == ERROR_SHARING_VIOLATION || err == ERROR_LOCK_VIOLATION
+                                 ? std::wstring(TR("ist gerade in einem anderen Programm geöffnet, z. B. in Excel", "is open in another program right now, e.g. in Excel"))
+                             : err == ERROR_PATH_NOT_FOUND || err == ERROR_NOT_READY
+                                 ? std::wstring(TR("ist nicht erreichbar, der Ordner oder das Laufwerk fehlt", "cannot be reached, the folder or drive is missing"))
+                             : err == ERROR_DISK_FULL || err == ERROR_HANDLE_DISK_FULL
+                                 ? std::wstring(TR("nimmt nichts mehr auf, das Laufwerk ist voll", "takes no more data, the drive is full"))
+                                 : Fmt(TR("lässt sich nicht schreiben (Windows-Fehler %lu)", "cannot be written (Windows error %lu)"), err);
+    if (why != g_cyc.fileWhy)
+        LogUi(mbus::LogKind::Warn, Fmt(TR("Die Verlaufsdatei %s %s. Die Zeilen werden nachgetragen, sobald es geht.",
+                                          "The history file %s %s. The rows are added as soon as possible."),
                                        g_cyc.path.c_str(), why.c_str()));
-    }
+    g_cyc.fileWhy = why;
     return false;
 }
 
-// Beim Beenden: wartende Zeilen schreiben; geht es nicht, in eine eigene Datei daneben
-void FinishHistoryPending(bool ask)
+// Wartende Zeilen in eine eigene Datei: neben der Verlaufsdatei, sonst (Laufwerk weg, voll oder schreibgeschuetzt) neben dem
+// Programm oder im Ordner fuer temporaere Dateien. path = Datei bzw. Vorschlag fuer den Dateidialog
+bool SaveHistoryAside(std::wstring& path, const std::wstring& text)
+{
+    SYSTEMTIME st;
+    GetLocalTime(&st);
+    std::wstring dir, name, ext, prog, x;
+    SplitPath(g_cyc.path, dir, name, ext);
+    SplitPath(MetersPath(), prog, x, x);
+    const std::wstring file = name + Fmt(TR("-Nachtrag_%04d-%02d-%02d_%02d%02d%02d.csv", "-addendum_%04d-%02d-%02d_%02d%02d%02d.csv"), st.wYear, st.wMonth, st.wDay,
+                                         st.wHour, st.wMinute, st.wSecond);
+    wchar_t tmp[MAX_PATH + 1] = {};
+    if (!GetTempPathW(_countof(tmp), tmp)) tmp[0] = 0;
+    for (const std::wstring& d : { dir, prog, std::wstring(tmp) }) {
+        if (d.empty()) continue;
+        path = d + file;
+        if (meters::WriteUtf8File(path, text)) return true;
+    }
+    path = file;
+    return false;
+}
+
+void HistoryPendingDone()
+{
+    g_cyc.pending.clear();
+    g_cyc.pendingRows = 0;
+}
+
+// Beim Beenden: wartende Zeilen unterbringen, in der Verlaufsdatei oder in einer eigenen. Aus der Warteschlange kommen sie erst,
+// wenn sie gespeichert sind oder der Benutzer sie ausdruecklich verwirft. false = noch offen (nur ohne ask)
+bool FinishHistoryPending(bool ask)
 {
     while (!g_cyc.pending.empty() && !WriteHistoryPending()) {
-        if (ask && MsgBox(Fmt(TR("%s noch nicht in der Verlaufsdatei:\n%s\n\nIst sie in Excel geöffnet? Dort schließen und „Ja“ wählen, "
-                                 "um es noch einmal zu versuchen. „Nein“ legt die Zeilen in einer eigenen Datei daneben ab.",
-                                 "%s not yet in the history file:\n%s\n\nIs it open in Excel? Close it there and choose “Yes” to try again. "
-                                 "“No” stores the rows in a separate file next to it."),
-                              (Rows(g_cyc.pendingRows) + (g_cyc.pendingRows == 1 ? TR(" steht", " is") : TR(" stehen", " are"))).c_str(), g_cyc.path.c_str()),
+        if (ask && MsgBox(Fmt(TR("%s noch nicht in der Verlaufsdatei:\n%s\n\nDie Datei %s.\n\n„Ja“ versucht es noch einmal. „Nein“ legt die Zeilen in "
+                                 "einer eigenen Datei ab.",
+                                 "%s not yet in the history file:\n%s\n\nThe file %s.\n\n“Yes” tries again. “No” stores the rows in a separate file."),
+                              (Rows(g_cyc.pendingRows) + (g_cyc.pendingRows == 1 ? TR(" steht", " is") : TR(" stehen", " are"))).c_str(), g_cyc.path.c_str(),
+                              g_cyc.fileWhy.c_str()),
                           MB_YESNO | MB_ICONWARNING) == IDYES)
             continue;
-        SYSTEMTIME st;
-        GetLocalTime(&st);
-        std::wstring base = g_cyc.path;
-        if (size_t dot = base.find_last_of(L'.'); dot != std::wstring::npos && dot > base.find_last_of(L"\\/") + 1) base.resize(dot);
-        const std::wstring alt = base + Fmt(TR("-Nachtrag_%04d-%02d-%02d_%02d%02d%02d.csv", "-addendum_%04d-%02d-%02d_%02d%02d%02d.csv"), st.wYear, st.wMonth,
-                                            st.wDay, st.wHour, st.wMinute, st.wSecond);
-        if (SaveUtf8(alt, MetersHeader(L';', g_cyc.allRec, g_de) + L"\r\n" + g_cyc.pending))
-            LogUi(mbus::LogKind::Warn, Fmt(TR("%s der Verlaufsdatei in %s abgelegt.", "%s of the history file stored in %s."), Rows(g_cyc.pendingRows).c_str(),
-                                           alt.c_str()));
-        else
-            LogUi(mbus::LogKind::Error, Fmt(TR("%s der Verlaufsdatei ließen sich nicht speichern.", "%s of the history file could not be saved."),
-                                            Rows(g_cyc.pendingRows).c_str()));
-        g_cyc.pending.clear();
-        g_cyc.pendingRows = 0;
-        break;
+        const std::wstring text = MetersHeader(L';', g_cyc.allRec, g_de) + L"\r\n" + g_cyc.pending, rows = Rows(g_cyc.pendingRows);
+        std::wstring path;
+        bool saved = SaveHistoryAside(path, text);
+        if (!saved) {
+            LogUi(mbus::LogKind::Error, Fmt(TR("%s der Verlaufsdatei ließen sich weder dort noch neben dem Programm oder im Ordner für temporäre Dateien speichern.",
+                                               "%s of the history file could not be saved there, next to the program or in the folder for temporary files."), rows.c_str()));
+            if (!ask) return false;
+            MsgBox(Fmt(TR("%s der Verlaufsdatei ließen sich nirgends speichern.\n\nBitte im nächsten Fenster einen Ordner auf einem anderen Laufwerk wählen.",
+                          "%s of the history file could not be saved anywhere.\n\nPlease choose a folder on another drive in the next window."), rows.c_str()),
+                   MB_OK | MB_ICONERROR);
+            if (AskSavePath(path, TR("CSV-Datei (*.csv)\0*.csv\0Alle Dateien\0*.*\0", "CSV file (*.csv)\0*.csv\0All files\0*.*\0"), L"csv")) {
+                saved = meters::WriteUtf8File(path, text);
+            } else if (MsgBox(Fmt(TR("%s verwerfen?\n\nDie Messwerte sind dann verloren. „Nein“ versucht es noch einmal.",
+                                     "Discard %s?\n\nThe readings are then lost. “No” tries again."), rows.c_str()),
+                              MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) == IDYES) {
+                LogUi(mbus::LogKind::Error, Fmt(TR("%s der Verlaufsdatei auf Wunsch verworfen.", "%s of the history file discarded on request."), rows.c_str()));
+                HistoryPendingDone();
+            }
+            if (!saved) continue;
+        }
+        const std::wstring s = Fmt(TR("%s der Verlaufsdatei in %s abgelegt.", "%s of the history file stored in %s."), rows.c_str(), path.c_str());
+        LogUi(mbus::LogKind::Warn, s);
+        SetStatus(0, s);
+        HistoryPendingDone();
+        if (ask) MsgBox(s, MB_OK | MB_ICONINFORMATION);              // der Ort kann ein anderer sein als der der Verlaufsdatei
     }
+    return g_cyc.pending.empty();
+}
+
+// Gelesene Zaehler des Durchlaufs als Zeilen fuer den Verlauf vormerken; Rueckgabe: davon erfolgreich gelesen
+int QueueHistoryRows()
+{
+    int ok = 0;
+    for (int key : g_cyc.done)
+        if (const int i = MeterIndex(key); i >= 0) {
+            g_cyc.pending += MeterRows(L';', g_meters[i], g_cyc.allRec, &g_cyc.pendingRows);
+            if (g_meters[i].result == Result::Ok) ++ok;
+        }
+    g_cyc.done.clear();
+    return ok;
 }
 
 void StopCycle(bool ask)
@@ -2743,7 +3162,8 @@ void StopCycle(bool ask)
     g_cyc.on = false;
     KillTimer(g_wnd, TIMER_CYCLE);
     SetThreadExecutionState(ES_CONTINUOUS);         // Energiesparmodus wieder erlauben
-    LogUi(mbus::LogKind::Info, Fmt(TR("Dauerbetrieb beendet: %s, %s in %s%s", "Continuous reading stopped: %s, %s in %s%s"), Readings(g_cyc.runs).c_str(),
+    LogUi(mbus::LogKind::Info, Fmt(TR("Dauerbetrieb beendet: %s, %s in %s%s", "Continuous reading stopped: %s, %s in %s%s"),
+                                   (Readings(g_cyc.runs) + (g_cyc.lost ? Fmt(TR(", %d ausgefallen", ", %d missed"), g_cyc.lost) : L"")).c_str(),
                                    Rows(g_cyc.rows).c_str(), g_cyc.path.c_str(),
                                    g_cyc.running ? TR(" (die laufende Ablesung wird noch eingetragen)", " (the current reading is still added)") : L""));
     UpdateCycleUi();
@@ -2754,40 +3174,105 @@ void StopCycle(bool ask)
     }
 }
 
+// Naechster Termin im Raster ab Mitternacht; die erste Ablesung laeuft sofort, die zweite nicht gleich danach
+void PlanNextReading(bool afterFirst)
+{
+    const uint64_t step = (uint64_t)g_cyc.minutes * 60 * kSecond, now = meters::LocalNow();
+    uint64_t next = meters::NextSlot(g_cyc.started, g_cyc.minutes);
+    if (afterFirst && next - g_cyc.started < step / 2) next += step;
+    if (next <= now) next = meters::NextSlot(now, g_cyc.minutes);
+    g_cyc.next = next;
+}
+
 void CycleFinished(Result r)
 {
     g_cyc.running = false;
-    ++g_cyc.runs;
-    std::wstring rows;
-    int n = 0, ok = 0;
-    for (int key : g_cyc.done)
-        if (int i = MeterIndex(key); i >= 0) {
-            rows += MeterRows(L';', g_meters[i], g_cyc.allRec, &n);
-            if (g_meters[i].result == Result::Ok) ++ok;
-        }
-    const int failed = (int)g_cyc.done.size() - ok;
-    g_cyc.done.clear();
-    g_cyc.pending += rows;
-    g_cyc.pendingRows += n;
+    const bool lost = g_mtNone;                      // kein einziger Zaehler gefragt: Anschluss fehlt oder laesst sich nicht oeffnen
+    const bool again = std::exchange(g_cyc.catchUp, false);
+    ++(lost ? g_cyc.lost : g_cyc.runs);
+    const int all = (int)g_cyc.done.size(), ok = QueueHistoryRows();
     WriteHistoryPending();
     if (!g_cyc.on) {                                 // waehrend der Ablesung beendet
-        FinishHistoryPending(!g_closing);
+        FinishHistoryPending(true);
         UpdateCycleUi();
         return;
     }
-    // naechster Termin im Raster ab Mitternacht; die erste Ablesung laeuft sofort, die zweite nicht gleich danach
-    const uint64_t step = (uint64_t)g_cyc.minutes * 60 * kSecond;
-    uint64_t next = meters::NextSlot(g_cyc.started, g_cyc.minutes);
-    if (g_cyc.runs == 1 && next - g_cyc.started < step / 2) next += step;
-    const uint64_t now = meters::LocalNow();
-    if (next <= now) next = meters::NextSlot(now, g_cyc.minutes);
-    g_cyc.next = next;
-    std::wstring s = Fmt(TR("Dauerbetrieb: Ablesung %d fertig, %d gelesen", "Continuous: reading %d finished, %d read"), g_cyc.runs, ok);
-    if (failed) s += Fmt(TR(", %d ohne Antwort oder mit Fehler", ", %d without reply or with errors"), failed);
+    PlanNextReading(g_cyc.runs + g_cyc.lost == 1);
+    g_cyc.brokeAt = 0;
+    if (r == Result::PortError && !again) {          // Anschluss verschwunden: einmal nachholen, sobald er wieder da ist
+        g_com = port::Enumerate();
+        g_cyc.missed = !CyclePortProblem().empty();
+        if (!g_cyc.missed) g_cyc.brokeAt = GetTickCount64() * 10000;    // Windows meldet das Abziehen mitunter erst danach (CycleTick)
+    }
+    std::wstring s = lost ? Fmt(TR("Dauerbetrieb: Ablesung ausgefallen, %s", "Continuous: reading missed, %s"), g_mtWhy.c_str())
+                          : Fmt(r == Result::PortError ? TR("Dauerbetrieb: Ablesung %d unterbrochen (Fehler am Anschluss), %d gelesen",
+                                                            "Continuous: reading %d interrupted (port error), %d read")
+                                                       : TR("Dauerbetrieb: Ablesung %d fertig, %d gelesen", "Continuous: reading %d finished, %d read"),
+                                g_cyc.runs, ok);
+    if (!lost && all > ok) s += Fmt(TR(", %d ohne Antwort oder mit Fehler", ", %d without reply or with errors"), all - ok);
     if (r == Result::Cancelled) s += TR(" (abgebrochen)", " (cancelled)");
-    s += Fmt(TR(" – nächste %s", " – next %s"), meters::SlotText(next, g_de).c_str());
+    s += Fmt(TR(" – nächste %s", " – next %s"), meters::SlotText(g_cyc.next, g_de).c_str());
     SetStatus(0, s);
     UpdateCycleUi();
+}
+
+// Eine Ablesung ist faellig: starten oder, wenn der Anschluss fehlt, mit Zeit und Grund in den Verlauf eintragen. Auf einen
+// anderen Anschluss weicht der Dauerbetrieb nie aus.
+void CycleDue(uint64_t now)
+{
+    std::vector<int> idx, keys;
+    for (int i = 0; i < (int)g_meters.size(); ++i)
+        if (g_cyc.keys.empty() || std::find(g_cyc.keys.begin(), g_cyc.keys.end(), g_meters[i].m.key) != g_cyc.keys.end()) {
+            idx.push_back(i);
+            keys.push_back(g_meters[i].m.key);
+        }
+    if (idx.empty()) {
+        LogUi(mbus::LogKind::Warn, TR("Keine Zähler mehr für den Dauerbetrieb in der Liste.", "No meters left in the list for continuous reading."));
+        StopCycle(true);
+        return;
+    }
+    g_com = port::Enumerate();                       // auch wenn Windows das Abziehen noch nicht gemeldet hat
+    std::wstring bad = CyclePortProblem();
+    g_cyc.started = now;
+    g_cyc.done.clear();
+    if (!bad.empty() && g_cyc.catchUp) {             // beim Nachholen schon wieder weg: Dieser Termin steht schon als ausgefallen im Verlauf
+        g_cyc.catchUp = false;
+        PlanNextReading(false);
+        LogUi(mbus::LogKind::Warn, Fmt(TR("Dauerbetrieb: %s – weiter mit der nächsten Ablesung %s", "Continuous: %s – continuing with the next reading %s"), bad.c_str(),
+                                       meters::SlotText(g_cyc.next, g_de).c_str()));
+        return;
+    }
+    g_cyc.running = true;
+    if (bad.empty()) {
+        JobOpt o;
+        o.quiet = true;
+        o.port = g_cyc.port;
+        o.onDone = [](Result r) { CycleFinished(r); };
+        if (StartReadMeterList(idx, Fmt(TR("Dauerbetrieb, Ablesung %d", "Continuous, reading %d"), g_cyc.runs + 1), std::move(o))) return;
+        bad = TR("die Ablesung ließ sich nicht starten", "the reading could not be started");
+    }
+    g_mtOk = g_mtFail = 0;
+    g_mtOther.clear();
+    FailMeters(keys, bad);
+    CycleFinished(Result::PortError);
+}
+
+// Uhr zurueckgestellt (Ende der Sommerzeit, Zeitabgleich): den Termin mitnehmen, sonst faellt so lange jede Ablesung aus
+void CheckClock(uint64_t now, uint64_t up)
+{
+    const uint64_t expect = g_cyc.clock + (up - g_cyc.up);
+    if (g_cyc.clock && now + 2 * kSecond < expect) {
+        const uint64_t back = expect - now;
+        g_cyc.started -= std::min(g_cyc.started, back);
+        if (g_cyc.next)
+            g_cyc.next = g_cyc.catchUp && !g_cyc.running ? now + 3 * kSecond : meters::SlotAfterClockBack(g_cyc.next, back, g_cyc.minutes);
+        std::wstring s = Fmt(TR("Dauerbetrieb: Die Uhr wurde um %u min %02u s zurückgestellt", "Continuous: the clock was set back by %u min %02u s"),
+                             (unsigned)(back / kSecond / 60), (unsigned)(back / kSecond % 60));
+        if (!g_cyc.running && g_cyc.next) s += TR(" – nächste Ablesung ", " – next reading ") + meters::SlotText(g_cyc.next, g_de);
+        LogUi(mbus::LogKind::Info, s);
+    }
+    g_cyc.clock = now;
+    g_cyc.up = up;
 }
 
 void CycleTick()
@@ -2795,34 +3280,26 @@ void CycleTick()
     static bool inTick = false;                      // Meldungsfenster laufen mit eigener Nachrichtenschleife
     if (!g_cyc.on || inTick) return;
     inTick = true;
+    const uint64_t now = meters::LocalNow(), up = GetTickCount64() * 10000;
+    CheckClock(now, up);
+    if (!g_cyc.pending.empty() && !g_cyc.running && up >= g_cyc.retryAt && !WriteHistoryPending()) g_cyc.retryAt = up + 30 * kSecond;
+    if (g_cyc.brokeAt && !g_cyc.running) {
+        if (!CyclePortProblem().empty()) g_cyc.missed = true;
+        if (g_cyc.missed || up - g_cyc.brokeAt > 10 * kSecond) g_cyc.brokeAt = 0;
+    }
+    if (g_cyc.missed && !g_cyc.running && CyclePortProblem().empty()) {
+        g_cyc.missed = false;
+        if (g_cyc.next > now + 3 * kSecond) {        // kurz warten: Der Adapter hat sich eben erst angemeldet
+            g_cyc.next = now + 3 * kSecond;
+            g_cyc.catchUp = true;
+        }
+        LogUi(mbus::LogKind::Info, Fmt(TR("Dauerbetrieb: %s ist wieder da – die ausgefallene Ablesung wird nachgeholt.",
+                                          "Continuous: %s is back – the missed reading is made up for."), g_cyc.port.c_str()));
+    }
     UpdateCycleUi();
-    const uint64_t now = meters::LocalNow();
-    static uint64_t retryAt = 0;
-    if (!g_cyc.pending.empty() && !g_cyc.running && now >= retryAt && !WriteHistoryPending()) retryAt = now + 30 * kSecond;
     if (!g_cyc.running && !CycleWaitReason() && now >= g_cyc.next) {   // laeuft noch etwas anderes, beim naechsten Takt wieder versuchen
-        std::vector<int> idx;
-        if (g_cyc.keys.empty()) {
-            for (int i = 0; i < (int)g_meters.size(); ++i) idx.push_back(i);
-        } else {
-            for (int key : g_cyc.keys)
-                if (int i = MeterIndex(key); i >= 0) idx.push_back(i);
-        }
-        if (idx.empty()) {
-            LogUi(mbus::LogKind::Warn, TR("Keine Zähler mehr für den Dauerbetrieb in der Liste.", "No meters left in the list for continuous reading."));
-            StopCycle(true);
-        } else {
-            g_cyc.started = now;
-            g_cyc.done.clear();
-            g_cyc.running = true;
-            if (StartReadMeterList(idx, Fmt(TR("Dauerbetrieb, Ablesung %d", "Continuous, reading %d"), g_cyc.runs + 1), true) && g_job) {
-                g_job->onDone = [](Result r) { CycleFinished(r); };
-            } else {
-                g_cyc.running = false;
-                LogUi(mbus::LogKind::Error, TR("Die Ablesung ließ sich nicht starten (Anschluss prüfen).", "The reading could not be started (check the port)."));
-                StopCycle(true);
-            }
-            UpdateCycleUi();
-        }
+        CycleDue(now);
+        UpdateCycleUi();
     }
     inTick = false;
 }
@@ -2840,6 +3317,21 @@ void StartCycle()
         MsgBox(TR("Die Zählerliste ist leer.", "The meter list is empty."), MB_OK | MB_ICONINFORMATION);
         return;
     }
+    // Der Dauerbetrieb bleibt an dem Anschluss, der jetzt oben gewaehlt ist
+    const std::wstring portName = TopPortName();
+    g_com = port::Enumerate();
+    if (portName.empty() || PortMissing(portName)) {
+        MsgBox(portName.empty() ? std::wstring(TR("Bitte zuerst oben einen Anschluss wählen.", "Please choose a port above first."))
+                                : Fmt(TR("%s ist nicht angeschlossen.\n\nBitte den Adapter anstecken oder oben einen anderen Anschluss wählen.",
+                                         "%s is not connected.\n\nPlease plug in the adapter or choose another port above."), portName.c_str()),
+               MB_OK | MB_ICONWARNING);
+        return;
+    }
+    if (g_radio && !port::IsSimulator(portName) && _wcsicmp(g_radio->port.c_str(), portName.c_str()) == 0) {
+        MsgBox(Fmt(TR("%s ist gerade vom Funkempfang belegt (Seite „Funkzähler“).", "%s is in use by radio reception (page “Radio meters”)."), portName.c_str()),
+               MB_OK | MB_ICONWARNING);
+        return;
+    }
     std::vector<int> keys;
     if (Checked(u.mtCycSel)) {
         for (int i : SelectedMeters()) keys.push_back(g_meters[i].m.key);
@@ -2850,7 +3342,13 @@ void StartCycle()
         }
     }
     const bool allRec = Checked(u.mtAllRec);
-    const std::wstring path = HistoryPath();
+    const std::wstring path = HistoryPathFor(portName);
+    if (!port::IsSimulator(portName) && IsSimHistory(path)) {
+        MsgBox(Fmt(TR("Diese Datei ist für Beispielwerte des Simulators gedacht:\n%s\n\nBitte für Messwerte eine andere Verlaufsdatei wählen.",
+                      "This file is meant for sample values from the simulator:\n%s\n\nPlease choose another history file for real readings."), path.c_str()),
+               MB_OK | MB_ICONWARNING);
+        return;
+    }
     std::wstring first;
     bool exists = false;
     if (!meters::ReadFirstLine(path, first, exists)) {
@@ -2882,8 +3380,14 @@ void StartCycle()
             return;
         }
     }
+    if (!FinishHistoryPending(true)) return;         // Zeilen des vorigen Dauerbetriebs, die noch nicht gespeichert sind
     g_cyc = Cycle{};
     g_cyc.on = true;
+    g_cyc.port = portName;
+    if (const int i = FindPort(g_com, portName); i >= 0) {
+        g_cyc.portLabel = g_com[i].label;
+        g_cyc.portId = g_com[i].id;
+    }
     g_cyc.allRec = allRec;
     g_cyc.minutes = CycleMinutesSel();
     g_cyc.path = path;
@@ -2892,11 +3396,11 @@ void StartCycle()
     g_cyc.next = 0;                                  // erste Ablesung sofort
     SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED);   // PC nicht schlafen legen, solange der Dauerbetrieb laeuft
     SetTimer(g_wnd, TIMER_CYCLE, 1000, nullptr);
-    LogUi(mbus::LogKind::Info, Fmt(TR("Dauerbetrieb gestartet: %s alle %s, Verlauf in %s", "Continuous reading started: %s every %s, history in %s"),
+    LogUi(mbus::LogKind::Info, Fmt(TR("Dauerbetrieb gestartet: %s alle %s über %s, Verlauf in %s", "Continuous reading started: %s every %s via %s, history in %s"),
                                    g_cyc.keys.empty() ? Count((int)g_meters.size(), TR("Zähler", "meter"), TR("Zähler", "meters")).c_str()
                                                       : Count((int)g_cyc.keys.size(), TR("markierter Zähler", "selected meter"),
                                                               TR("markierte Zähler", "selected meters")).c_str(),
-                                   IntervalText(g_cyc.minutes).c_str(), path.c_str()));
+                                   IntervalText(g_cyc.minutes).c_str(), g_cyc.portLabel.empty() ? portName.c_str() : g_cyc.portLabel.c_str(), path.c_str()));
     UpdatePortStatus();
     CycleTick();
 }
@@ -2910,7 +3414,7 @@ void BrowseHistory()
 
 void OpenHistory()
 {
-    const std::wstring path = g_cyc.on ? g_cyc.path : HistoryPath();
+    const std::wstring path = g_cyc.on || g_cyc.running ? g_cyc.path : HistoryPathFor(TopPortName());
     if (GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES) {
         MsgBox(Fmt(TR("Die Verlaufsdatei gibt es noch nicht:\n%s\n\nSie entsteht bei der ersten zyklischen Ablesung.",
                       "The history file does not exist yet:\n%s\n\nIt is created by the first cyclic reading."),
@@ -2983,9 +3487,10 @@ void Help()
               "3. „Lesen“ (F5) holt alle Datensätze. Unbekannte Adressen und Baudraten findet „Bus durchsuchen“.\n"
               "4. Die „Zählerliste“ sammelt die Zähler eines Gebäudes (aus der Bus-Suche übernehmen oder eintragen). "
               "„Alle auslesen“ liest sie nacheinander, „Als CSV speichern“ legt die Ablesung für Excel ab. "
-              "„Zyklisch auslesen“ wiederholt das in festen Abständen und schreibt alles in eine Verlaufsdatei.\n"
+              "„Zyklisch auslesen“ wiederholt das in festen Abständen am selben Anschluss und schreibt alles in eine Verlaufsdatei.\n"
               "5. Unter „Adresse und Kennung“ lassen sich Primäradresse, Kennnummer, Medium und Baudrate ändern; "
-              "„Datensatz schreiben“ setzt z. B. Zählerstände von Impulsadaptern.\n"
+              "„Datensatz schreiben“ setzt z. B. Zählerstände von Impulsadaptern. Vor dem Schreiben fragt MBusConfBox unter der Adresse nach; "
+              "antworten mehrere Zähler, schreibt es nicht. Ist das nicht sicher zu erkennen, fragt es Sie.\n"
               "6. Taucht der USB-Pegelwandler nicht als COM-Anschluss auf, fehlt meist der Treiber: Die Seite „Adapter und Treiber“ "
               "installiert ihn über Windows Update. Dort lässt sich auch das Energiesparen des Adapters abschalten, damit die Busspannung "
               "eingeschaltet bleibt.\n"
@@ -3006,9 +3511,10 @@ void Help()
               "3. “Read” (F5) fetches all records. “Scan bus” finds unknown addresses and baud rates.\n"
               "4. The “Meter list” collects the meters of a building (taken over from the bus scan or entered by hand). "
               "“Read all” reads them one after the other, “Save as CSV” stores the readings for Excel. "
-              "“Read cyclically” repeats this at fixed intervals and writes everything to a history file.\n"
+              "“Read cyclically” repeats this at fixed intervals via the same port and writes everything to a history file.\n"
               "5. “Address and ID” changes the primary address, ID, medium and baud rate; "
-              "“Write record” sets e.g. counter values of pulse adapters.\n"
+              "“Write record” sets e.g. counter values of pulse adapters. Before writing, MBusConfBox asks at that address; "
+              "if several meters answer, it does not write. If this cannot be told for certain, it asks you.\n"
               "6. If the USB level converter does not show up as a COM port, its driver is usually missing: the page “Adapters and drivers” "
               "installs it via Windows Update. There you can also turn off the adapter’s power saving so that the bus voltage "
               "stays on.\n"
@@ -3163,7 +3669,9 @@ void AddFinding(const diag::Finding& f, bool log = true)
 void PostFinding(const diag::Finding& f)
 {
     PostLog(FindingLogKind(f), FindingLogText(f));
-    PostMessageW(g_wnd, WM_APP_FINDING, 0, (LPARAM) new diag::Finding(f));
+    auto* p = new diag::Finding(f);
+    p->port = g_job->port;                      // aendert sich nicht, solange der Auftrag laeuft
+    PostMessageW(g_wnd, WM_APP_FINDING, 0, (LPARAM)p);
 }
 
 // Ende einer Pruefung: die wichtigste Zeile mit Abhilfe zeigen, sonst die letzte
@@ -3194,25 +3702,25 @@ void DiagFinished(Result r)
 }
 
 // Startzeile in der Liste und Pruefung starten
-void StartDiag(const std::wstring& title, const std::wstring& what, std::function<Result(mbus::Master&)> work)
+void StartDiag(const std::wstring& title, const std::wstring& what, std::function<Result(mbus::Master&)> work, JobOpt o = {})
 {
-    if (g_thread) return;
+    o.diag = true;
+    o.progress = ProgDiag;
+    o.onDone = [](Result r) { DiagFinished(r); };
+    if (!BusyWith().empty()) {                  // waehrend einer Rueckfrage kam ein anderer Auftrag dazwischen: StartJob meldet es
+        StartJob(title, std::move(work), std::move(o));
+        return;
+    }
     ShowPage(PgDiag);
     g_runStart = g_findings.size();
-    g_progressKind = ProgDiag;
     diag::Finding f;                            // Startzeile vor dem Auftrag, damit das Protokoll in der richtigen Reihenfolge steht
     f.check = title;
     f.result = what + L" – " + NowText();
     AddFinding(f);
-    StartJob(title, std::move(work));
-    if (!g_thread || !g_job) {                  // nicht gestartet (kein Anschluss gewaehlt, Treiber wird installiert …)
-        g_findings.pop_back();
-        ListView_DeleteItem(u.dgList, (int)g_findings.size());
-        ShowFinding();
-        return;
-    }
-    g_job->diag = true;
-    g_job->onDone = [](Result r) { DiagFinished(r); };
+    if (StartJob(title, std::move(work), std::move(o))) return;
+    g_findings.pop_back();                      // nicht gestartet, z. B. weil kein Anschluss gewaehlt ist
+    ListView_DeleteItem(u.dgList, (int)g_findings.size());
+    ShowFinding();
 }
 
 std::wstring PortText()
@@ -3277,6 +3785,8 @@ void DiagQuality()
                    t.Text().c_str(), n, baud),
                MB_YESNO | MB_ICONQUESTION) != IDYES)
         return;
+    JobOpt o;
+    o.write = compare;
     StartDiag(TR("Verbindung testen", "Test connection"),
               Fmt(TR("Adresse %s, %d Baud, %d Abfragen%s", "address %s, %d baud, %d requests%s"), t.Text().c_str(), baud, n,
                   compare ? TR(", mit Baudraten-Vergleich", ", with baud rate comparison") : L""),
@@ -3286,7 +3796,7 @@ void DiagQuality()
                   Result r = diag::QualityTest(m, t, n, q, PostProgress);
                   if (r == Result::Ok || (r == Result::Cancelled && q.tries)) PostFinding(diag::QualityFinding(t, q, m.De()));
                   return r;
-              });
+              }, std::move(o));
 }
 
 void SetTopBaud(int baud)
@@ -3295,17 +3805,81 @@ void SetTopBaud(int baud)
     UpdatePortStatus();
 }
 
-void CopyText(const std::wstring& t)
+// Ergebnis einer Abhilfe als eigene Zeile: Erfolg oder der Grund, warum es nicht ging
+void PostOutcome(const mbus::Master& m, Result r, const std::wstring& check, const std::wstring& ok)
 {
-    if (!OpenClipboard(g_wnd)) return;
-    EmptyClipboard();
-    HGLOBAL g = GlobalAlloc(GMEM_MOVEABLE, (t.size() + 1) * sizeof(wchar_t));
-    if (g) {
-        memcpy(GlobalLock(g), t.c_str(), (t.size() + 1) * sizeof(wchar_t));
-        GlobalUnlock(g);
-        if (!SetClipboardData(CF_UNICODETEXT, g)) GlobalFree(g);
-    }
-    CloseClipboard();
+    if (r == Result::Cancelled) return;                     // meldet DiagFinished
+    diag::Finding f;
+    f.level = r == Result::Ok ? diag::Level::Ok : diag::Level::Error;
+    f.check = check;
+    f.result = r == Result::Ok ? ok : std::wstring(mbus::ResultText(r, m.De()));
+    if (r != Result::Ok) f.detail = m.Why();
+    PostFinding(f);
+}
+
+// Eigene Schnittstelle fuer eine Abhilfe auf die Baudrate der Messung stellen
+Result AtBaud(mbus::Master& m, int baud)
+{
+    if (m.SetBaud(baud)) return Result::Ok;
+    if (!m.PortAlive()) return Result::PortError;
+    return m.Refuse(Fmt(TR("Der Anschluss lässt sich nicht auf %d Baud stellen (Grund im Protokoll).", "The port cannot be set to %d baud (reason in the log)."), baud));
+}
+
+// Zaehler auf eine andere Baudrate umstellen. accept: bestaetigte Zweifel (mbus::Doubt)
+void FixMeterBaud(const diag::Finding& f, int accept = mbus::DOUBT_NONE)
+{
+    JobOpt o;
+    o.write = true;
+    o.onOk = [b = f.baud] { SetTopBaud(b); };
+    o.again = [f, accept](int doubt) { FixMeterBaud(f, accept | doubt); };
+    StartDiag(TR("Baudrate umstellen", "Change baud rate"), Fmt(TR("Adresse %s: %d → %d Baud", "address %s: %d → %d baud"), f.target.Text().c_str(), f.from, f.baud),
+              [f, accept](mbus::Master& m) {
+                  Result r = AtBaud(m, f.from);
+                  if (r == Result::Ok) r = m.ChangeBaud(f.target, f.baud, accept);
+                  PostOutcome(m, r, TR("Baudrate umstellen", "Change baud rate"),
+                              Fmt(TR("Der Zähler an Adresse %s antwortet jetzt mit %d Baud", "the meter at address %s now answers at %d baud"), f.target.Text().c_str(), f.baud));
+                  return r;
+              }, std::move(o));
+}
+
+// Dem gefundenen Zaehler eine Primaeradresse geben
+void FixPrimaryAddr(const diag::Finding& f, int accept = mbus::DOUBT_NONE)
+{
+    JobOpt o;
+    o.write = true;
+    o.onOk = [v = f.value] { SetWindowTextW(u.addr, std::to_wstring(v).c_str()); };
+    o.again = [f, accept](int doubt) { FixPrimaryAddr(f, accept | doubt); };
+    StartDiag(TR("Primäradresse vergeben", "Assign primary address"), Fmt(TR("Adresse %d → %d", "address %d → %d"), f.from, f.value), [f, accept](mbus::Master& m) {
+        // nur, wenn dort noch genau der gefundene Zaehler antwortet (f.target enthaelt seine Kennung)
+        mbus::Target x;
+        Result r = AtBaud(m, f.baud);
+        if (r == Result::Ok) r = m.AddressForWrite(f.target, &x, -1, accept);
+        if (r == Result::Ok) r = m.SndUd(m.Addr(x), mbus::CI_DATA_SEND, mbus::CmdSetPrimary((uint8_t)f.value));
+        if (r == Result::Ok) {
+            // Bestaetigt ist nur der Empfang: Antwortet er auch unter der neuen Adresse?
+            mbus::Frame rx;
+            r = m.SndNke((uint8_t)f.value);
+            if (r == Result::NoReply) r = m.ReqUd2((uint8_t)f.value, rx);
+            if (r != Result::Ok) {
+                diag::Finding g;
+                g.level = diag::Level::Error;
+                g.check = TR("Primäradresse vergeben", "Assign primary address");
+                g.result = Fmt(TR("vom Zähler bestätigt, Nachfrage unter Adresse %d: %s", "acknowledged by the meter, query at address %d: %s"), f.value,
+                               mbus::ResultText(r, m.De()));
+                g.detail = TR("Ob der Zähler die neue Adresse übernommen hat, ist damit offen.\n\nNächster Schritt: „Bus durchsuchen“ nach Primäradressen zeigt, "
+                              "unter welcher Adresse er jetzt antwortet.",
+                              "Whether the meter has adopted the new address is therefore open.\n\nNext step: “Scan bus” for primary addresses shows at which "
+                              "address it answers now.");
+                g.fix = diag::Fix::ScanPrimary;
+                g.baud = f.baud;
+                PostFinding(g);
+                return r;
+            }
+        }
+        PostOutcome(m, r, TR("Primäradresse vergeben", "Assign primary address"),
+                    Fmt(TR("Der Zähler antwortet jetzt unter Adresse %d", "the meter now answers at address %d"), f.value));
+        return r;
+    }, std::move(o));
 }
 
 // Abhilfe-Knopf: tut, was die gewaehlte Zeile vorschlaegt
@@ -3314,11 +3888,19 @@ void DiagFix()
     const int i = SelectedFinding();
     if (i < 0 || g_thread) return;
     const diag::Finding f = g_findings[i];
+    if (const std::wstring now = TopPortName(); f.fix != diag::Fix::UseAddress && f.fix != diag::Fix::UseBaud && !f.port.empty() && _wcsicmp(f.port.c_str(), now.c_str()) != 0) {
+        // Am anderen Anschluss haengt ein anderer Bus: Dort hat womoeglich ein fremder Zaehler dieselbe Adresse
+        MsgBox(Fmt(TR("Dieses Ergebnis stammt von %s, oben ist jetzt %s gewählt.\n\nBitte oben wieder %s wählen oder die Prüfung am jetzigen Anschluss wiederholen.",
+                      "This result is from %s, but %s is selected above now.\n\nPlease select %s above again or repeat the check at the current port."),
+                   f.port.c_str(), now.empty() ? TR("kein Anschluss", "no port") : now.c_str(), f.port.c_str()),
+               MB_OK | MB_ICONWARNING);
+        return;
+    }
     switch (f.fix) {
     case diag::Fix::UseAddress:
         SetWindowTextW(u.addr, f.text.c_str());
-        CopyText(f.text);
-        SetStatus(0, TR("Adresse oben eingetragen und kopiert: ", "Address entered above and copied: ") + f.text);
+        SetStatus(0, (CopyText(f.text) ? TR("Adresse oben eingetragen und kopiert: ", "Address entered above and copied: ")
+                                       : TR("Adresse oben eingetragen, aber nicht kopiert: ", "Address entered above but not copied: ")) + f.text);
         return;
     case diag::Fix::UseBaud:
         SetTopBaud(f.baud);
@@ -3350,20 +3932,7 @@ void DiagFix()
                        f.target.Text().c_str(), f.from, f.baud, f.baud, f.baud),
                    MB_YESNO | MB_ICONQUESTION) != IDYES)
             return;
-        StartDiag(TR("Baudrate umstellen", "Change baud rate"), Fmt(TR("Adresse %s: %d → %d Baud", "address %s: %d → %d baud"), f.target.Text().c_str(), f.from, f.baud),
-                  [f](mbus::Master& m) {
-                      if (!m.SetBaud(f.from)) return Result::PortError;
-                      Result r = m.ChangeBaud(f.target, f.baud);
-                      if (r == Result::Ok) {
-                          diag::Finding ok;
-                          ok.level = diag::Level::Ok;
-                          ok.check = TR("Baudrate umstellen", "Change baud rate");
-                          ok.result = Fmt(TR("Der Zähler an Adresse %s antwortet jetzt mit %d Baud", "the meter at address %s now answers at %d baud"), f.target.Text().c_str(), f.baud);
-                          PostFinding(ok);
-                      }
-                      return r;
-                  });
-        if (g_job) g_job->onOk = [b = f.baud] { SetTopBaud(b); };
+        FixMeterBaud(f);
         return;
     }
     case diag::Fix::PrimaryAddr: {
@@ -3374,20 +3943,20 @@ void DiagFix()
                        f.from, f.value, f.from, f.value),
                    MB_YESNO | MB_ICONQUESTION) != IDYES)
             return;
-        StartDiag(TR("Primäradresse vergeben", "Assign primary address"), Fmt(TR("Adresse %d → %d", "address %d → %d"), f.from, f.value), [f](mbus::Master& m) {
-            if (!m.SetBaud(f.baud)) return Result::PortError;
-            Result r = m.SndUd((uint8_t)f.from, mbus::CI_DATA_SEND, mbus::CmdSetPrimary((uint8_t)f.value));
-            if (r == Result::Ok) r = m.SndNke((uint8_t)f.value);
-            if (r == Result::Ok) {
-                diag::Finding ok;
-                ok.level = diag::Level::Ok;
-                ok.check = TR("Primäradresse vergeben", "Assign primary address");
-                ok.result = Fmt(TR("Der Zähler antwortet jetzt unter Adresse %d", "the meter now answers at address %d"), f.value);
-                PostFinding(ok);
-            }
-            return r;
-        });
-        if (g_job) g_job->onOk = [v = f.value] { SetWindowTextW(u.addr, std::to_wstring(v).c_str()); };
+        FixPrimaryAddr(f);
+        return;
+    }
+    case diag::Fix::CompareAnyway: {
+        if (MsgBox(f.detail + TR("\n\nTrotzdem vergleichen?", "\n\nCompare anyway?"), MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES) return;
+        JobOpt o;
+        o.write = true;
+        StartDiag(TR("Verbindung testen", "Test connection"),
+                  Fmt(TR("Adresse %s, %d Baud, %d Abfragen, mit Baudraten-Vergleich", "address %s, %d baud, %d requests, with baud rate comparison"), f.target.Text().c_str(),
+                      f.baud, f.value),
+                  [f](mbus::Master& m) {
+                      const Result r = AtBaud(m, f.baud);
+                      return r == Result::Ok ? diag::QualityCompare(m, f.target, f.value, PostFinding, PostProgress, f.accept) : r;
+                  }, std::move(o));
         return;
     }
     default:
@@ -3507,12 +4076,6 @@ void SaveGateways()
     }
 }
 
-std::wstring FirstLine(const std::wstring& s)
-{
-    const size_t n = s.find_first_of(L"\r\n");
-    return n == std::wstring::npos ? s : s.substr(0, n);
-}
-
 // Liste neu fuellen (ohne Auswahl: die Felder darunter behalten, was gerade eingetippt ist)
 void FillGateways()
 {
@@ -3625,6 +4188,16 @@ void AddGateway()
     LogUi(mbus::LogKind::Info, TR("Gateway hinzugefügt: ", "Gateway added: ") + GatewayLabel(g));
 }
 
+// Ueber das Gateway laeuft der Dauerbetrieb: nicht aendern oder entfernen
+bool GatewayInUse(const std::wstring& name)
+{
+    if (!g_cyc.on || _wcsicmp(g_cyc.port.c_str(), name.c_str()) != 0) return false;
+    MsgBox(TR("Über dieses Gateway läuft gerade das zyklische Auslesen. Bitte zuerst auf der Seite „Zählerliste“ auf „Zyklisch beenden“ drücken.",
+              "Cyclic reading is running via this gateway. Please press “Stop cyclic reading” on the page “Meter list” first."),
+           MB_OK | MB_ICONINFORMATION);
+    return true;
+}
+
 void ChangeGateway()
 {
     const int i = SelectedGateway();
@@ -3640,6 +4213,7 @@ void ChangeGateway()
         return;
     }
     if (_wcsicmp(oldName.c_str(), name.c_str()) == 0) g.result = g_gws[i].result;
+    else if (GatewayInUse(oldName)) return;
     DropGatewayPort(oldName);
     if (_wcsicmp(g_set.port.c_str(), oldName.c_str()) == 0) g_set.port = name;      // oben gewaehlt: bleibt gewaehlt
     g_gws[i] = g;
@@ -3652,7 +4226,7 @@ void ChangeGateway()
 void RemoveGateway()
 {
     const int i = SelectedGateway();
-    if (i < 0 || g_thread) return;
+    if (i < 0 || g_thread || GatewayInUse(port::NetworkName(g_gws[i].a))) return;
     if (MsgBox(Fmt(TR("Gateway „%s“ aus der Liste entfernen?", "Remove gateway “%s” from the list?"), GatewayLabel(g_gws[i]).c_str()),
                MB_YESNO | MB_ICONQUESTION) != IDYES)
         return;
@@ -3682,13 +4256,14 @@ void UseGateway()
 struct GwTest {
     std::wstring name, text;
     int baud = 2400;
-    bool de = true, ok = false;
+    bool de = true;
+    port::NetTest result = port::NetTest::Failed;
 };
 
 DWORD WINAPI GwTestProc(void* p)
 {
     GwTest* t = (GwTest*)p;
-    t->ok = port::TestNetwork(t->name, t->baud, t->text, t->de);
+    t->result = port::TestNetwork(t->name, t->baud, t->text, t->de);
     if (!PostMessageW(g_wnd, WM_APP_GWTEST, 0, (LPARAM)t)) delete t;
     return 0;
 }
@@ -3723,8 +4298,11 @@ void OnGatewayTested(const GwTest& t)
     g_gwTesting = false;
     if (!g_thread) EnableWindow(u.gwTest, TRUE);
     SetWindowTextW(u.gwResult, Crlf(t.text).c_str());
-    LogUi(t.ok ? mbus::LogKind::Info : mbus::LogKind::Error, t.name + L": " + t.text);
-    SetStatus(0, t.ok ? TR("Gateway erreichbar", "Gateway reachable") : TR("Gateway nicht erreichbar", "Gateway not reachable"));
+    const bool ok = t.result == port::NetTest::Ok, half = t.result == port::NetTest::Unconfirmed;
+    LogUi(ok ? mbus::LogKind::Info : half ? mbus::LogKind::Warn : mbus::LogKind::Error, t.name + L": " + t.text);
+    SetStatus(0, ok ? TR("Gateway erreichbar", "Gateway reachable")
+                    : half ? TR("Gateway erreichbar, Baudrate nicht bestätigt", "Gateway reachable, baud rate not confirmed")
+                           : TR("Gateway nicht erreichbar", "Gateway not reachable"));
     const int i = FindGateway(t.name);
     if (i >= 0) {
         g_gws[i].result = t.text;
@@ -3747,27 +4325,6 @@ std::wstring DefaultDueText()
     SYSTEMTIME t;
     GetLocalTime(&t);
     return Fmt(L"31.12.%04d", t.wYear);
-}
-
-// "TT.MM.JJJJ" bzw. "TT.MM.JJJJ hh:mm"; Jahre 2000 bis 2127 (Datentyp F/G)
-bool ParseDateText(const std::wstring& s, relay::Date& d, bool withTime)
-{
-    d = relay::Date{};
-    int dd = 0, mm = 0, yy = 0, hh = 0, mi = 0;
-    const std::wstring t = Trim(s);
-    const int n = withTime ? swscanf_s(t.c_str(), L"%d.%d.%d %d:%d", &dd, &mm, &yy, &hh, &mi) : swscanf_s(t.c_str(), L"%d.%d.%d", &dd, &mm, &yy);
-    if (n != (withTime ? 5 : 3)) return false;
-    if (yy < 100) yy += 2000;
-    static const int dim[] = { 31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31 };
-    if (yy < 2000 || yy > 2127 || mm < 1 || mm > 12 || dd < 1 || dd > dim[mm - 1] || hh < 0 || hh > 23 || mi < 0 || mi > 59) return false;
-    if (mm == 2 && dd == 29 && !((yy % 4 == 0 && yy % 100 != 0) || yy % 400 == 0)) return false;
-    d.year = yy;
-    d.month = mm;
-    d.day = dd;
-    d.hour = hh;
-    d.minute = mi;
-    d.valid = true;
-    return true;
 }
 
 int RelayUnitIndex(uint8_t vif)
@@ -3869,7 +4426,8 @@ void ShowRelayState()
     SetWindowTextW(u.rlInfo, t.c_str());
 }
 
-void OnRelayRead(Result r, const std::vector<mbus::Telegram>& ts, const std::wstring& addr, const std::wstring& portName)
+// chan: gewaehlter Eingang (0 ...), wenn ihn MBusConfBox vor dem Lesen umgeschaltet hat, sonst -1; why: Grund bei einem Fehler
+void OnRelayRead(Result r, const std::vector<mbus::Telegram>& ts, const std::wstring& addr, const std::wstring& portName, int chan, const std::wstring& why)
 {
     g_rlHave = false;
     g_rlWhy.clear();
@@ -3877,12 +4435,15 @@ void OnRelayRead(Result r, const std::vector<mbus::Telegram>& ts, const std::wst
     relay::State s;
     if (r != Result::Ok) {
         g_rlWhy = std::wstring(TR("Lesen fehlgeschlagen: ", "Reading failed: ")) + mbus::ResultText(r, g_de);
-        if (addr == L"254" && (r == Result::Invalid || r == Result::Collision))
+        if (!why.empty()) g_rlHint = why;
+        else if (addr == L"254" && (r == Result::Invalid || r == Result::Collision))
             g_rlHint = TR("An Adresse 254 antworten alle Geräte am Bus gleichzeitig. 254 nur verwenden, wenn der Impulsadapter allein am "
                           "Pegelwandler hängt – sonst seine Primär- oder Sekundäradresse eintragen (Seite „Bus durchsuchen“).",
                           "All devices on the bus answer at address 254 at once. Use 254 only when the pulse adapter is the only device on "
                           "the level converter – otherwise enter its primary or secondary address (page “Scan bus”).");
-    } else if (!relay::Parse(ts, s, g_rlWhy, g_de)) {
+    } else if (!relay::Parse(ts, s, g_rlWhy, g_de) || (chan >= 0 && s.port != chan)) {
+        if (g_rlWhy.empty())
+            g_rlWhy = Fmt(TR("Die Antwort kommt von Eingang %d, gewählt ist Eingang %d", "The reply comes from input %d, selected is input %d"), s.port + 1, chan + 1);
         LogUi(mbus::LogKind::Warn, g_rlWhy);
         SetStatus(0, g_rlWhy);
     } else {
@@ -3890,6 +4451,7 @@ void OnRelayRead(Result r, const std::vector<mbus::Telegram>& ts, const std::wst
         g_rlHave = true;
         g_rlAddr = addr;
         g_rlPort = portName;
+        g_rlWhen = NowText();
         SetWindowTextW(u.rlPrim, std::to_wstring(ts[0].address).c_str());
         SetWindowTextW(u.rlId, mbus::BcdId(s.id).c_str());
         SendMessageW(u.rlMed, CB_SETCURSEL, RelayMedIndex(s.medium), 0);
@@ -3913,12 +4475,6 @@ void OnRelayRead(Result r, const std::vector<mbus::Telegram>& ts, const std::wst
     UpdateRelayPreview();
 }
 
-std::wstring TopPortName()
-{
-    const int pi = ComboSel(u.port);
-    return pi >= 0 && pi < (int)g_ports.size() ? g_ports[pi].name : std::wstring();
-}
-
 void RelayRead()
 {
     if (g_thread) return;
@@ -3928,18 +4484,37 @@ void RelayRead()
     const bool select = chan >= 0 && !t.secondary && t.primary == mbus::ADDR_TEST;
     const std::wstring portName = TopPortName(), addr = Trim(GetText(u.addr));
     auto res = std::make_shared<std::vector<mbus::Telegram>>();
-    StartJob(TR("Impulsadapter lesen", "Read pulse adapter"), [t, chan, select, res](mbus::Master& m) {
+    auto why = std::make_shared<std::wstring>();
+    JobOpt o;
+    o.onDone = [res, addr, portName, why, want = select ? chan : -1](Result r) { OnRelayRead(r, *res, addr, portName, want, *why); };
+    StartJob(TR("Impulsadapter lesen", "Read pulse adapter"), [t, chan, select, res, why](mbus::Master& m) {
+        Result r = Result::Ok;
         if (select) {
-            // Adresse 254: der Kanal-Datensatz 01 7F bestimmt, welcher Eingang antwortet
-            m.Log(mbus::LogKind::Info, Fmt(m.De() ? L"Eingang %d wählen (01 7F)" : L"Selecting input %d (01 7F)", chan + 1));
-            Result r = m.SndUd(mbus::ADDR_TEST, mbus::CI_DATA_SEND, relay::CmdSelectPort(chan));
-            if (r != Result::Ok) return r;
+            // Adresse 254: der Kanal-Datensatz 01 7F bestimmt, welcher Eingang antwortet. Er wird geschrieben, also nur, wenn genau ein Geraet antwortet
+            r = m.AddressForWrite(t);
+            // Das FCB neu beginnen: Direkt nach einer Abfrage koennte das Geraet den Datensatz fuer deren Wiederholung halten
+            if (r == Result::Ok && (r = m.SndNke(mbus::ADDR_TEST)) == Result::NoReply) r = Result::Ok;
+            if (r == Result::Ok) {
+                m.Log(mbus::LogKind::Info, Fmt(m.De() ? L"Eingang %d wählen (01 7F)" : L"Selecting input %d (01 7F)", chan + 1));
+                r = m.SndUd(mbus::ADDR_TEST, mbus::CI_DATA_SEND, relay::CmdSelectPort(chan));
+            }
         }
-        Result r = m.ReadAll(t, !select, true, *res);
+        if (r == Result::Ok) r = m.ReadAll(t, !select, true, *res);
+        *why = m.Why();
         if (!res->empty()) PostMessageW(g_wnd, WM_APP_READ, 0, (LPARAM) new std::vector<mbus::Telegram>(*res));
         return r;
-    });
-    if (g_thread && g_job) g_job->onDone = [res, addr, portName](Result r) { OnRelayRead(r, *res, addr, portName); };
+    }, std::move(o));
+}
+
+// Kennung des zuletzt gelesenen Impulsadapters: Vor dem Schreiben muss genau er antworten
+mbus::SecondaryAddress RelayIdentity()
+{
+    mbus::SecondaryAddress s;
+    memcpy(s.id, g_rl.id, sizeof s.id);
+    s.man = g_rl.man;
+    s.version = g_rl.version;
+    s.medium = g_rl.medium;
+    return s;
 }
 
 // Schreiben nur an das Geraet, das zuletzt gelesen wurde
@@ -4000,13 +4575,17 @@ void RelayWrite()
             SetWindowTextW(u.rlNow, NowStamp().c_str());             // PC-Uhr: jetzt, nicht beim Lesen
             g_rlNowAuto = true;
         }
-        if (!ParseDateText(GetText(u.rlNow), w.now, true)) {
-            MsgBox(TR("Uhrzeit bitte als TT.MM.JJJJ hh:mm eingeben.", "Please enter the time as DD.MM.YYYY hh:mm."), MB_OK | MB_ICONWARNING);
+        if (!relay::ParseDateText(GetText(u.rlNow), w.now, true)) {
+            MsgBox(Fmt(TR("Uhrzeit bitte als TT.MM.JJJJ hh:mm eingeben, Jahr %d bis %d.", "Please enter the time as DD.MM.YYYY hh:mm, year %d to %d."), relay::MIN_YEAR,
+                       relay::MAX_YEAR),
+                   MB_OK | MB_ICONWARNING);
             SetFocus(u.rlNow);
             return;
         }
-        if (!ParseDateText(GetText(u.rlDue), w.nextDue, false)) {
-            MsgBox(TR("Nächsten Stichtag bitte als TT.MM.JJJJ eingeben.", "Please enter the next due date as DD.MM.YYYY."), MB_OK | MB_ICONWARNING);
+        if (!relay::ParseDateText(GetText(u.rlDue), w.nextDue, false)) {
+            MsgBox(Fmt(TR("Nächsten Stichtag bitte als TT.MM.JJJJ eingeben, Jahr %d bis %d.", "Please enter the next due date as DD.MM.YYYY, year %d to %d."), relay::MIN_YEAR,
+                       relay::MAX_YEAR),
+                   MB_OK | MB_ICONWARNING);
             SetFocus(u.rlDue);
             return;
         }
@@ -4019,7 +4598,12 @@ void RelayWrite()
     }
     std::wstring sum = Fmt(TR("Primäradresse %d · Kennnummer %s · Medium %02X (%s)\n", "Primary address %d · ID %s · medium %02X (%s)\n"), w.primary,
                            id.c_str(), w.medium, mbus::MediumName(w.medium, g_de).c_str());
-    sum += TR("Zählerstand ", "Counter reading ") + relay::CounterText(w.counter, w.vif, g_de) + L"\n";
+    sum += TR("Zählerstand ", "Counter reading ") + relay::CounterText(w.counter, w.vif, g_de);
+    if (w.counter == g_rl.counter && w.vif == g_rl.vif)
+        sum += Fmt(TR(", gelesen %s. Impulse, die der Adapter seitdem gezählt hat, gehen mit dem Schreiben verloren.\n",
+                      ", read %s. Pulses the adapter has counted since then are lost when writing.\n"), g_rlWhen.c_str());
+    else
+        sum += Fmt(TR(" (gelesen %s: %s)\n", " (read %s: %s)\n"), g_rlWhen.c_str(), relay::CounterText(g_rl.counter, g_rl.vif, g_de).c_str());
     sum += relay::PulseText(w.numerator, w.denominator, w.vif, g_de) + L"\n";
     if (w.writeTime)
         sum += Fmt(TR("Uhrzeit %s · nächster Stichtag %s\n", "Time %s · next due date %s\n"), relay::DateText(w.now, true).c_str(),
@@ -4034,6 +4618,7 @@ void RelayWrite()
     const bool parsed = mbus::ParseTarget(GetText(u.addr), t, perr, g_de);
     const bool primTarget = parsed && !t.secondary && t.primary <= 250, secTarget = parsed && t.secondary;
     const int newPrim = w.primary;
+    const mbus::SecondaryAddress expect = RelayIdentity();
     StartWrite(TR("Impulsadapter schreiben", "Write pulse adapter"),
                [data](mbus::Master& m, uint8_t a) { return m.SndUd(a, mbus::CI_DATA_SEND, data); },
                [primTarget, secTarget, newPrim, id] {
@@ -4041,7 +4626,7 @@ void RelayWrite()
                    if (secTarget) SetWindowTextW(u.addr, id.c_str());
                    RelayRead();
                },
-               false, true);
+               false, &expect);
 }
 
 // 0 einfrieren, 1 kurzes Telegramm, 2 langes Telegramm, 3 Monatswerte loeschen, 4 Schreibschutz
@@ -4056,6 +4641,7 @@ void RelayCmd(int which)
     if (which == 4 && MsgBox(ProtectWarning(), MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES) return;
     const wchar_t* titles[] = { TR("Werte einfrieren", "Freeze values"), TR("Kurzes Telegramm", "Short telegram"), TR("Langes Telegramm", "Long telegram"),
                                 TR("Monatswerte löschen", "Erase monthly values"), TR("Schreibschutz", "Write protection") };
+    const mbus::SecondaryAddress expect = RelayIdentity();
     StartWrite(titles[which], [which](mbus::Master& m, uint8_t a) {
         if (which == 0) return m.SndUd(a, 0x54, {});
         if (which == 4) return m.SndUd(a, mbus::CI_DATA_SEND, { 0x0F, 0x55 });
@@ -4063,7 +4649,7 @@ void RelayCmd(int which)
         Result r = m.SndUd(a, mbus::CI_DATA_SEND, relay::CmdSelectPort(0));
         if (r != Result::Ok) return r;
         return m.SndUd(a, mbus::CI_APP_RESET, { (uint8_t)(which == 1 ? 0x20 : which == 2 ? 0x30 : 0x80) });
-    }, [] { RelayRead(); }, false, true);
+    }, [] { RelayRead(); }, false, &expect);
 }
 
 // ----------------------------------------------------------------------- Funkzaehler (wM-Bus)
@@ -4365,6 +4951,11 @@ void StartRadio()
     }
     const std::wstring portName = g_radioPorts[pi].name;
     if (!port::IsSimulator(portName)) {
+        if (g_cyc.on && _wcsicmp(g_cyc.port.c_str(), portName.c_str()) == 0) {
+            MsgBox(Fmt(TR("Über %s läuft gerade das zyklische Auslesen der Zählerliste.", "Cyclic reading of the meter list is running via %s."), portName.c_str()),
+                   MB_OK | MB_ICONWARNING);
+            return;
+        }
         if (_wcsicmp(TopPortName().c_str(), portName.c_str()) == 0 &&
             MsgBox(Fmt(TR("%s ist oben als M-Bus-Anschluss gewählt. Steckt dort wirklich der Funkstick?\n\nAn einem M-Bus-Pegelwandler gingen die "
                           "Befehle für den Stick auf den Bus.",
@@ -5087,7 +5678,7 @@ void CreateControls()
     u.scHint = Label(PgScan, TXT("F im Muster = Platzhalter. Doppelklick auf einen Treffer übernimmt seine Adresse.",
                                  "F in the pattern = wildcard. Double-click a result to take over its address."));
     u.scList = List(PgScan, ID_SC_LIST, 0);
-    int w2[] = { 60, 100, 200, 60, 200, 260 };
+    int w2[] = { 55, 85, 170, 55, 180, 400 };
     for (int i = 0; i < 6; ++i) AddColumn(u.scList, i, w2[i]);
     u.scUse = Button(PgScan, ID_SC_USE, TXT("Als Adresse übernehmen", "Use as address"));
     u.scToList = Button(PgScan, ID_SC_TOLIST, TXT("In Zählerliste übernehmen", "Add to meter list"));
@@ -5127,10 +5718,12 @@ void CreateControls()
                          "Primary address (0–250) or ID (8 digits), optionally with manufacturer, version and medium"));
     AddTip(u.mtList, TXT("Doppelklick übernimmt Adresse und Baudrate nach oben und zeigt die gelesenen Datensätze. Entf entfernt.\n\n"
                          "„Erfolg“ und „Antwortzeit“ zählen alle Telegramme dieser Sitzung einzeln, auch Wiederholungen – "
-                         "im Dauerbetrieb zeigt das schlechte Verbindungen.",
+                         "im Dauerbetrieb zeigt das schlechte Verbindungen.\n\n"
+                         "„Achtung“ im Status: Unter dieser Adresse hat ein anderer Zähler geantwortet, als in der Liste steht.",
                          "Double-click takes over address and baud rate and shows the records read. Del removes.\n\n"
                          "“Success” and “Reply time” count every telegram of this session, retries included – "
-                         "in continuous mode this reveals bad connections."));
+                         "in continuous mode this reveals bad connections.\n\n"
+                         "“Caution” in the status: at this address another meter answered than the one in the list."));
     AddTip(u.mtUp, TXT("Nach oben schieben", "Move up"));
     AddTip(u.mtDown, TXT("Nach unten schieben", "Move down"));
     AddTip(u.mtCsv, TXT("Eine Zeile je Zähler: Zählerstand, Stichtagswert, Zeit und Status. Trennzeichen Semikolon, UTF-8.",
@@ -5140,21 +5733,28 @@ void CreateControls()
     u.mtCycEvery = Label(PgMeters, TXT("alle", "every"));
     u.mtCycMin = Combo(PgMeters, ID_MT_CYCMIN);
     u.mtCycSel = Check(PgMeters, ID_MT_CYCSEL, TXT("nur markierte Zähler", "selected meters only"));
-    u.mtCycInfo = Label(PgMeters, nullptr);
+    u.mtCycInfo = Label(PgMeters, nullptr, SS_CENTERIMAGE | SS_ENDELLIPSIS | SS_NOTIFY);      // SS_NOTIFY: sonst kein Kurzhinweis
+    AddTip(u.mtCycInfo, [] { return g_cyc.info; });                                            // der ganze Text, wenn die Zeile zu kurz ist
     u.mtHistLbl = Label(PgMeters, TXT("Verlaufsdatei", "History file"));
     u.mtHist = Edit(PgMeters, ID_MT_HIST);
     u.mtHistBrowse = Button(PgMeters, ID_MT_HISTBROWSE, TXT("Wählen …", "Choose …"));
     u.mtHistOpen = Button(PgMeters, ID_MT_HISTOPEN, TXT("Öffnen", "Open"));
     AddTip(u.mtCycStart, TXT("Liest die Zähler in festen Abständen (zur vollen Viertelstunde, Stunde …) und hängt die Werte an die Verlaufsdatei an – "
                              "z. B. um Verbrauch oder Vorlauftemperatur über Tage zu beobachten. Solange das läuft, geht der PC nicht in den Energiesparmodus. "
-                             "Batteriezähler verbrauchen bei jeder Ablesung etwas Batterie: lieber 15 Minuten oder mehr.",
+                             "Batteriezähler verbrauchen bei jeder Ablesung etwas Batterie: lieber 15 Minuten oder mehr.\n\n"
+                             "Der Dauerbetrieb bleibt an dem Anschluss, der beim Start oben gewählt ist. Fehlt er, steht die ausgefallene Ablesung mit "
+                             "Zeit und Grund im Verlauf. Ist ein COM-Anschluss wieder da, holt MBusConfBox sie einmal nach; bei einem Gateway geht es mit "
+                             "dem nächsten Termin weiter.",
                              "Reads the meters at fixed intervals (on the quarter hour, hour …) and appends the values to the history file – "
                              "e.g. to watch consumption or flow temperature over days. While it runs, the PC does not go to sleep. "
-                             "Battery meters use some battery for every reading: better 15 minutes or more."));
+                             "Battery meters use some battery for every reading: better 15 minutes or more.\n\n"
+                             "Continuous reading stays on the port selected above at the start. If the port is missing, the missed reading is entered in "
+                             "the history with time and reason. Once a COM port is back, MBusConfBox makes up for the reading once; with a gateway it "
+                             "continues at the next scheduled time."));
     AddTip(u.mtHist, TXT("CSV-Datei (Semikolon, UTF-8). Neue Zeilen kommen ans Ende; ist die Datei gerade in Excel geöffnet, trägt MBusConfBox sie später nach. "
-                         "Das Format folgt „Alle Datensätze“.",
+                         "Das Format folgt „Alle Datensätze“. Beispielwerte des Simulators kommen in eine eigene Datei mit „-Simulator“ im Namen.",
                          "CSV file (semicolon, UTF-8). New rows are appended; if the file is open in Excel, MBusConfBox adds them later. "
-                         "The format follows “All records”."));
+                         "The format follows “All records”. Sample values from the simulator go to a separate file with “-Simulator” in its name."));
 
     // Adresse und Kennung
     u.idHead1 = Label(PgIdent, TXT("Primäradresse ändern", "Change primary address"));
@@ -5474,9 +6074,11 @@ void CreateControls()
     u.status = CreateWindowExW(0, STATUSCLASSNAMEW, nullptr, WS_CHILD | WS_VISIBLE | SBARS_SIZEGRIP, 0, 0, 0, 0, g_wnd, (HMENU)(INT_PTR)ID_STATUS, g_inst, nullptr);
 
     AddTip(u.addr, TXT("0–250: Primäradresse\n254: Testadresse – antwortet jeder Zähler, nur mit einem Gerät am Bus verwenden\n"
-                       "255: Rundruf ohne Antwort (nur für Befehle)\n8 Ziffern: Sekundäradresse (Kennnummer), optional mit Hersteller, Version, Medium",
+                       "255: Rundruf ohne Antwort (nur für Befehle)\n8 Ziffern: Sekundäradresse (Kennnummer), optional mit Hersteller, Version, Medium\n"
+                       "F in der Kennnummer = Platzhalter, nur zum Lesen",
                        "0–250: primary address\n254: test address – every meter answers, use with one device on the bus only\n"
-                       "255: broadcast without reply (commands only)\n8 digits: secondary address (ID), optionally with manufacturer, version, medium"));
+                       "255: broadcast without reply (commands only)\n8 digits: secondary address (ID), optionally with manufacturer, version, medium\n"
+                       "F in the ID = wildcard, for reading only"));
     AddTip(u.opto, TXT("Optischer Auslesekopf nach ZVEI: vor dem ersten Telegramm 3,5 s lang 0x55 mit 2400 Baud 8N1 senden.",
                        "ZVEI optical probe: send 0x55 at 2400 baud 8N1 for 3.5 s before the first telegram."));
     AddTip(u.mdk, TXT("Für induktive Köpfe (z. B. Sensus MDK): RTS bleibt aus, DTR an.", "For inductive heads (e.g. Sensus MDK): RTS stays off, DTR on."));
@@ -5631,26 +6233,32 @@ void CollectSettings()
 
 void UpdatePortStatus()
 {
-    int pi = ComboSel(u.port);
+    const std::wstring name = TopPortName();
     int bi = ComboSel(u.baud);
-    if (pi < 0 || pi >= (int)g_ports.size()) return;
     const int baud = kBauds[bi < 0 ? 3 : bi];
     port::NetAddress na;
     std::wstring s;
-    if (port::ParseNetworkName(g_ports[pi].name, na)) {
+    if (name.empty()) {
+        s = TR("Kein Anschluss gewählt", "No port selected");
+    } else if (PortMissing(name)) {
+        s = name + TR(" · nicht angeschlossen", " · not connected");
+    } else if (port::ParseNetworkName(name, na)) {
         // Gateway: Verbindung nur waehrend eines Auftrags
         s = (na.host.find(L':') != std::wstring::npos ? L"[" + na.host + L"]" : na.host) + L":" + std::to_wstring(na.port);
         s += na.rfc2217 ? Fmt(L" · RFC 2217, %d Baud 8E1", baud) : Fmt(TR(" · transparent, %d Baud im Gateway", " · transparent, %d baud in the gateway"), baud);
     } else {
-        s = port::IsSimulator(g_ports[pi].name) ? std::wstring(TR("Simulator", "Simulator")) : g_ports[pi].name;
+        s = port::IsSimulator(name) ? std::wstring(L"Simulator") : name;
         s += Fmt(L" · %d Baud 8E1", baud);
-    }
-    if (!port::IsSimulator(g_ports[pi].name) && !port::IsNetwork(g_ports[pi].name)) {
-        bool open = g_dev && g_dev->IsOpen() && _wcsicmp(g_devName.c_str(), g_ports[pi].name.c_str()) == 0;
-        s += open ? TR(" · geöffnet", " · open") : TR(" · geschlossen", " · closed");
+        if (!port::IsSimulator(name)) {
+            const bool open = g_dev && g_dev->IsOpen() && _wcsicmp(g_devName.c_str(), name.c_str()) == 0;
+            s += open ? TR(" · geöffnet", " · open") : TR(" · geschlossen", " · closed");
+        }
     }
     if (Checked(u.opto)) s += TR(" · Optokopf", " · optical head");
-    if (g_cyc.on) s += TR(" · Dauerbetrieb", " · continuous");
+    if (g_cyc.on) {
+        s += TR(" · Dauerbetrieb", " · continuous");
+        if (_wcsicmp(g_cyc.port.c_str(), name.c_str()) != 0) s += TR(" über ", " via ") + g_cyc.port;
+    }
     SetStatus(1, s);
 }
 
@@ -5724,8 +6332,11 @@ void OnCommand(int id, int code, HWND ctl)
     case ID_BAUD:
         if (code == CBN_SELCHANGE) {
             if (id == ID_PORT) {
-                if (int pi = ComboSel(u.port); pi >= 0 && pi < (int)g_ports.size()) g_set.port = g_ports[pi].name;
+                g_set.port = TopPortName();
+                g_released.clear();
                 OpenPortEarly();
+                if (g_cyc.on && _wcsicmp(g_cyc.port.c_str(), g_set.port.c_str()) != 0)
+                    SetStatus(0, Fmt(TR("Der Dauerbetrieb liest weiter über %s", "Continuous reading goes on via %s"), g_cyc.port.c_str()));
             }
             UpdatePortStatus();
             UpdateDiagSim();
@@ -6046,6 +6657,22 @@ LRESULT OnNotify(NMHDR* nh)
     return 0;
 }
 
+// Fensterlage und Einstellungen in die INI (beim Beenden und wenn Windows beendet wird)
+void SaveAllSettings()
+{
+    WINDOWPLACEMENT wpl{ sizeof wpl };
+    if (GetWindowPlacement(g_wnd, &wpl)) {
+        const RECT r = wpl.rcNormalPosition;
+        g_set.x = r.left;
+        g_set.y = r.top;
+        g_set.w = r.right - r.left;
+        g_set.h = r.bottom - r.top;
+        g_set.maximized = wpl.showCmd == SW_SHOWMAXIMIZED;
+    }
+    CollectSettings();
+    SaveSettings();
+}
+
 LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
 {
     LRESULT tr = 0;
@@ -6187,7 +6814,9 @@ LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
         std::unique_ptr<Job> j = std::move(g_job);
         SetRunning(false);
         UpdatePortStatus();
+        if (j && j->result == Result::PortError) FailPendingMeters(j->openError);
         ClearMeterPending();
+        if (std::exchange(g_devicesChanged, false)) SetTimer(h, TIMER_DEVCHANGE, 100, nullptr);
         auto onDone = [&j] {
             if (j && j->onDone) std::exchange(j->onDone, nullptr)(j->result);
         };
@@ -6207,17 +6836,34 @@ LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
         if (j->result == Result::Ok && j->diag) res = TR("fertig", "finished");
         if (j->result == Result::NoReply && j->title == TR("Baudrate suchen", "Search baud rate"))
             res = TR("keine Antwort mit 300 bis 38400 Baud", "no reply at 300 to 38400 baud");
-        SetStatus(0, j->title + L": " + res);
-        LogUi(j->result == Result::Ok ? mbus::LogKind::Info : mbus::LogKind::Warn, j->title + L": " + res);
+        if (j->blind) res = TR("gesendet, nicht bestätigt", "sent, not confirmed");         // Rundruf oder ohne Antwort gesendet
+        const std::wstring why = j->result == Result::Ok ? std::wstring() : !j->openError.empty() ? FirstLine(j->openError) : j->why;
+        SetStatus(0, j->title + L": " + res + (why.empty() ? L"" : L" – " + why));
+        LogUi(j->result == Result::Ok && !j->blind ? mbus::LogKind::Info : mbus::LogKind::Warn, j->title + L": " + res);     // der Grund steht schon im Protokoll
+        if (!j->openError.empty()) LogUi(mbus::LogKind::Error, j->openError);
+        // Erst alles nachfuehren, dann melden: Solange eine Meldung offen ist, kann der Dauerbetrieb schon die naechste Ablesung beginnen
+        if (j->result != Result::Ok) onDone();
         if (!j->openError.empty()) {
-            LogUi(mbus::LogKind::Error, j->openError);
             if (j->quiet) return 0;
-            MsgBox(Fmt(TR("Der Anschluss %s lässt sich nicht öffnen:\n\n%s\n\nIst er von einem anderen Programm belegt?",
-                          "The port %s cannot be opened:\n\n%s\n\nIs it in use by another program?"),
-                       j->port.c_str(), j->openError.c_str()),
-                   MB_OK | MB_ICONERROR);
+            g_com = port::Enumerate();
+            std::wstring s = Fmt(TR("Der Anschluss %s lässt sich nicht öffnen:\n\n%s", "The port %s cannot be opened:\n\n%s"), j->port.c_str(), j->openError.c_str());
+            if (PortMissing(j->port))
+                s += TR("\n\nWindows meldet ihn nicht mehr. Bitte den Adapter anstecken oder oben einen anderen Anschluss wählen.",
+                        "\n\nWindows no longer reports it. Please plug in the adapter or choose another port above.");
+            else if (!port::IsNetwork(j->port))
+                s += TR("\n\nIst er von einem anderen Programm belegt?", "\n\nIs it in use by another program?");
+            MsgBox(s, MB_OK | MB_ICONERROR);
             return 0;
         }
+        // Ob nur ein Zaehler gemeint ist, liess sich nicht feststellen. Wer die Anlage kennt, weiss es: nachfragen und mit der Zusage wiederholen
+        if (j->doubt && j->again) {
+            if (MsgBox(j->title + L": " + res + L"\n\n" + why + TR("\n\nTrotzdem senden?", "\n\nSend anyway?"), MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) == IDYES)
+                j->again(j->doubt);
+            return 0;
+        }
+        // Warum ein Zaehler nicht geaendert wurde, soll niemand im Protokoll suchen muessen (die Fehlersuche zeigt es in ihrer Liste)
+        if (!why.empty() && (j->write || j->result == Result::Refused) && !j->quiet && !j->diag)
+            MsgBox(j->title + L": " + res + L"\n\n" + why, MB_OK | MB_ICONWARNING);
         if (j->result == Result::Ok) {
             if (j->onOk) j->onOk();
             if (j->readAfter && g_set.autoRead) StartRead();
@@ -6225,11 +6871,22 @@ LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
         return 0;
     }
     case WM_ENDSESSION:
-        // Windows wird beendet: WM_DESTROY kommt nicht mehr, wartende Zeilen sichern
-        if (wp && g_cyc.on) StopCycle(false);
-        else if (wp && !g_cyc.pending.empty()) FinishHistoryPending(false);
+        // Windows wird beendet: WM_DESTROY kommt nicht mehr, und auf das Ende der laufenden Ablesung wartet niemand. Wartende Zeilen
+        // und die schon gelesenen Zaehler jetzt sichern.
+        if (wp) {
+            QueueHistoryRows();
+            StopCycle(false);
+            FinishHistoryPending(false);
+            if (g_metersDirty) SaveMeters();
+            SaveAllSettings();
+        }
         return 0;
     case WM_CLOSE:
+        if (g_metersDirty && !SaveMeters() &&
+            MsgBox(Fmt(TR("Die Zählerliste ließ sich nicht speichern:\n%s\n\nTrotzdem beenden? Die letzten Änderungen der Liste sind dann verloren.",
+                          "The meter list could not be saved:\n%s\n\nClose anyway? The latest changes to the list are then lost."), MetersPath().c_str()),
+                   MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES)
+            return 0;
         if (g_cyc.on) {
             if (MsgBox(Fmt(TR("Das zyklische Auslesen läuft (%d Ablesungen bisher). Beenden und MBusConfBox schließen?",
                               "Cyclic reading is running (%d readings so far). Stop it and close MBusConfBox?"),
@@ -6246,17 +6903,7 @@ LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
         DestroyWindow(h);
         return 0;
     case WM_DESTROY: {
-        WINDOWPLACEMENT wpl{ sizeof wpl };
-        if (GetWindowPlacement(h, &wpl)) {
-            RECT r = wpl.rcNormalPosition;
-            g_set.x = r.left;
-            g_set.y = r.top;
-            g_set.w = r.right - r.left;
-            g_set.h = r.bottom - r.top;
-            g_set.maximized = wpl.showCmd == SW_SHOWMAXIMIZED;
-        }
-        CollectSettings();
-        SaveSettings();
+        SaveAllSettings();
         if (!g_cyc.pending.empty()) FinishHistoryPending(false);
         if (g_dev) g_dev->Close();
         if (g_radio) {

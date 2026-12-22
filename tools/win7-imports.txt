@@ -99,6 +99,7 @@ KERNEL32.DLL!GetStdHandle
 KERNEL32.DLL!GetStringTypeW
 KERNEL32.DLL!GetSystemDirectoryW
 KERNEL32.DLL!GetSystemTimeAsFileTime
+KERNEL32.DLL!GetTempPathW
 KERNEL32.DLL!GetTickCount
 KERNEL32.DLL!GetTickCount64
 KERNEL32.DLL!GetTimeZoneInformation
@@ -124,6 +125,7 @@ KERNEL32.DLL!LoadLibraryExW
 KERNEL32.DLL!LoadLibraryW
 KERNEL32.DLL!LocalFree
 KERNEL32.DLL!MoveFileExW
+KERNEL32.DLL!MoveFileW
 KERNEL32.DLL!MulDiv
 KERNEL32.DLL!MultiByteToWideChar
 KERNEL32.DLL!PurgeComm
@@ -139,6 +141,7 @@ KERNEL32.DLL!RtlUnwindEx
 KERNEL32.DLL!RtlVirtualUnwind
 KERNEL32.DLL!SetCommState
 KERNEL32.DLL!SetCommTimeouts
+KERNEL32.DLL!SetEndOfFile
 KERNEL32.DLL!SetEnvironmentVariableW
 KERNEL32.DLL!SetErrorMode
 KERNEL32.DLL!SetFilePointerEx

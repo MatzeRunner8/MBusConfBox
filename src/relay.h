@@ -50,7 +50,8 @@ struct State {
     bool WriteProtected() const { return (status & 0x80) != 0; }
     bool EepromError() const { return (status & 0x08) != 0; }
 };
-// Antwort eines PadPuls auswerten; why = Grund, wenn es keiner ist
+// Antwort eines PadPuls auswerten; false + why, wenn es keiner ist oder die Antwort unvollstaendig ist. Nur nach einer
+// vollstaendigen Antwort darf geschrieben werden: Einstell-Telegramme setzen immer alle Werte neu.
 bool Parse(const std::vector<mbus::Telegram>& ts, State& s, std::wstring& why, bool de);
 
 struct Settings {
@@ -68,6 +69,10 @@ struct Settings {
     bool writeTime = false;                              // Uhrzeit und naechsten Stichtag mitschreiben
     Date now, nextDue;
 };
+// Die Datentypen F und G speichern nur zwei Jahresstellen; das Geraet rechnet sie zu 2000 bis 2099
+constexpr int MIN_YEAR = 2000, MAX_YEAR = 2099;
+// "TT.MM.JJJJ" bzw. mit Uhrzeit "TT.MM.JJJJ hh:mm"; false bei ungueltigem Datum oder Jahr ausserhalb 2000 bis 2099
+bool ParseDateText(const std::wstring& s, Date& d, bool withTime);
 // Nutzdaten fuer SND_UD mit CI 51 nach Handbuch; false + err bei unzulaessigen Werten
 bool BuildWrite(const Settings& s, Bytes& data, std::wstring& err, bool de);
 

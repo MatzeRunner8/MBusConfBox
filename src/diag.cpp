@@ -31,8 +31,8 @@ std::wstring Fmt(const wchar_t* f, ...)
 
 bool Stop(Result r) { return r == Result::Cancelled || r == Result::PortError; }
 
-// Ist der Zaehler unter t erreichbar? (primaer: SND_NKE, sekundaer: Auswahl)
-Result Ping(Master& m, const Target& t, int retries = -1)
+// Kommt eine Bestaetigung (E5)? (primaer: SND_NKE, sekundaer: Auswahl)
+Result Ping(Master& m, const Target& t, int retries)
 {
     return t.secondary ? m.Select(t.sec, retries) : m.SndNke(t.primary, retries);
 }
@@ -95,6 +95,37 @@ std::wstring NarrowGarbled(bool de)
              "does not cope with the high baud rate.\n"
              "3. Otherwise repeat the test with the level converter directly at the meter: if it runs without errors there, the cause is the line or "
              "terminals in between.");
+}
+
+// Fehlerfreie Telegramme, die nicht zur Anfrage passen: was feststeht und wie es weitergeht
+std::wstring UnexpectedText(const Target& t, const std::wstring& why, bool de)
+{
+    std::wstring s = Fmt(T("Als erste kam diese: %s.\n\n"
+                           "Daraus folgt: Diese Telegramme gehören nicht zu den Abfragen. MBusConfBox verwirft sie, damit keine Werte eines anderen "
+                           "Zählers unter dieser Adresse erscheinen.\n\n"
+                           "Eingrenzen:\n"
+                           "1. „Leitung prüfen“ laufen lassen. Kommen dabei vollständige Telegramme ohne Anfrage, fragt ein anderer Master den Bus ab – ihn für "
+                           "die Fehlersuche abklemmen und den Test wiederholen.\n",
+                           "The first one was: %s.\n\n"
+                           "This means: these telegrams do not belong to the requests. MBusConfBox discards them so that no values of another meter appear "
+                           "under this address.\n\n"
+                           "Narrowing down:\n"
+                           "1. Run “Check line”. If complete telegrams arrive without a request, another master is polling the bus – disconnect it for "
+                           "troubleshooting and repeat the test.\n"),
+                         why.c_str());
+    s += t.secondary ? T("2. Ist die Leitung ruhig, den Bus nach Sekundäradressen durchsuchen: Die Liste zeigt, welche Kennungen die Zähler tatsächlich melden. "
+                         "Den Zähler danach mit dieser Kennung ansprechen.\n",
+                         "2. If the line is quiet, scan the bus for secondary addresses: the list shows which identifications the meters really report. Then "
+                         "address the meter by this identification.\n")
+                     : T("2. Ist die Leitung ruhig, den Bus nach Sekundäradressen durchsuchen: Die Liste zeigt zu jedem Zähler Kennung und Primäradresse. Den "
+                         "gesuchten Zähler danach über seine Sekundäradresse ansprechen.\n",
+                         "2. If the line is quiet, scan the bus for secondary addresses: the list shows the identification and primary address of every meter. Then "
+                         "address the meter you are looking for by its secondary address.\n");
+    s += T("3. Kommen die unpassenden Antworten nur zeitweise, oben die „Zusatzwartezeit“ erhöhen und wiederholen: Verschwinden sie, waren es verspätete Antworten "
+           "auf frühere Abfragen.",
+           "3. If the replies that do not fit arrive only at times, increase “Extra wait” above and repeat: if they disappear, they were late replies to "
+           "earlier requests.");
+    return s;
 }
 
 // Naechste Schritte bei Pegel 0: Der Versuch ohne Bus trennt Bus und Pegelwandler.
@@ -188,23 +219,85 @@ mbus::SecondaryAddress SecFromHeader(const mbus::Telegram& tg)
     return s;
 }
 
-// Zaehler zurueck auf orig stellen; findet ihn notfalls mit der Baudrate-Suche. Ein Abbruch wird dabei ueberhoert,
-// damit der Zaehler nicht auf einer fremden Baudrate stehen bleibt.
-Result Restore(Master& m, const Target& t, int orig)
+// Zaehler zurueck auf orig stellen, nachdem er auf tried umgestellt werden sollte. Umgestellt wird nur, wo er selbst antwortet: Mit einer
+// anderen Baudrate kann unter derselben Adresse ein anderer hoeren. Ein Abbruch wird dabei ueberhoert, damit der Zaehler nicht auf einer
+// fremden Baudrate stehen bleibt. Ok nur, wenn er mit orig antwortet.
+// reopen: Die Schnittstelle hat eben einen Fehler gemeldet – den Anschluss zuerst neu einrichten
+Result Restore(Master& m, const Target& x, int orig, int tried, bool reopen)
 {
     struct Guard {
         Master& m;
         ~Guard() { m.SetIgnoreCancel(false); }
     } g{ m };
     m.SetIgnoreCancel(true);
-    if (m.Baud() != orig && m.ChangeBaud(t, orig) == Result::Ok) return Result::Ok;
+    if (reopen) {
+        const bool de = m.De();
+        m.Log(LogKind::Info, Fmt(T("Schnittstellenfehler während des Vergleichs – richte den Anschluss neu ein und stelle den Zähler auf %d Baud zurück",
+                                   "Port error during the comparison – setting up the port again and switching the meter back to %d baud"), orig));
+        std::wstring err;
+        if (!m.Open(err)) {
+            m.Log(LogKind::Error, err);
+            return Result::PortError;
+        }
+    }
+    if (m.Baud() != orig && m.SwitchBaud(x, orig) == Result::Ok) return Result::Ok;
+    // Vor dem Umstellen antwortete mit tried kein anderer unter dieser Adresse (BaudFree): Meldet sich dort jemand, ist er es
+    Result r = Result::NoReply;
+    for (int round = 0; round < 2; ++round)
+        for (int b : { orig, tried }) {
+            if (!m.SetBaud(b)) return Result::PortError;
+            r = m.Answers(x);
+            if (r == Result::PortError) return r;
+            if (r == Result::Ok && (b == orig || m.SwitchBaud(x, orig) == Result::Ok)) return Result::Ok;
+        }
+    // Mit allen anderen Baudraten nur, wenn ihn die Kennung ausweist
+    for (int b : mbus::kBaudSearchOrder) {
+        if (b == orig || b == tried) continue;
+        if (!m.SetBaud(b)) {
+            if (!m.PortAlive()) return Result::PortError;
+            continue;
+        }
+        Frame f;
+        mbus::SecondaryAddress have;
+        r = x.secondary ? m.Select(x.sec, 1) : Result::Ok;
+        if (r == Result::Ok) r = m.ReqUd2Single(m.Addr(x), f, 1);
+        if (r == Result::PortError) return r;
+        if (r == Result::Ok && !m.Trouble() && mbus::AddressFromResponse(f, have) && AddressText(have) == AddressText(x.sec) &&
+            m.SwitchBaud(x, orig) == Result::Ok)
+            return Result::Ok;
+    }
     if (!m.SetBaud(orig)) return Result::PortError;
-    Result r = Ping(m, t);
-    if (r != Result::NoReply) return r == Result::PortError ? r : Result::Ok;
-    int found = 0;
-    r = mbus::FindBaud(m, t, found, nullptr, orig);
-    if (r != Result::Ok) return r;
-    return m.ChangeBaud(t, orig);
+    return Result::NoReply;
+}
+
+// Zurueckstellen nicht bestaetigt: welche Baudraten in Frage kommen und wie man den Zaehler wiederfindet
+Finding NotRestored(const Target& t, int orig, int tried, Result back, bool de)
+{
+    Finding f;
+    f.level = Level::Error;
+    f.check = Fmt(T("Zurückstellen auf %d Baud", "Switching back to %d baud"), orig);
+    f.result = Fmt(T("nicht bestätigt – der Zähler steht auf %d oder %d Baud", "not confirmed – the meter is at %d or %d baud"), orig, tried);
+    f.detail = Fmt(T("Gemessen: Der Vergleich hat den Zähler an Adresse %s zuletzt auf %d Baud umgestellt. Danach sollte er wieder auf %d Baud stehen; eine "
+                     "fehlerfreie Antwort mit %d Baud kam aber nicht (%s).\n\n"
+                     "Daraus folgt: Mit welcher Baudrate er jetzt antwortet, ist nicht bestätigt. In Frage kommen %d und %d Baud.\n\n"
+                     "Nächste Schritte:\n"
+                     "1. %s\n"
+                     "2. Unter „Bus durchsuchen“ die „Baudrate des Zählers an der Adresse oben suchen“.\n"
+                     "3. Antwortet er mit einer anderen als %d Baud, ihn unter „Adresse und Kennung“ zurückstellen. Bis dahin findet ihn eine Zentrale, die mit "
+                     "%d Baud fragt, nicht.",
+                     "Measured: the comparison last switched the meter at address %s to %d baud. Afterwards it should be back at %d baud, but no clean reply "
+                     "at %d baud arrived (%s).\n\n"
+                     "This means: the baud rate it answers at now is not confirmed. %d and %d baud are possible.\n\n"
+                     "Next steps:\n"
+                     "1. %s\n"
+                     "2. On “Scan bus”, “Search the baud rate of the meter at the address above”.\n"
+                     "3. If it answers at a baud rate other than %d, switch it back on “Address and ID”. Until then a central unit that asks at %d baud does "
+                     "not find it."),
+                   t.Text().c_str(), tried, orig, orig, mbus::ResultText(back, de), orig, tried,
+                   back == Result::PortError ? T("Den Anschluss prüfen (Stecker, Gateway) und oben neu wählen.", "Check the port (plug, gateway) and select it above again.")
+                                             : T("Prüfen, ob der Zähler noch angeschlossen ist.", "Check whether the meter is still connected."),
+                   orig, orig);
+    return f;
 }
 
 Finding CompareFinding(const Target& t, std::vector<Quality> qs, int orig, bool de)
@@ -214,12 +307,15 @@ Finding CompareFinding(const Target& t, std::vector<Quality> qs, int orig, bool 
     f.check = Fmt(T("Vergleich der Baudraten für Adresse %s", "Baud rate comparison for address %s"), t.Text().c_str());
     int origPct = 0, bestPct = -1, best = 0;
     std::wstring line;
+    std::vector<int> others, left;                          // mit der eingestellten verglichen, ausgelassen
     for (const Quality& q : qs) {
         if (!line.empty()) line += L" · ";
         if (q.unsupported) {
-            line += Fmt(T("%d Baud: Umstellen klappte nicht", "%d baud: could not switch"), q.baud);
+            line += Fmt(T("%d Baud: nicht verglichen", "%d baud: not compared"), q.baud);
+            left.push_back(q.baud);
             continue;
         }
+        if (q.baud != orig) others.push_back(q.baud);
         const int pct = q.tries ? q.ok * 100 / q.tries : 0;
         line += Fmt(T("%d Baud: %d %%", "%d baud: %d %%"), q.baud, pct);
         if (q.baud == orig) origPct = pct;
@@ -230,11 +326,23 @@ Finding CompareFinding(const Target& t, std::vector<Quality> qs, int orig, bool 
         }
     }
     f.result = line;
-    if (origPct >= 98 || best == orig || bestPct < 0) {
-        f.level = origPct >= 98 ? Level::Ok : Level::Warn;
-        f.detail = origPct >= 98 ? Fmt(T("Mit %d Baud läuft die Verbindung stabil – keine Umstellung nötig.", "At %d baud the connection is stable – no change needed."), orig)
-                                 : std::wstring(T("Mit keiner anderen Baudrate wird es besser – an der Baudrate liegt es nicht.\n\n",
-                                                  "No other baud rate is better – the baud rate is not the cause.\n\n")) + NarrowFlaky(de);
+    const std::wstring open = left.empty() ? std::wstring()
+        : Fmt(T(" Nicht verglichen: %s – ob es damit besser wird, ist offen (Grund in der Zeile dazu).", " Not compared: %s – whether that is better is open (reason in its row)."),
+              BaudList(left, de).c_str());
+    if (origPct >= 98) {
+        f.level = Level::Ok;
+        f.detail = Fmt(T("Mit %d Baud läuft die Verbindung stabil – keine Umstellung nötig.", "At %d baud the connection is stable – no change needed."), orig);
+    } else if (others.empty()) {
+        f.level = Level::Warn;
+        f.detail = T("Keine andere Baudrate ließ sich vergleichen. Ob die Baudrate die Ursache ist, zeigt dieser Test hier nicht; die Gründe stehen in den Zeilen darüber.\n\n",
+                     "No other baud rate could be compared. This test does not show here whether the baud rate is the cause; the reasons are in the rows above.\n\n") +
+                   NarrowFlaky(de);
+    } else if (best == orig) {
+        f.level = Level::Warn;
+        f.detail = (left.empty() ? std::wstring(T("Mit keiner anderen Baudrate wird es besser – an der Baudrate liegt es nicht.",
+                                                  "No other baud rate is better – the baud rate is not the cause."))
+                                 : Fmt(T("Mit %s wird es nicht besser.", "It is not better at %s."), BaudList(others, de).c_str()) + open) +
+                   L"\n\n" + NarrowFlaky(de);
     } else if (bestPct >= origPct + 10) {
         f.level = Level::Warn;
         f.detail = Fmt(T("Mit %d Baud antwortet der Zähler deutlich zuverlässiger (%d %% statt %d %%). Hohe Baudraten leiden zuerst unter langen Leitungen und hoher "
@@ -248,8 +356,10 @@ Finding CompareFinding(const Target& t, std::vector<Quality> qs, int orig, bool 
         f.baud = best;
     } else {
         f.level = Level::Warn;
-        f.detail = std::wstring(T("Die Baudraten unterscheiden sich kaum – an der Baudrate liegt es nicht.\n\n",
-                                  "The baud rates hardly differ – the baud rate is not the cause.\n\n")) + NarrowFlaky(de);
+        f.detail = (left.empty() ? std::wstring(T("Die Baudraten unterscheiden sich kaum – an der Baudrate liegt es nicht.",
+                                                  "The baud rates hardly differ – the baud rate is not the cause."))
+                                 : T("Die verglichenen Baudraten unterscheiden sich kaum.", "The compared baud rates hardly differ.") + open) +
+                   L"\n\n" + NarrowFlaky(de);
     }
     return f;
 }
@@ -275,17 +385,9 @@ std::wstring FixText(const Finding& f, bool de)
     case Fix::UseBaud: return Fmt(T("Oben %d Baud einstellen", "Set %d baud above"), f.baud);
     case Fix::ScanPrimary: return Fmt(T("Mit %d Baud nach Primäradressen suchen", "Scan primary addresses at %d baud"), f.baud);
     case Fix::ScanSecondary: return Fmt(T("Mit %d Baud nach Sekundäradressen suchen", "Scan secondary addresses at %d baud"), f.baud);
+    case Fix::CompareAnyway: return T("Trotzdem vergleichen …", "Compare anyway …");
     default: return {};
     }
-}
-
-std::wstring AddressText(const mbus::SecondaryAddress& s)
-{
-    std::wstring a = mbus::BcdId(s.id);
-    a += s.man != 0xFFFF ? L" " + mbus::ManufacturerString(s.man) : L" *";
-    a += s.version != 0xFF ? Fmt(L" %02X", s.version) : L" *";
-    a += s.medium != 0xFF ? Fmt(L" %02X", s.medium) : L" *";
-    return a;
 }
 
 // ================================================================== Leitungstest
@@ -593,6 +695,7 @@ Result QualityTest(Master& m, const Target& t, int count, Quality& q, const Prog
             Fault fl = e.fault != Fault::None ? e.fault : r == Result::NoReply ? Fault::NoReply : Fault::Garbled;
             ++q.fault[(int)fl];
             if (e.second) ++q.second;
+            if (fl == Fault::Unexpected && q.why.empty()) q.why = m.Why();
         }
         if (!m.Simulated()) Sleep(30);
     }
@@ -631,6 +734,7 @@ Finding QualityFinding(const Target& t, const Quality& q, bool de)
     const int line = q.fault[(int)Fault::Uart] + q.fault[(int)Fault::Checksum] + q.fault[(int)Fault::Garbled] + q.fault[(int)Fault::Incomplete];
     const int extra = q.fault[(int)Fault::Extra];
     const int low = q.fault[(int)Fault::Low];
+    const int odd = q.fault[(int)Fault::Unexpected];
     if (q.ok == q.tries) {
         f.level = slow ? Level::Warn : Level::Ok;
         if (!slow) d += T("Die Verbindung ist stabil.", "The connection is stable.");
@@ -665,6 +769,14 @@ Finding QualityFinding(const Target& t, const Quality& q, bool de)
                        "Remedy: scan the bus for secondary addresses and give each meter its own primary address.");
             f.fix = Fix::ScanSecondary;
             f.baud = q.baud;
+        } else if (odd && odd >= noRep && odd >= line && odd >= extra) {
+            d += odd == 1 ? std::wstring(T("Gemessen: Auf eine Abfrage kam ein fehlerfreies Telegramm, das nicht zur Anfrage passt. ",
+                                           "Measured: one request was followed by a valid telegram that does not match it. "))
+                          : Fmt(T("Gemessen: Auf %d Abfragen kam ein fehlerfreies Telegramm, das nicht zur Anfrage passt. ",
+                                  "Measured: %d requests were followed by a valid telegram that does not match them. "), odd);
+            d += UnexpectedText(t, q.why, de);
+            f.fix = Fix::ScanSecondary;
+            f.baud = q.baud;
         } else if (extra && extra >= noRep && extra >= line) {
             d += T("Nach der Antwort kamen weitere Zeichen, aber kein zweites vollständiges Telegramm. Das passt zu einem zweiten Gerät unter derselben "
                    "Adresse oder zu einer Störung direkt nach der Antwort. Zum Unterscheiden: Bus nach Sekundäradressen durchsuchen – findet die Suche "
@@ -697,7 +809,7 @@ Finding QualityFinding(const Target& t, const Quality& q, bool de)
     return f;
 }
 
-Result QualityCompare(Master& m, const Target& t, int count, const FindingFn& add, const ProgressFn& progress)
+Result QualityCompare(Master& m, const Target& t, int count, const FindingFn& add, const ProgressFn& progress, int accept)
 {
     static const int kCompare[] = { 300, 2400, 9600 };
     const bool de = m.De();
@@ -721,48 +833,111 @@ Result QualityCompare(Master& m, const Target& t, int count, const FindingFn& ad
     if (q0.ok == 0) {
         Finding f;
         f.check = T("Vergleich der Baudraten", "Baud rate comparison");
-        f.result = T("übersprungen – der Zähler antwortet schon mit der eingestellten Baudrate nicht",
-                     "skipped – the meter does not even answer at the set baud rate");
-        f.detail = T("Zum Umstellen muss der Zähler erst einmal antworten. Zuerst den Assistenten „Zähler wird nicht gefunden“ verwenden.",
-                     "To switch it, the meter has to answer first. Use the assistant “Meter is not found” first.");
+        f.result = T("übersprungen – mit der eingestellten Baudrate kam keine fehlerfreie Antwort",
+                     "skipped – no error-free reply at the set baud rate");
+        f.detail = T("Zum Umstellen muss der Zähler erst einmal fehlerfrei antworten.\n\nNächster Schritt: der Assistent „Zähler wird nicht gefunden“.",
+                     "To switch it, the meter first has to answer without errors.\n\nNext step: the assistant “Meter is not found”.");
+        add(f);
+        return Result::Ok;
+    }
+    // Umgestellt wird nur genau ein Zaehler: der, der hier antwortet. Auf einer gestoerten Leitung so oft nachfragen, wie die
+    // eben gemessene Antwortquote noetig macht.
+    Target x;
+    r = q0.second ? m.Refuse(Fmt(T("Auf Adresse %s antworten mindestens zwei Geräte. Alle würden die Baudrate wechseln.",
+                                   "At least two devices answer at address %s. All of them would change the baud rate."), t.Text().c_str()))
+                  : m.AddressForWrite(t, &x, std::clamp(5 * q0.tries / q0.ok, 3, 30), accept);
+    // Laesst sich nur nicht feststellen, ob weitere Zaehler gemeint sind, kann der Benutzer es wissen: Knopf "Trotzdem vergleichen"
+    auto anyway = [&](Finding& f) {
+        f.fix = Fix::CompareAnyway;
+        f.target = t;
+        f.baud = orig;
+        f.value = count;
+        f.accept = accept | m.Unsure();
+    };
+    if (Stop(r)) return r;
+    if (r == Result::Ok && x.secondary && !t.secondary) {
+        // Umgestellt und gemessen wird jetzt ueber die Sekundaeradresse (zwei Telegramme je Abfrage). Damit der Vergleich stimmt, auch die
+        // eingestellte Baudrate so messen
+        r = QualityTest(m, x, count, q0, progress);
+        if (r != Result::Ok) return r;
+        qs[0] = q0;
+        Finding f = QualityFinding(x, q0, de);
+        f.detail = T("Ab hier läuft der Vergleich über die Sekundäradresse, damit nur dieser Zähler umgestellt wird.\n\n",
+                     "From here on the comparison uses the secondary address so that only this meter is switched.\n\n") + f.detail;
+        add(f);
+    }
+    if (r != Result::Ok) {
+        Finding f;
+        f.level = Level::Warn;
+        f.check = T("Vergleich der Baudraten", "Baud rate comparison");
+        f.result = T("übersprungen – der Zähler ist nicht eindeutig", "skipped – the meter is not unambiguous");
+        f.detail = T("Für den Vergleich müsste MBusConfBox die Baudrate des Zählers ändern. ", "For the comparison MBusConfBox would have to change the meter's baud rate. ") +
+                   (m.Why().empty() ? std::wstring(mbus::ResultText(r, de)) : m.Why());
+        f.fix = Fix::ScanSecondary;
+        f.baud = orig;
+        if (r == Result::Refused && m.Unsure()) anyway(f);
         add(f);
         return Result::Ok;
     }
     for (int b : kCompare) {
         if (b == orig) continue;
-        m.Log(LogKind::Info, Fmt(T("Zähler vorübergehend auf %d Baud umstellen", "Switching the meter to %d baud for a while"), b));
         Quality qb;
-        r = m.ChangeBaud(t, b);
-        if (r == Result::NoReply || r == Result::Invalid || r == Result::Collision) {
-            // Bestaetigung unterwegs verloren? Vielleicht hat der Zaehler trotzdem umgestellt.
-            if (!m.SetBaud(b)) return Result::PortError;
-            if (Ping(m, t) == Result::Ok) r = Result::Ok;
-        }
-        if (r == Result::PortError) return r;
-        Result rt = Result::Ok;
-        if (r == Result::Ok) rt = QualityTest(m, t, count, qb, progress);
-        else qb.unsupported = true;
-        if (rt == Result::PortError) return rt;
-        qb.baud = b;
-        Result back = Restore(m, t, orig);
-        if (back != Result::Ok) {
+        auto skipped = [&](const std::wstring& why, bool ask) {
+            qb.unsupported = true;
+            qb.baud = b;
             Finding f;
-            f.level = Level::Error;
-            f.check = Fmt(T("Zurückstellen auf %d Baud", "Switching back to %d baud"), orig);
-            f.result = T("Zähler nicht wiedergefunden", "meter not found again");
-            f.detail = Fmt(T("Der Zähler sollte wieder auf %d Baud stehen, antwortet aber nicht mehr. Bitte unter „Bus durchsuchen“ mit "
-                             "„Baudrate des Zählers an der Adresse oben suchen“ prüfen und ihn unter „Adresse und Kennung“ zurückstellen.",
-                             "The meter should be back at %d baud but no longer answers. Please check on “Scan bus” with “Search the baud rate of the meter at the address above” "
-                             "and switch it back on “Address and ID”."),
-                           orig);
+            f.level = Level::Warn;
+            f.check = Fmt(T("Vergleich mit %d Baud", "Comparison at %d baud"), b);
+            f.result = T("nicht verglichen", "not compared");
+            f.detail = why;
+            if (ask) anyway(f);
             add(f);
+        };
+        auto portFailed = [&](const wchar_t* state) {
+            Finding f;
+            f.level = Level::Warn;
+            f.check = T("Vergleich der Baudraten", "Baud rate comparison");
+            f.result = Fmt(T("abgebrochen – Fehler an der Schnittstelle bei %d Baud", "stopped – port error at %d baud"), b);
+            f.detail = Fmt(T("Gemessen: Die Schnittstelle meldete während des Tests mit %d Baud einen Fehler (Einzelheiten im Protokoll). %s\n\n"
+                             "Nächster Schritt: Stecker und Kabel des Pegelwandlers bzw. die Netzwerkverbindung des Gateways prüfen und "
+                             "den Vergleich wiederholen.",
+                             "Measured: the port reported an error during the test at %d baud (details in the log). %s\n\n"
+                             "Next step: check the plug and cable of the level converter or the network connection of the gateway and repeat the "
+                             "comparison."),
+                           b, state);
+            add(f);
+            return Result::PortError;
+        };
+        // Antwortet mit b unter dieser Adresse schon ein anderer, traefe das Zurueckstellen auch ihn
+        r = m.BaudFree(x, b, accept);
+        if (r == Result::PortError) return portFailed(T("Der Zähler wurde noch nicht umgestellt.", "The meter had not been switched yet."));
+        if (Stop(r)) return r;
+        if (r != Result::Ok) {
+            skipped(m.Why(), r == Result::Refused && m.Unsure());
+            qs.push_back(qb);
+            continue;
+        }
+        m.Log(LogKind::Info, Fmt(T("Zähler vorübergehend auf %d Baud umstellen", "Switching the meter to %d baud for a while"), b));
+        r = m.SwitchBaud(x, b);
+        const std::wstring why = m.Why();
+        Result rt = r;
+        if (r == Result::Ok) rt = QualityTest(m, x, count, qb, progress);
+        qb.baud = b;
+        // Ab hier kann der Zaehler auf b stehen: in jedem Fall zurueckstellen, auch nach Abbruch oder Schnittstellenfehler
+        const bool portError = rt == Result::PortError;
+        const Result back = Restore(m, x, orig, b, portError);
+        if (back != Result::Ok) {
+            add(NotRestored(x, orig, b, back, de));
             return back;
         }
+        if (portError)
+            return portFailed(Fmt(T("Der Zähler steht wieder auf %d Baud und antwortet dort.", "The meter is back at %d baud and answers there."), orig).c_str());
+        if (r == Result::Ok) add(QualityFinding(x, qb, de));
+        else if (r != Result::Cancelled) skipped(why.empty() ? mbus::ResultText(r, de) : why, false);
         qs.push_back(qb);
-        if (!qb.unsupported) add(QualityFinding(t, qb, de));
-        if (r == Result::Cancelled || rt == Result::Cancelled) return Result::Cancelled;
+        if (rt == Result::Cancelled) return Result::Cancelled;
     }
-    add(CompareFinding(t, qs, orig, de));
+    add(CompareFinding(x, qs, orig, de));
     return Result::Ok;
 }
 
@@ -795,9 +970,13 @@ Result BaudPresence(Master& m, std::vector<BaudSeen>& out, const ProgressFn& pro
     for (int b : mbus::kBaudSearchOrder) {
         if (m.FixedBaud() && b != orig) continue;                 // transparentes Gateway: nur die eingestellte Baudrate
         if (progress) progress(i++, 8, Fmt(T("Baudraten am Bus: %d Baud", "Baud rates on the bus: %d baud"), b));
-        if (m.Cancelled() || !m.SetBaud(b)) {
+        if (m.Cancelled()) {
             m.SetBaud(orig);
-            return m.Cancelled() ? Result::Cancelled : Result::PortError;
+            return Result::Cancelled;
+        }
+        if (!m.SetBaud(b)) {
+            if (!m.PortAlive()) return Result::PortError;
+            continue;                                             // der Anschluss kann sie nicht (steht im Protokoll): nicht geprueft
         }
         m.Log(LogKind::Info, Fmt(T("Baudraten am Bus: %d Baud", "Baud rates on the bus: %d baud"), b));
         BaudSeen s;
@@ -888,6 +1067,14 @@ Finding PresenceFinding(const std::vector<BaudSeen>& seenIn, int askBaud, bool d
         }
         f.baud = other;
         f.detail = d;
+    }
+    if (seen.size() > 1 && seen.size() < 8) {
+        std::vector<int> missing;
+        for (int b : mbus::kBaudSearchOrder)
+            if (std::none_of(seen.begin(), seen.end(), [b](const BaudSeen& s) { return s.baud == b; })) missing.push_back(b);
+        std::sort(missing.begin(), missing.end());
+        f.detail += Fmt(T("\n\nNicht geprüft, weil der Anschluss sie nicht kann: %s.", "\n\nNot checked because the port does not support them: %s."),
+                        BaudList(missing, de).c_str());
     }
     if (lows) f.detail += L"\n\n" + lowSeen + T("Den Leitungstest laufen lassen: Er misst, wie lange der Pegel 0 ansteht.",
                                                 "Run the line test: it measures how long the level 0 lasts.");
@@ -1031,6 +1218,14 @@ Result AssistGarbled(Master& m, const Target& t, const FindingFn& add, const Pro
                      remedy;
         end.fix = Fix::ScanSecondary;
         end.baud = m.Baud();
+    } else if (const int odd = q.fault[(int)Fault::Unexpected]; odd && odd * 2 >= q.tries - q.ok) {
+        end.level = Level::Error;
+        end.result = T("Die Antworten gehören nicht zu den Anfragen", "The replies do not belong to the requests");
+        end.detail = Fmt(T("Gemessen: Auf %d von %d Anfragen kam ein fehlerfreies Telegramm, das nicht zur Anfrage passt. ",
+                           "Measured: %d of %d requests were followed by a valid telegram that does not match the request. "), odd, q.tries) +
+                     UnexpectedText(t, q.why, de);
+        end.fix = Fix::ScanSecondary;
+        end.baud = m.Baud();
     } else if (q.ok == 0 && ackOk >= 2) {
         end.level = Level::Error;
         end.result = T("Bestätigung sauber, Daten immer verstümmelt", "acknowledge clean, data always mangled");
@@ -1080,9 +1275,12 @@ Result AssistNoReplyPrimary(Master& m, const Target& t, int baud, const FindingF
     const uint8_t a = t.primary;
     // a) andere Baudraten fuer diese Adresse
     int found = 0;
-    Result rb = mbus::FindBaud(m, t, found, progress, baud);
+    Result rb = mbus::FindBaud(m, t, found, progress, baud, true);
     if (Stop(rb)) return rb;
     if (rb == Result::Ok) {
+        Frame id;
+        const Result ri = m.ReqUd2Single(a, id, 1);
+        if (Stop(ri)) return ri;
         Finding x;
         x.level = Level::Error;
         x.check = T("Baudrate", "Baud rate");
@@ -1093,6 +1291,7 @@ Result AssistNoReplyPrimary(Master& m, const Target& t, int baud, const FindingF
                        found, baud, found);
         x.fix = Fix::MeterBaud;
         x.target = t;
+        if (ri == Result::Ok) mbus::AddressFromResponse(id, x.target.sec);      // vor dem Umstellen muss derselbe Zaehler antworten
         x.from = found;
         x.baud = baud;
         add(x);
@@ -1105,7 +1304,7 @@ Result AssistNoReplyPrimary(Master& m, const Target& t, int baud, const FindingF
         if (Stop(r)) return r;
         if (r != Result::NoReply) {
             Frame f;
-            Result rq = m.ReqUd2(mbus::ADDR_TEST, f, 1);
+            Result rq = m.ReqUd2Single(mbus::ADDR_TEST, f, 1);
             if (Stop(rq)) return rq;
             Finding x;
             x.check = Fmt(T("Testadresse 254 mit %d Baud", "Test address 254 at %d baud"), baud);
@@ -1122,6 +1321,8 @@ Result AssistNoReplyPrimary(Master& m, const Target& t, int baud, const FindingF
                                  "The test address 254 only tells something when exactly one device is connected."),
                                Header(tg, de).c_str(), f.a, f.a, a);
                 x.fix = Fix::PrimaryAddr;
+                x.target.primary = f.a;
+                mbus::AddressFromResponse(f, x.target.sec);      // vor dem Umadressieren muss derselbe Zaehler antworten
                 x.from = f.a;
                 x.value = a;
                 x.baud = baud;
@@ -1188,7 +1389,7 @@ Result AssistNoReplySecondary(Master& m, const Target& t, int baud, const Findin
         if (Stop(r)) return r;
         if (r != Result::NoReply) {
             Frame f;
-            Result rq = r == Result::Ok ? m.ReqUd2(mbus::ADDR_NETWORK, f, 1) : r;
+            Result rq = r == Result::Ok ? m.ReqUd2Single(mbus::ADDR_NETWORK, f, 1) : r;
             if (Stop(rq)) return rq;
             Finding x;
             x.level = Level::Error;
@@ -1221,6 +1422,9 @@ Result AssistNoReplySecondary(Master& m, const Target& t, int baud, const Findin
     Result rb = mbus::FindBaud(m, idOnly, found, progress, baud);
     if (Stop(rb)) return rb;
     if (rb == Result::Ok) {
+        Frame id;
+        const Result ri = m.ReqUd2Single(mbus::ADDR_NETWORK, id, 1);
+        if (Stop(ri)) return ri;
         Finding x;
         x.level = Level::Error;
         x.check = T("Baudrate", "Baud rate");
@@ -1231,6 +1435,8 @@ Result AssistNoReplySecondary(Master& m, const Target& t, int baud, const Findin
                        found, baud, found);
         x.fix = Fix::MeterBaud;
         x.target = idOnly;
+        mbus::SecondaryAddress have;
+        if (ri == Result::Ok && mbus::AddressFromResponse(id, have) && have.man != 0xFFFF) x.target.sec = have;
         x.from = found;
         x.baud = baud;
         add(x);
@@ -1312,6 +1518,7 @@ Result Assistant(Master& m, const Target& t, int baud, const FindingFn& add, con
     }
     if (Stop(rr)) return rr;
     const mbus::ExchangeInfo info = m.Last();
+    const std::wstring why = m.Why();
     if (rr == Result::Ok) return AssistFound(m, t, baud, f, info, add, progress);
     if (info.fault == Fault::Low) {
         Finding x;
@@ -1329,12 +1536,18 @@ Result Assistant(Master& m, const Target& t, int baud, const FindingFn& add, con
     Finding first;
     first.level = rr == Result::NoReply ? Level::Error : Level::Warn;
     first.check = Fmt(T("Abfrage wie die Zentrale: Adresse %s mit %d Baud", "Request like the central unit: address %s at %d baud"), t.Text().c_str(), baud);
-    first.result = rr == Result::NoReply ? std::wstring(T("keine Antwort", "no reply"))
-                                         : std::wstring(T("Antwort gestört: ", "reply garbled: ")) + mbus::FaultText(info.fault, de);
-    first.detail = rr == Result::NoReply ? std::wstring(T("Genau so fragt die Zentrale – und bekommt keine Antwort. Die folgenden Prüfungen suchen den Grund.",
-                                                          "This is exactly how the central unit asks – and it gets no reply. The following checks look for the reason."))
-                                         : std::wstring(T("Es kommt eine Antwort, aber verstümmelt. Die folgenden Prüfungen suchen den Grund.",
-                                                          "A reply comes, but mangled. The following checks look for the reason."));
+    if (rr == Result::NoReply) {
+        first.result = T("keine Antwort", "no reply");
+        first.detail = T("Genau so fragt die Zentrale – und bekommt keine Antwort. Die folgenden Prüfungen suchen den Grund.",
+                         "This is exactly how the central unit asks – and it gets no reply. The following checks look for the reason.");
+    } else if (info.fault == Fault::Unexpected) {
+        first.result = T("Antwort passt nicht zur Anfrage", "reply does not match the request");
+        first.detail = why + T(". Die folgenden Prüfungen suchen den Grund.", ". The following checks look for the reason.");
+    } else {
+        first.result = std::wstring(T("Antwort gestört: ", "reply garbled: ")) + mbus::FaultText(info.fault, de);
+        first.detail = T("Es kommt eine Antwort, aber verstümmelt. Die folgenden Prüfungen suchen den Grund.",
+                         "A reply comes, but mangled. The following checks look for the reason.");
+    }
     add(first);
     if (rr != Result::NoReply) return AssistGarbled(m, t, add, progress);
     return t.secondary ? AssistNoReplySecondary(m, t, baud, add, progress) : AssistNoReplyPrimary(m, t, baud, add, progress);

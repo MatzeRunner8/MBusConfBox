@@ -38,7 +38,8 @@ bool WriteUtf8File(const std::wstring& path, const std::wstring& text);   // mit
 bool ReadFirstLine(const std::wstring& path, std::wstring& line, bool& exists);
 
 // Zeilen (mit Zeilenende) an die CSV-Datei anhaengen. Eine neue oder leere Datei bekommt BOM und headers[0];
-// eine vorhandene muss mit einem der headers beginnen (z. B. deutsche oder englische Kopfzeile).
+// eine vorhandene muss mit einem der headers beginnen (z. B. deutsche oder englische Kopfzeile). Fehlt am Ende der
+// Datei der Zeilenumbruch, wird er ergaenzt. Geht das Schreiben schief, bleibt die Datei, wie sie war.
 enum class Append { Ok, HeaderMismatch, Failed };
 Append AppendCsv(const std::wstring& path, const std::vector<std::wstring>& headers, const std::wstring& rows, DWORD* winErr = nullptr);
 
@@ -46,6 +47,9 @@ Append AppendCsv(const std::wstring& path, const std::vector<std::wstring>& head
 // Ortszeit, wenn 'after' eine Ortszeit in FILETIME-Einheiten ist), z. B. 14:15, 14:30 bei 15 Minuten
 uint64_t NextSlot(uint64_t after, int minutes);
 uint64_t LocalNow();                          // Ortszeit in FILETIME-Einheiten (100 ns)
+// Termin next, nachdem die Uhr um back zurueckgestellt wurde (Ende der Sommerzeit, Zeitabgleich): der naechste im Raster, der nach
+// wirklich vergangener Zeit nicht zu frueh kommt. Bliebe next stehen, fiele die doppelte Stunde aus
+uint64_t SlotAfterClockBack(uint64_t next, uint64_t back, int minutes);
 std::wstring SlotText(uint64_t t, bool de);   // "14:30" bzw. "17.12. 14:30", wenn nicht heute
 
 // Art eines Datensatzes (nach VIF)
@@ -65,6 +69,9 @@ struct Summary {
     std::wstring note;                       // Hinweis aus dem Telegramm (Decoderfehler)
 };
 Summary Summarize(const std::vector<mbus::Telegram>& ts);
+// Stammt die Ablesung vom Zaehler des Eintrags? Vergleicht Kennnummer und Hersteller, soweit beide Seiten sie kennen.
+// Leer = passt (oder nicht vergleichbar), sonst der Unterschied in Worten
+std::wstring IdentityMismatch(const Meter& mt, const Summary& s, bool de);
 
 // Einen Zaehler der Liste lesen: Baudrate einstellen, adressieren, alle Telegramme holen.
 // autoBaud: ohne Antwort die anderen Baudraten probieren; foundBaud = neue Baudrate (0 = unveraendert).
