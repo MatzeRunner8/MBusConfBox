@@ -364,6 +364,8 @@ bool CheckAddress(const std::wstring& addr, std::wstring& err, bool de)
 
 Quantity Classify(const Record& r)
 {
+    if (const uint8_t c = r.fixedUnit; c != 0xFF)        // feste Datenstruktur: Einheitencode statt VIF
+        return c >= 0x02 && c <= 0x13 ? Quantity::Energy : c >= 0x26 && c <= 0x2E ? Quantity::Volume : c == 0x39 ? Quantity::Hca : Quantity::Other;
     if (r.vib.empty()) return Quantity::Other;
     const uint8_t vif = r.vib[0];
     if (vif == 0xFB) {                                   // erste Erweiterungstabelle
@@ -391,6 +393,7 @@ Summary Summarize(const std::vector<Telegram>& ts)
     for (const Telegram& t : ts)
         if (t.h.present) {
             s.header = true;
+            s.fixed = t.h.fixed;
             s.id = t.h.idText;
             s.man = t.h.fixed ? L"" : mbus::ManufacturerString(t.h.man);
             s.version = t.h.version;
@@ -454,11 +457,24 @@ Summary Summarize(const std::vector<Telegram>& ts)
         const Quantity q = Classify(*main);
         for (const Record* r : recs)
             if (r->storage == 1 && r->numeric && r->function == main->function && r->tariff == main->tariff && r->subunit == main->subunit &&
-                Classify(*r) == q && r->note == main->note) {
+                Classify(*r) == q && (r->fixedUnit != 0xFF || r->note == main->note)) {
                 s.dueValue = r->value;
                 if (r->unit != main->unit) s.dueValue += L" " + r->unit;
                 break;
             }
+    } else if (s.fixed) {
+        // Feste Struktur, beide Werte vom Stichtag: Einen aktuellen nennt der Zaehler nicht
+        const Record* due = nullptr;
+        for (Quantity q : pref)
+            for (const Record* r : recs)
+                if (!due && r->numeric && Classify(*r) == q) due = r;
+        for (const Record* r : recs)
+            if (!due && r->numeric) due = r;
+        if (due) {
+            s.quantity = due->name;
+            s.unit = due->unit;
+            s.dueValue = due->value;
+        }
     }
     auto findDate = [&](uint64_t storage, bool sameSub) -> const Record* {
         for (Quantity q : { Quantity::DateTime, Quantity::Date })

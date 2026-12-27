@@ -112,6 +112,11 @@ public:
     // retries: Wiederholungen beim Nachsehen (-1 = mindestens 3)
     // accept: vom Benutzer bestaetigte Zweifel (Doubt)
     Result AddressForWrite(const Target& t, Target* exact = nullptr, int retries = -1, int accept = DOUBT_NONE);
+    // Dasselbe vor einem Telegramm, das Byte fuer Byte feststeht: Antwortet unter a genau ein Zaehler? Fragt nur Daten ab, denn SND_NKE
+    // und eine Auswahl setzten das FCB zurueck, das im Telegramm schon steht (fcb). Die letzte Abfrage traegt immer das andere FCB, sonst
+    // hielte ein Zaehler, der sich nur eines fuer beide Richtungen merkt, das Telegramm fuer eine Wiederholung. Abgelehnt wird nur, wenn
+    // mehrere Geraete nachgewiesen sind; alles andere ist ein Zweifel (Unsure), den der Benutzer ausraeumen kann.
+    Result CheckRawTarget(uint8_t a, bool fcb, int accept = DOUBT_NONE);
     // Der Zweifel (Doubt), an dem der Auftrag zuletzt scheiterte; DOUBT_NONE = keiner, den der Benutzer ausraeumen koennte
     int Unsure() const { return unsure_; }
     uint8_t Addr(const Target& t) const { return t.secondary ? (uint8_t)ADDR_NETWORK : t.primary; }
@@ -177,6 +182,7 @@ private:
     Result SecondaryForWrite(const Target& t, Target* exact, int retries, int accept);
     Result Steady(const SecondaryAddress& s);
     std::wstring NotSingle(const std::wstring& addr, Fault garbled) const;
+    std::wstring LateReply(const std::wstring& addr, Fault garbled, bool deaf = false) const;
     bool Wakeup(std::wstring& err);
     bool OpenFresh(std::wstring& err);
     std::wstring Describe(const Bytes& b) const;

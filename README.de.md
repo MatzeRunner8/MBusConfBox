@@ -5,11 +5,11 @@ Kleines, portables Windows-Programm zum **Auslesen und Einstellen von M-Bus-Zäh
 **Download:** portable Fassung unter [Releases](https://github.com/MatzeRunner8/MBusConfBox/releases).
 English: [README.md](README.md)
 
-Version 1.6.2 (Build 23)
+Version 1.6.3 (Build 24)
 
 ## Was es kann
 
-- **Auslesen** – alle Datensätze im Klartext: Größe, Wert, Einheit, Funktion, Speicher, Tarif, Untereinheit, dazu die Rohbytes. Mehrteilige Antworten werden vollständig geholt. Kopieren oder als CSV speichern.
+- **Auslesen** – alle Datensätze im Klartext: Größe, Wert, Einheit, Funktion, Speicher, Tarif, Untereinheit, dazu die Rohbytes. Mehrteilige Antworten werden vollständig geholt. Versteht neben der variablen auch die feste Datenstruktur älterer Zähler, mit Einheiten und Stichtagswerten. Kopieren oder als CSV speichern.
 - **Bus durchsuchen** – Primäradressen 0–250 oder Sekundäradressen mit Platzhaltersuche (z. B. `FFFFFFFF`, `1234FFFF`), wahlweise nur ein Hersteller. Doppelklick übernimmt die Adresse, „In Zählerliste übernehmen“ die Treffer. Ist die Antwort einer Adresse gestört, etwa weil dort mehrere Zähler antworten, steht das beim Treffer; als Adresse übernehmen lässt er sich dann nicht. Findet außerdem die **Baudrate** eines Zählers (300 bis 38400 Baud).
 - **Zählerliste** – die eigenen Zähler mit Name, Ort, Adresse und Baudrate, gespeichert in `MBusConfBox-meters.csv` neben der EXE (auch in Excel bearbeitbar). „Alle auslesen“ liest sie nacheinander in eine Tabelle: Zählerstand, Stichtagswert und Stichtag, Zählerzeit und Status je Zähler. Antwortet ein Zähler nicht, probiert das Programm die anderen Baudraten und korrigiert die Liste. Antwortet unter der Adresse ein anderer Zähler als eingetragen, steht das im Status, und die Liste ändert sich nur auf Nachfrage. Die Ablesung lässt sich als CSV für Excel speichern, eine Zeile je Zähler oder je Wert. Die Spalten „Erfolg“ und „Antwortzeit“ zählen jedes Telegramm der Sitzung – im Dauerbetrieb zeigen sie Zähler mit schlechter Verbindung.
 - **Zyklisch auslesen** – liest die Zählerliste alle 1 Minute bis 24 Stunden, zur vollen Minute, Viertelstunde oder Stunde, und hängt jede Ablesung an eine Verlaufsdatei an (`MBusConfBox-history.csv`, CSV für Excel) – z. B. um Verbrauch oder Vorlauftemperatur über Tage zu beobachten. Solange das läuft, geht der PC nicht in den Energiesparmodus. Der Dauerbetrieb bleibt an dem Anschluss, der beim Start gewählt war: Fehlt er, steht die ausgefallene Ablesung mit Zeit und Grund im Verlauf. Ist ein COM-Anschluss wieder da, wird sie nachgeholt; bei einem Gateway geht es mit dem nächsten Termin weiter. Ist die Datei gerade in Excel geöffnet, werden die Zeilen nachgetragen, sobald sie wieder frei ist, spätestens beim Beenden in eine eigene Datei. Beispielwerte des Simulators stehen in einer eigenen Verlaufsdatei (`MBusConfBox-history-Simulator.csv`), nie zwischen Messwerten.
@@ -18,7 +18,7 @@ Version 1.6.2 (Build 23)
 - **Impulsadapter (Relay)** – liest und stellt Relay PadPuls M1, M2 und M4 ein: Primäradresse, Kennnummer, Medium, Einheit, Zählerstand, Impulswert als Bruch (z. B. 5/2 × 1 l), Tarif A/B, verlängerte Pulsabtastung, Uhrzeit und nächster Stichtag; Werte einfrieren, kurzes/langes Telegramm, Monatswerte löschen, Schreibschutz. Zeigt Geräteuhr, Stichtagswert, Fabriknummer und Monatswerte. Siehe unten.
 - **Befehle** – SND_NKE, Application Reset mit Subcode, Auswahl aufheben; Herstellerbefehle für Relay-Impulsadapter (Werte einfrieren, langes/kurzes Telegramm, Schreibschutz).
 - **Datensatz schreiben** – z. B. Zählerstände von Impulsadaptern setzen (BCD oder Ganzzahl, Speicher/Tarif/Untereinheit, Einheit und Auflösung) mit Vorschau der Telegrammbytes.
-- **Eigenes Telegramm** – beliebiges Telegramm senden, Antworten werden entschlüsselt.
+- **Eigenes Telegramm** – beliebiges Telegramm senden, Antworten werden entschlüsselt. Kann es einen Zähler ändern, prüft das Programm vorher, ob genau einer antwortet.
 - **Netzwerk-Gateways** – Pegelwandler mit Netzwerkanschluss (M-Bus-Gateways, Seriell-Server) einmal eintragen, danach stehen sie in der Anschlussliste wie ein COM-Anschluss: transparent (TCP) oder RFC 2217, mit Verbindungstest. Siehe unten.
 - **Adapter und Treiber** – alle COM-Anschlüsse und USB-Seriell-Adapter (CP210x, FTDI, CH340, PL2303 …) mit Treiberstand und Energiesparen; fehlende Treiber über Windows Update installieren, das Energiesparen des Adapters dauerhaft abschalten.
 - **Fehlersuche** – wenn die Zentrale einen Zähler nicht findet oder die Leitung gestört ist: ein Assistent, der die Ursache Schritt für Schritt eingrenzt, ein Leitungstest, ein Verbindungstest mit Antwortzeiten und eine Prüfung der Baudraten am Bus. Die Ergebnisse nennen, was gemessen wurde, und spekulieren nicht: Wo die Messung nicht reicht, nennen sie den Versuch, der entscheidet. Steht die Abhilfe fest, gibt es einen Abhilfe-Knopf. Die Ergebnisse lassen sich als Bericht speichern (siehe unten).
@@ -51,7 +51,9 @@ Bevor MBusConfBox einen Zähler ändert, fragt es unter der eingestellten Adress
 - **255 (Rundruf):** erst nach Rückfrage. Kein Zähler bestätigt den Befehl; MBusConfBox meldet deshalb „gesendet, nicht bestätigt“.
 - **Baudrate:** Antwortet mit der neuen Baudrate unter dieser Adresse schon ein anderes Gerät, wird nicht umgestellt. Danach prüft es, mit welcher Baudrate der Zähler antwortet.
 
-Beim Impulsadapter muss außerdem genau das Gerät antworten, das zuletzt gelesen wurde. Nur „Eigenes Telegramm“ geht an eine Primäradresse ohne Vorabfrage hinaus.
+Beim Impulsadapter muss außerdem genau das Gerät antworten, das zuletzt gelesen wurde.
+
+Für „Eigenes Telegramm“ an die eingestellte Adresse gilt dasselbe, und das Programm setzt das FCB selbst. Bei Bytes, die unverändert hinausgehen, fragt es vorher nur Daten ab, denn ihr FCB bleibt, wie es eingegeben wurde. Antworten nachweislich mehrere Geräte, sendet es nicht; lässt es sich nicht sicher erkennen, fragt es, ob es trotzdem senden soll.
 
 ## USB-Pegelwandler
 
@@ -103,7 +105,7 @@ Läuft unter Windows 7 SP1, 8.1, 10 und 11 (64 Bit); die dunkle Darstellung brau
 
 Eigene Entwicklung (Clean-Room). Ablauf und Zeitverhalten (Antwortzeit, Wiederholungen, FCB, Optokopf-Wecken), die Relay-Herstellerbefehle und die PadPuls-Einstellungen wurden aus einer Analyse des Programms MBConf abgeleitet; es wurde kein fremder Code übernommen. Funk-M-Bus folgt EN 13757-4/-7 und der OMS-Spezifikation; einige Beispiel-Funktelegramme im Simulator stammen aus den Testdaten des Open-Source-Projekts wmbusmeters.
 
-**Nicht getestet mit echten Zählern** – geprüft ist das Programm bisher nur gegen die eingebauten Simulatoren (332 automatische Prüfungen). Das gilt auch für Netzwerk-Gateways, Relay-Impulsadapter und Funksticks: Keines davon wurde bisher mit echter Hardware ausprobiert. Vor dem Schreiben an wichtigen Zählern erst lesen und die Werte vergleichen.
+**Nicht getestet mit echten Zählern** – geprüft ist das Programm bisher nur gegen die eingebauten Simulatoren (354 automatische Prüfungen). Das gilt auch für Netzwerk-Gateways, Relay-Impulsadapter und Funksticks: Keines davon wurde bisher mit echter Hardware ausprobiert. Vor dem Schreiben an wichtigen Zählern erst lesen und die Werte vergleichen.
 
 ## Bauen
 

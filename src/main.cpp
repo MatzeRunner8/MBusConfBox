@@ -398,7 +398,7 @@ void LoadSettings()
     s.rcVifHex = IniStr(L"RecordVifHex", L"");
     s.rcVal = IniStr(L"RecordValue", L"");
     s.rawMode = IniInt(L"RawMode", 0) ? 1 : 0;
-    s.rawC = IniStr(L"RawC", L"53");
+    s.rawC = IniStr(L"RawC", L"73");
     s.rawCi = IniStr(L"RawCI", L"51");
     s.rawData = IniStr(L"RawData", L"");
     s.rawHex = IniStr(L"RawHex", L"");
@@ -896,12 +896,13 @@ std::wstring InfoText()
     for (auto& t : g_tele) nrec += t.records.size();
     std::wstring s;
     if (h.present)
-        s = Fmt(TR("Kennnummer %s      Hersteller %s      Version %02X      Medium %02X – %s", "ID %s      Manufacturer %s      Version %02X      Medium %02X – %s"),
-                h.idText.c_str(), h.fixed ? L"–" : ManText(h.man).c_str(), h.version, h.medium, mbus::MediumName(h.medium, g_de).c_str());
+        s = Fmt(TR("Kennnummer %s      Hersteller %s      Version %s      Medium %02X – %s", "ID %s      Manufacturer %s      Version %s      Medium %02X – %s"),
+                h.idText.c_str(), h.fixed ? L"–" : ManText(h.man).c_str(), h.fixed ? L"–" : Fmt(L"%02X", h.version).c_str(), h.medium,
+                mbus::MediumName(h.medium, g_de, h.fixed).c_str());
     else
         s = TR("Antwort ohne Kennnummer (kurzer oder fehlender Datenkopf)", "Reply without ID (short or missing header)");
     s += L"\n" + Fmt(TR("Zugriffsnummer %u      Status %02X – %s      %u Telegramm(e), %u Datensätze", "Access number %u      Status %02X – %s      %u telegram(s), %u records"),
-                     h.access, h.status, mbus::StatusText(h.status, g_de).c_str(), (unsigned)g_tele.size(), (unsigned)nrec);
+                     h.access, h.status, mbus::StatusText(h.status, g_de, h.fixed).c_str(), (unsigned)g_tele.size(), (unsigned)nrec);
     std::wstring dev = DeviceName(h);
     if (!dev.empty()) s += L"\n" + std::wstring(TR("Gerät: ", "Device: ")) + dev;
     for (auto& t : g_tele)
@@ -929,7 +930,7 @@ void FillRecords()
             SetCell(u.records, row, 6, std::to_wstring(r.tariff));
             SetCell(u.records, row, 7, std::to_wstring(r.subunit));
             SetCell(u.records, row, 8, r.note);
-            SetCell(u.records, row, 9, mbus::HexString(r.dib) + L" | " + mbus::HexString(r.vib));
+            if (!r.dib.empty()) SetCell(u.records, row, 9, mbus::HexString(r.dib) + L" | " + mbus::HexString(r.vib));      // feste Struktur: ohne
             SetCell(u.records, row, 10, mbus::HexString(r.data));
             ++row;
         }
@@ -955,7 +956,7 @@ std::wstring FoundText(const mbus::Found& f, int col)
     case 1: return sec ? mbus::BcdId(f.sec.id) : L"–";
     case 2: return sec && f.sec.man != 0xFFFF ? ManText(f.sec.man) : L"–";
     case 3: return sec && f.sec.version != 0xFF ? Fmt(L"%02X", f.sec.version) : L"–";
-    case 4: return sec && f.sec.medium != 0xFF ? Fmt(L"%02X – %s", f.sec.medium, mbus::MediumName(f.sec.medium, g_de).c_str()) : L"–";
+    case 4: return sec && f.sec.medium != 0xFF ? Fmt(L"%02X – %s", f.sec.medium, mbus::MediumName(f.sec.medium, g_de, f.sec.man == 0xFFFF).c_str()) : L"–";
     default: return f.note;
     }
 }
@@ -1722,19 +1723,10 @@ void UseAdapterPort()
     OpenPortEarly();
 }
 
-// Adresse fuer einen Schreibbefehl: Platzhalter ablehnen, bei 254 und 255 (alle Zaehler) nachfragen. Ob an der Adresse genau
-// ein Zaehler antwortet, prueft danach der Auftrag (Master::AddressForWrite). expect: Kennung, die dort antworten muss.
-bool CollectWriteTarget(mbus::Target& t, const mbus::SecondaryAddress* expect = nullptr)
+// Schreiben an 254 oder 255 (alle Zaehler): nachfragen
+bool ConfirmAll(uint8_t a)
 {
-    if (!CollectTarget(t, false)) return false;
-    if (expect) t.sec = *expect;
-    if (const std::wstring no = mbus::NotWritable(t, g_de); !no.empty()) {
-        MsgBox(no, MB_OK | MB_ICONWARNING);
-        SetFocus(u.addr);
-        return false;
-    }
-    if (t.secondary || t.primary <= 250) return true;
-    return MsgBox(t.primary == mbus::ADDR_TEST
+    return MsgBox(a == mbus::ADDR_TEST
                       ? TR("Auf Adresse 254 reagieren alle angeschlossenen Zähler. Sie ist für den Fall gedacht, dass genau ein Zähler am Bus hängt.\n\n"
                            "MBusConfBox fragt vorher dort nach. Antworten mehrere, sendet es nicht; ist es nicht sicher zu erkennen, fragt es noch einmal.\n\n"
                            "Fortfahren?",
@@ -1746,6 +1738,20 @@ bool CollectWriteTarget(mbus::Target& t, const mbus::SecondaryAddress* expect = 
                            "Address 255 is a broadcast: all meters execute the command, none acknowledges it. Whether it arrived is only shown by "
                            "reading the meters.\n\nSend anyway?"),
                   MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) == IDYES;
+}
+
+// Adresse fuer einen Schreibbefehl: Platzhalter ablehnen, bei 254 und 255 (alle Zaehler) nachfragen. Ob an der Adresse genau
+// ein Zaehler antwortet, prueft danach der Auftrag (Master::AddressForWrite). expect: Kennung, die dort antworten muss.
+bool CollectWriteTarget(mbus::Target& t, const mbus::SecondaryAddress* expect = nullptr)
+{
+    if (!CollectTarget(t, false)) return false;
+    if (expect) t.sec = *expect;
+    if (const std::wstring no = mbus::NotWritable(t, g_de); !no.empty()) {
+        MsgBox(no, MB_OK | MB_ICONWARNING);
+        SetFocus(u.addr);
+        return false;
+    }
+    return t.secondary || t.primary <= 250 || ConfirmAll(t.primary);
 }
 
 // Auftrag, der einen Zaehler aendert. Scheitert er nur an einem Zweifel, den der Benutzer ausraeumen kann (mbus::Doubt), fragt WM_APP_DONE
@@ -2049,19 +2055,26 @@ void WriteRecord()
 
 void SendRaw()
 {
-    bool full = Checked(u.rwFull), reply = Checked(u.rwReply);
+    const bool full = Checked(u.rwFull), reply = Checked(u.rwReply);
     Bytes tx;
     mbus::Target t;
-    bool needTarget = !full;
+    std::vector<mbus::Frame> changes;                    // unveraenderte Bytes: Telegramme darin, die einen Zaehler aendern koennen
+    bool all = false;                                    // Rundruf: Auf eine Antwort zu warten hiesse, ihn zu wiederholen
     if (full) {
         if (!mbus::ParseHex(GetText(u.rwHex), tx) || tx.empty()) {
             MsgBox(TR("Bitte das Telegramm als Hexbytes eingeben, z. B. 10 5B 01 5C 16.", "Please enter the telegram as hex bytes, e.g. 10 5B 01 5C 16."),
                    MB_OK | MB_ICONWARNING);
             return;
         }
+        for (const mbus::Frame& f : mbus::FramesIn(tx)) {
+            all = f.a == mbus::ADDR_BROADCAST;
+            if (mbus::CanChange(f)) changes.push_back(f);
+        }
+        const auto many = std::find_if(changes.begin(), changes.end(), [](const mbus::Frame& f) { return f.a >= mbus::ADDR_TEST; });
+        if (many != changes.end() && !ConfirmAll(many->a)) return;
     }
     Bytes c, ci, data;
-    bool write = false;
+    bool write = !changes.empty();                       // dieselben Rueckfragen wie sonst beim Schreiben
     if (!full) {
         if (!mbus::ParseHex(GetText(u.rwC), c) || c.size() != 1 || !mbus::ParseHex(GetText(u.rwCi), ci) || ci.size() > 1 ||
             !mbus::ParseHex(GetText(u.rwData), data)) {
@@ -2081,24 +2094,34 @@ void SendRaw()
             SetFocus(u.rwData);
             return;
         }
-        write = !ci.empty() && (c[0] & 0xDF) == mbus::C_SND_UD;      // kann den Zaehler aendern: dieselben Rueckfragen wie sonst beim Schreiben
+        write = !ci.empty() && mbus::CanChange({ mbus::FrameType::Long, c[0], 0, ci[0], {}, {} });
         if (write ? !CollectWriteTarget(t) : !CollectTarget(t, false)) return;
+        all = !t.secondary && t.primary == mbus::ADDR_BROADCAST;
     }
     auto work = [=](mbus::Master& m, int accept) {
         Bytes frame = tx;
-        if (needTarget) {
-            // An 0 bis 250 geht das Telegramm ohne Vorabfrage hinaus: Deren SND_NKE wuerde das FCB aendern, das hier von Hand im C-Feld steht
-            const bool ask = write && (t.secondary || t.primary == mbus::ADDR_TEST);
-            Result r = ask ? m.AddressForWrite(t, nullptr, -1, accept) : m.Address(t);
+        if (full) {
+            for (const mbus::Frame& f : changes)
+                if (const Result r = m.CheckRawTarget(f.a, (f.c & 0x20) != 0, accept); r != Result::Ok) return r;
+        } else {
+            mbus::Target x = t;
+            const Result r = write ? m.AddressForWrite(t, &x, -1, accept) : m.Address(t);
             if (r != Result::Ok) return r;
-            if (write && !ask && t.primary != mbus::ADDR_BROADCAST)
-                m.Log(mbus::LogKind::Info, Fmt(m.De() ? L"Eigenes Telegramm: ob unter Adresse %u genau ein Zähler antwortet, wird dabei nicht geprüft"
-                                                      : L"Own telegram: whether exactly one meter answers at address %u is not checked here", t.primary));
-            uint8_t a = m.Addr(t);
-            frame = ci.empty() ? mbus::MakeShort(c[0], a) : mbus::MakeLong(c[0], a, ci[0], data);
+            // Direkt davor stand SND_NKE oder die Auswahl: Das FCB beginnt mit 1. Mit 0 bestaetigten manche Zaehler den Befehl nur
+            const uint8_t cf = write && (c[0] & 0x10) ? (uint8_t)(c[0] | 0x20) : c[0], a = m.Addr(x);
+            if (cf != c[0])
+                m.Log(mbus::LogKind::Info, Fmt(m.De() ? L"C-Feld %02X statt %02X: Nach SND_NKE oder einer Auswahl beginnt das FCB mit 1"
+                                                      : L"C field %02X instead of %02X: after SND_NKE or a selection the FCB starts with 1", cf, c[0]));
+            frame = ci.empty() ? mbus::MakeShort(cf, a) : mbus::MakeLong(cf, a, ci[0], data);
         }
         mbus::Frame rx;
-        Result r = m.Raw(frame, reply, rx);
+        Result r = m.Raw(frame, reply && !all, rx);
+        if (r == Result::Ok && rx.type == mbus::FrameType::Ack && !changes.empty())
+            m.Log(mbus::LogKind::Info,
+                  m.De() ? L"Bestätigt. Zähler, die das FCB auswerten, führen einen Befehl mit demselben FCB wie beim vorigen nicht aus, bestätigen ihn aber "
+                           L"(nach SND_NKE oder einer Auswahl beginnt es mit C = 73). Ob er ausgeführt wurde, zeigt das Auslesen."
+                         : L"Acknowledged. Meters that evaluate the FCB do not execute a command with the same FCB as the previous one, but still acknowledge it "
+                           L"(after SND_NKE or a selection it starts with C = 73). Whether it was executed is shown by reading the meter.");
         if (r == Result::Ok && rx.type == mbus::FrameType::Long && (rx.c & 0xCF) == mbus::C_RSP_UD) {
             auto* ts = new std::vector<mbus::Telegram>(1);
             mbus::DecodeResponse(rx, (*ts)[0], m.De());
@@ -2320,7 +2343,7 @@ std::wstring MeterStatus(const MeterRow& r)
     if (!r.read) return L"";
     std::wstring s;
     if (r.result != Result::Ok) s = mbus::ResultText(r.result, g_de);
-    else if (r.sum.header) s = mbus::StatusText(r.sum.status, g_de);
+    else if (r.sum.header) s = mbus::StatusText(r.sum.status, g_de, r.sum.fixed);
     else s = TR("gelesen (ohne Kennnummer)", "read (without ID)");
     if (!r.error.empty()) s += L" – " + r.error;
     if (r.result == Result::Ok && !r.sum.note.empty()) s += L" – " + r.sum.note;
@@ -2332,7 +2355,7 @@ std::wstring MeterStatus(const MeterRow& r)
 // Medium in Worten: gelesen, sonst wie in der Liste
 std::wstring ReadMediumName(const MeterRow& r)
 {
-    return r.read && r.result == Result::Ok && r.sum.header ? std::wstring(mbus::MediumName(r.sum.medium, g_de)) : MeterMediumName(r.m);
+    return r.read && r.result == Result::Ok && r.sum.header ? std::wstring(mbus::MediumName(r.sum.medium, g_de, r.sum.fixed)) : MeterMediumName(r.m);
 }
 
 std::wstring MeterCell(const MeterRow& r, int col)
@@ -2773,7 +2796,8 @@ void OnMeterDone(MeterDone& d, bool log = true)
     if (!log) return;
     if (good)
         LogUi(mbus::LogKind::Info, MeterLabel(r.m) + L": " + (r.sum.quantity.empty() ? std::wstring(TR("kein Zählerstand erkannt", "no meter reading found"))
-                                                                                      : r.sum.quantity + L" " + r.sum.value + L" " + r.sum.unit));
+                                                              : r.sum.value.empty()  ? r.sum.quantity + TR(", Stichtagswert ", ", due-date value ") + r.sum.dueValue + L" " + r.sum.unit
+                                                                                     : r.sum.quantity + L" " + r.sum.value + L" " + r.sum.unit));
     else
         LogUi(mbus::LogKind::Warn, MeterLabel(r.m) + L": " + MeterStatus(r));
 }
@@ -5459,7 +5483,7 @@ void Layout()
         yy += R + S(10);
         Place(u.rwSend, px, yy, S(130), B);
         yy += B + S(14);
-        Place(u.rwNote, px, yy, pw, S(60));
+        Place(u.rwNote, px, yy, pw, S(110));
     }
 
     // --- Adapter und Treiber
@@ -5835,10 +5859,14 @@ void CreateControls()
     u.rwHex = Edit(PgRaw, ID_RW_HEX, ES_UPPERCASE);
     u.rwReply = Check(PgRaw, ID_RW_REPLY, TXT("Antwort abwarten", "Wait for a reply"));
     u.rwSend = Button(PgRaw, ID_RW_SEND, TXT("Senden", "Send"));
-    u.rwNote = Label(PgRaw, TXT("Ohne CI-Feld entsteht ein Kurztelegramm (z. B. C 5B = REQ_UD2). Antworten mit Messwerten erscheinen auf der Seite „Auslesen“. "
-                                "Ein FCB-Wechsel findet hier nicht statt.",
-                                "Without a CI field a short frame is sent (e.g. C 5B = REQ_UD2). Replies with readings appear on the page “Read”. "
-                                "There is no FCB toggling here."), 0);
+    u.rwNote = Label(PgRaw, TXT("Ohne CI-Feld entsteht ein Kurztelegramm (z. B. C 5B = REQ_UD2). Antworten mit Messwerten erscheinen auf der Seite „Auslesen“.\n"
+                                "Telegramme mit CI-Feld können einen Zähler ändern. MBusConfBox prüft deshalb vorher, ob unter der Adresse genau ein Zähler "
+                                "antwortet. Bei der eingestellten Adresse setzt es danach auch das passende FCB ein (C 73 statt 53). Unveränderte Bytes behalten "
+                                "ihres: Nach dem Auslesen oder einer Auswahl erwarten Zähler zuerst C 73. C 53 bestätigen manche dann nur, ohne den Befehl auszuführen.",
+                                "Without a CI field a short frame is sent (e.g. C 5B = REQ_UD2). Replies with readings appear on the page “Read”.\n"
+                                "Telegrams with a CI field can change a meter. MBusConfBox therefore first checks whether exactly one meter answers at the "
+                                "address. For the address above it then also sets the right FCB (C 73 instead of 53). Unchanged bytes keep theirs: after a readout "
+                                "or a selection, meters expect C 73 first. Some only acknowledge C 53 then, without executing the command."), 0);
 
     // Adapter und Treiber
     u.drHead = Label(PgDrivers, TXT("USB-Adapter und Treiber", "USB adapters and drivers"));

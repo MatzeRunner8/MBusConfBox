@@ -54,8 +54,8 @@ void PrintTelegram(const Telegram& t)
 {
     if (t.h.present)
         wprintf(L"  ID %s  Hersteller %s  Version %02X  Medium %02X (%s)  Zugriff %u  Status %02X (%s)\n", t.h.idText.c_str(),
-                t.h.fixed ? L"-" : ManufacturerString(t.h.man).c_str(), t.h.version, t.h.medium, MediumName(t.h.medium, true).c_str(), t.h.access,
-                t.h.status, StatusText(t.h.status, true).c_str());
+                t.h.fixed ? L"-" : ManufacturerString(t.h.man).c_str(), t.h.version, t.h.medium, MediumName(t.h.medium, true, t.h.fixed).c_str(), t.h.access,
+                t.h.status, StatusText(t.h.status, true, t.h.fixed).c_str());
     int n = 0;
     for (const Record& r : t.records)
         wprintf(L"  %2d  %-28s %16s %-10s %s S%llu T%u U%u  [%s | %s]%s%s\n", ++n, r.name.c_str(), r.value.c_str(), r.unit.c_str(),
@@ -147,6 +147,7 @@ public:
     std::vector<Bytes> sent;
     int onlyBaud = 0;                                                   // != 0: andere Baudraten lehnt der Anschluss ab
     bool blindParity = false;                                           // meldet keine Paritaetsfehler (viele Gateways, macOS)
+    DWORD stall = 0;                                                    // der PC steht beim naechsten Lesen so lange still (ms)
 
     bool Open(int baud, std::wstring&) override
     {
@@ -172,14 +173,10 @@ public:
     }
     int Read(uint8_t* p, size_t n, DWORD timeoutMs) override
     {
-        if (rx_.empty()) {
-            Sleep(std::min<DWORD>(timeoutMs, 2));
-            return 0;
-        }
-        n = std::min(n, rx_.size());
-        std::copy(rx_.begin(), rx_.begin() + (ptrdiff_t)n, p);
-        rx_.erase(rx_.begin(), rx_.begin() + (ptrdiff_t)n);
-        return (int)n;
+        if (stall) Sleep(std::exchange(stall, 0));
+        else if (!rx_.empty()) return Take(p, n);
+        else Sleep(std::min<DWORD>(timeoutMs, 2));
+        return 0;
     }
     void Purge() override { rx_.clear(); }
     void SetLines(bool, bool) override {}
@@ -189,6 +186,13 @@ public:
     bool SeesParity() const override { return !blindParity; }
 
 private:
+    int Take(uint8_t* p, size_t n)
+    {
+        n = std::min(n, rx_.size());
+        std::copy(rx_.begin(), rx_.begin() + (ptrdiff_t)n, p);
+        rx_.erase(rx_.begin(), rx_.begin() + (ptrdiff_t)n);
+        return (int)n;
+    }
     bool open_ = false;
     int baud_ = 2400;
     Bytes rx_;
@@ -420,14 +424,7 @@ void TestProtocol()
                   ManufacturerString(t.sec.man) == L"REL", L"Sekundäradresse mit Hersteller/Version/Medium");
         Check(ParseTarget(L"10203040 ??? vFF mFF", t, err, true) && t.sec.man == 0xFFFF && t.sec.version == 0xFF, L"Sekundäradresse aus Text() zurücklesen");
 
-        // feste Datenstruktur (CI 73): ID 12345678, Zugriff 1, Status 0 (BCD), Zaehler 1 = 1234, Zaehler 2 = 56
-        Bytes fix = MakeLong(0x08, 1, 0x73, { 0x78, 0x56, 0x34, 0x12, 0x01, 0x00, 0x13, 0x13, 0x34, 0x12, 0, 0, 0x56, 0, 0, 0 });
-        ParseFrame(fix.data(), fix.size(), fr, used, err);
         Telegram tg;
-        DecodeResponse(fr, tg, true);
-        Check(tg.h.fixed && tg.h.idText == L"12345678" && tg.records.size() == 2 && tg.records[0].value == L"1234" && tg.records[1].value == L"56",
-              L"Feste Datenstruktur (CI 73)");
-
         // variable Struktur mit Vorzeichen-BCD, Ganzzahl, Gleitkomma, Klartext-Einheit und VIFE
         Bytes var = { 0x78, 0x56, 0x34, 0x12, 0x24, 0x40, 0x01, 0x07, 0x55, 0x00, 0x00, 0x00,
                       0x0A, 0x5B, 0x01, 0xF0,                         // Vorlauftemperatur BCD4 mit F-Vorzeichen: -1 °C... (0,1 grd Schritt bei 5B = 1 °C)
@@ -578,7 +575,8 @@ void TestProtocol()
         Check(t.error.empty() && t.h.idText == L"12345678" && ManufacturerString(t.h.man) == L"ABC" && t.h.version == 1 && t.h.medium == 2 && kwh(t, 0, 1),
               L"CI 76 (MSB zuerst): Kennung und Wert: " + show(t));
         t = decode(L"68 13 13 68 08 01 77 12 34 56 78 01 00 13 13 00 00 12 34 00 00 00 56 57 16");
-        Check(t.error.empty() && t.h.fixed && t.h.idText == L"12345678" && t.records.size() == 2 && t.records[0].value == L"1234" && t.records[1].value == L"56",
+        Check(t.error.empty() && t.h.fixed && t.h.idText == L"12345678" && t.records.size() == 2 && t.records[0].value == L"123400" && t.records[1].value == L"5600" &&
+                  t.records[0].name == L"Energie" && t.records[0].unit == L"GJ",
               L"CI 77 (feste Struktur, MSB zuerst): " + show(t));
 
         // selbst gebaute Datensaetze: negative und lange BCD-Zahlen, unbekannte Laengenangabe
@@ -604,9 +602,109 @@ void TestProtocol()
         // Ziffern, die keine sind: Rohwert zeigen, nie als Zahl weitergeben
         t = decode(L"68 13 13 68 08 01 73 78 56 34 12 01 00 05 69 EE EE EE EE 34 12 00 00 FD 16");
         meters::Summary s = meters::Summarize({ t });
-        Check(t.error.empty() && t.records.size() == 2 && t.records[0].value == L"EEEEEEEE (BCD-Fehler)" && !t.records[0].numeric && t.records[1].value == L"1234" &&
-                  s.value == t.records[0].value && !s.numeric,
+        Check(t.error.empty() && t.records.size() == 2 && t.records[0].value == L"EEEEEEEE (BCD-Fehler)" && !t.records[0].numeric && t.records[1].value == L"1,234" &&
+                  s.value == t.records[0].value && s.unit == L"kWh" && !s.numeric,
               L"Feste Struktur mit ungültigen Ziffern: " + show(t) + L" – Hauptwert " + s.value);
+
+        // ---- Feste Datenstruktur (M-Bus-Dokumentation 6.2 und 8.3)
+        t = decode(L"68 13 13 68 08 05 73 78 56 34 12 0A 00 E9 7E 01 00 00 00 35 01 00 00 3C 16");
+        s = meters::Summarize({ t });
+        Check(t.error.empty() && t.h.idText == L"12345678" && t.h.access == 10 && t.h.medium == 7 && t.records.size() == 2 && t.records[0].name == L"Volumen" &&
+                  t.records[0].value == L"0,001" && t.records[0].unit == L"m³" && t.records[0].storage == 0 && t.records[1].value == L"0,135" &&
+                  t.records[1].unit == L"m³" && t.records[1].storage == 1 && Has(t.records[1].note, L"Zähler 2, Stichtagswert"),
+              L"Feste Struktur, Beispiel der Dokumentation (Wasser, 1 l aktuell, 135 l vom Stichtag): " + show(t));
+        Check(s.quantity == L"Volumen" && s.value == L"0,001" && s.unit == L"m³" && s.dueValue == L"0,135" && s.fixed && s.numeric, L"In der Zählerliste: Stand " + s.value +
+              L", Stichtag " + s.dueValue);
+        t = decode(L"68 13 13 68 08 01 73 78 56 34 12 01 00 0D 4E 34 12 00 00 56 00 00 00 88 16");
+        Check(t.error.empty() && t.h.medium == 4 && MediumName(4, true, true) == L"Wärme" && t.records.size() == 2 && t.records[0].value == L"123400" &&
+                  t.records[0].unit == L"kJ" && t.records[1].value == L"56" && t.records[1].unit == L"MJ" && t.records[1].storage == 0,
+              L"Feste Struktur, zwei Einheiten, beide aktuell: " + show(t));
+
+        // Statusbyte und Einheiten einzeln: u1 und u2 sind die beiden Medium/Einheit-Bytes, a und b die Zaehler, wie sie im Telegramm stehen
+        auto fixed = [&](uint8_t status, uint8_t u1, uint8_t u2, const Bytes& a, const Bytes& b, const Bytes& id = { 0x78, 0x56, 0x34, 0x12 }) {
+            Bytes d = id;
+            d.insert(d.end(), { 0x01, status, u1, u2 });
+            d.insert(d.end(), a.begin(), a.end());
+            d.insert(d.end(), b.begin(), b.end());
+            return decode(HexString(MakeLong(0x08, 1, CI_RSP_FIX, d)).c_str());
+        };
+        const Bytes c1{ 0x34, 0x12, 0x00, 0x00 }, c2{ 0x56, 0x00, 0x00, 0x00 };
+        t = fixed(0x01, 0x05, 0x05, { 0xFE, 0xFF, 0xFF, 0xFF }, { 0x10, 0x27, 0x00, 0x00 });
+        Check(t.records.size() == 2 && kwh(t, 0, -2) && kwh(t, 1, 10000) && t.records[0].storage == 0 && StatusText(t.h.status, true, true) == L"in Ordnung",
+              L"Statusbit 0: beide Zähler binär mit Vorzeichen, kein Fehler – " + show(t));
+        t = fixed(0x02, 0x05, 0x2C, c1, c2);
+        s = meters::Summarize({ t });
+        Check(t.records.size() == 2 && kwh(t, 0, 1234) && t.records[0].storage == 1 && t.records[1].storage == 1 && s.value.empty() && s.quantity == L"Energie" &&
+                  s.dueValue == L"1234" && s.unit == L"kWh" && StatusText(t.h.status, true, true) == L"in Ordnung, beide Werte vom Stichtag",
+              L"Statusbit 1: beide Werte vom Stichtag, kein aktueller Stand – " + StatusText(t.h.status, true, true) + L", Stichtagswert " + s.dueValue);
+        t = fixed(0xC0, 0x05, 0x05, c1, c2);
+        Check(t.records.size() == 2 && kwh(t, 0, 1234) && kwh(t, 1, 56) && t.records[0].storage == 0 && StatusText(t.h.status, true, true) == L"Herstellerbits 6",
+              L"Statusbits 6 und 7 gehören dem Hersteller: weiter BCD, aktuelle Werte – " + show(t));
+        Check(StatusText(0x0D, true, true) == L"Batterie schwach, dauerhafter Fehler" && StatusText(0x01, true) == L"Anwendung beschäftigt" &&
+                  StatusText(0x02, true) == L"Anwendungsfehler" && StatusText(0x00, true, true) == L"in Ordnung",
+              L"Statustext: Fehlerbits wie in der variablen Struktur, dort unverändert – " + StatusText(0x0D, true, true));
+
+        // Medien A bis E: hoechstwertiges Byte zuerst, obwohl das CI-Feld 73 lautet; Medium und Einheit selbst bleiben LSB zuerst
+        t = fixed(0x00, 0x6C, 0xEC, { 0x00, 0x00, 0x12, 0x34 }, { 0x00, 0x00, 0x00, 0x56 }, { 0x12, 0x34, 0x56, 0x78 });
+        Check(t.h.idText == L"12345678" && t.h.medium == 7 && t.records.size() == 2 && t.records[0].value == L"1234" && t.records[0].unit == L"m³" && t.records[1].value == L"56",
+              L"Medium D (Wasser, Modus 2) bei CI 73: Kennnummer und Zähler umgekehrt – " + show(t));
+        std::wstring bad;
+        const int media[16] = { 0, 1, 2, 3, 4, 5, 6, 7, 8, 0x0F, 3, 4, 6, 7, 8, 0x0F };
+        for (int m = 0; m < 16; ++m)
+            if (const Telegram x = fixed(0, (uint8_t)((m & 3) << 6 | 0x3F), (uint8_t)((m & 12) << 4 | 0x3F), c1, c2); x.h.medium != media[m])
+                bad += L" " + std::to_wstring(m) + L":" + HexString(Bytes{ x.h.medium });
+        Check(bad.empty(), L"16 Medien der festen Struktur" + bad);
+
+        // Einheiten: Zeit und Datum bleiben Ziffern; 3E = wie der andere Zaehler, aber vom Stichtag; 3F = ohne Einheit; 3A bis 3D reserviert
+        struct U { uint8_t code; const wchar_t *name, *value, *unit; };
+        const U units[] = {
+            { 0x00, L"Zeit", L"00001234", L"h,m,s" }, { 0x01, L"Datum", L"00001234", L"T,M,J" }, { 0x02, L"Energie", L"1,234", L"kWh" }, { 0x04, L"Energie", L"123,4", L"kWh" },
+            { 0x05, L"Energie", L"1234", L"kWh" }, { 0x0A, L"Energie", L"123400", L"MWh" }, { 0x0B, L"Energie", L"1234", L"kJ" }, { 0x0E, L"Energie", L"1234", L"MJ" },
+            { 0x11, L"Energie", L"1234", L"GJ" }, { 0x14, L"Leistung", L"1,234", L"kW" }, { 0x17, L"Leistung", L"1234", L"kW" }, { 0x1A, L"Leistung", L"1234", L"MW" },
+            { 0x1D, L"Leistung", L"1234", L"kJ/h" }, { 0x20, L"Leistung", L"1234", L"MJ/h" }, { 0x25, L"Leistung", L"123400", L"GJ/h" }, { 0x26, L"Volumen", L"0,001234", L"m³" },
+            { 0x29, L"Volumen", L"1,234", L"m³" }, { 0x2C, L"Volumen", L"1234", L"m³" }, { 0x2F, L"Volumenstrom", L"0,001234", L"m³/h" }, { 0x32, L"Volumenstrom", L"1,234", L"m³/h" },
+            { 0x37, L"Volumenstrom", L"123400", L"m³/h" }, { 0x38, L"Temperatur", L"1,234", L"°C" }, { 0x39, L"Heizkostenverteiler", L"1234", L"Einheiten" },
+            { 0x3A, L"Zähler 1", L"1234", L"Einheitencode 3A" }, { 0x3F, L"Zähler 1", L"1234", L"" },
+        };
+        bad.clear();
+        for (const U& x : units) {
+            const Telegram y = fixed(0, x.code, 0x3F, c1, c2);
+            if (y.records.size() != 2 || y.records[0].name != x.name || y.records[0].value != x.value || y.records[0].unit != x.unit || y.records[0].numeric != (x.code > 1) ||
+                y.records[0].storage)
+                bad += L" [" + HexString(Bytes{ x.code }) + L": " + show(y) + L"]";
+        }
+        Check(bad.empty(), L"25 Einheitencodes der festen Struktur" + bad);
+        t = fixed(0x00, 0x3E, 0x05, c1, c2);
+        s = meters::Summarize({ t });
+        Check(t.records.size() == 2 && kwh(t, 0, 1234) && t.records[0].storage == 1 && kwh(t, 1, 56) && t.records[1].storage == 0 && s.value == L"56" && s.dueValue == L"1234",
+              L"Code 3E beim ersten Zähler: Stand aus dem zweiten, Stichtagswert aus dem ersten – " + s.value + L" / " + s.dueValue);
+        t = fixed(0x00, 0x3E, 0x3E, c1, c2);
+        Check(t.records.size() == 2 && t.records[0].unit == L"Einheitencode 3E" && t.records[0].value == L"1234" && t.records[0].storage == 0, L"Zweimal 3E: keine Einheit geraten – " + show(t));
+        t = fixed(0x00, 0x05, 0x06, c1, c2);
+        s = meters::Summarize({ t });
+        Check(s.value == L"1234" && s.dueValue.empty(), L"Zwei aktuelle Werte: kein Stichtagswert");
+        // Der Hauptwert richtet sich nach dem Medium, nicht nach der Reihenfolge: Waermezaehler mit Volumen vor Energie, Wasserzaehler mit Durchfluss vor Volumen
+        s = meters::Summarize({ fixed(0x00, 0x2C, 0x45, c1, c2) });
+        const meters::Summary w = meters::Summarize({ fixed(0x00, 0xF2, 0x6C, c1, c2) });
+        Check(s.quantity == L"Energie" && s.value == L"56" && s.unit == L"kWh" && w.quantity == L"Volumen" && w.value == L"56" && w.unit == L"m³",
+              L"Hauptwert nach Medium: Wärme " + s.quantity + L" " + s.value + L" " + s.unit + L", Wasser " + w.quantity + L" " + w.value + L" " + w.unit);
+        t = fixed(0x00, 0x39, 0x3E, c1, c2);
+        s = meters::Summarize({ t });
+        Check(s.quantity == L"Heizkostenverteiler" && s.value == L"1234" && s.dueValue == L"56" && s.unit == L"Einheiten", L"Heizkostenverteiler mit fester Struktur: " + s.value + L" / " + s.dueValue);
+
+        // Rohe Bytes: Welche Telegramme darin koennen einen Zaehler aendern?
+        Bytes tx{ 0x55, 0x55, 0x68, 0x10 };
+        Bytes broken = MakeLong(0x53, 9, CI_DATA_SEND, CmdSetPrimary(7));
+        broken[7] ^= 1;
+        for (const Bytes& b : { broken, MakeLong(0x53, 253, CI_SELECT, Bytes(8, 0xFF)), MakeShort(0x5B, 5), Bytes{ ACK }, MakeLong(0x08, 5, CI_RSP_VAR, Bytes(12, 0)),
+                                MakeLong(0x73, 254, CI_DATA_SEND, CmdSetPrimary(7)), MakeLong(0x53, 6, BaudCI(9600), {}), MakeShort(C_SND_NKE, 255) })
+            tx.insert(tx.end(), b.begin(), b.end());
+        std::wstring all, change;
+        for (const Frame& x : FramesIn(tx)) {
+            all += L" " + HexString(Bytes{ x.c, x.a });
+            if (CanChange(x)) change += L" " + HexString(Bytes{ x.c, x.a, x.ci });
+        }
+        Check(all == L" 53 FD 5B 05 00 00 08 05 73 FE 53 06 40 FF" && change == L" 73 FE 51 53 06 BD", L"Rohe Bytes: gültige Telegramme" + all + L", ändern können" + change);
         t = build({ 0x0C, 0x06, 0x1A, 0x45, 0x00, 0x00, 0x0C, 0x13, 0x34, 0x12, 0x00, 0x00 });
         s = meters::Summarize({ t });
         Check(t.records.size() == 2 && s.quantity == L"Energie" && s.value == L"0000451A (BCD-Fehler)" && s.unit == L"kWh" && !s.numeric,
@@ -1063,6 +1161,13 @@ void TestReplies()
               L"Verspätete fremde Antwort: verworfen, die Wiederholung (gleiches FCB) liefert die richtige");
     }
     {
+        Script s([&](const Bytes& tx, int) { return isReq(tx) ? Reply(5, idA, kwh) : ack; });
+        s.io.stall = 60;
+        ts.clear();
+        Check(s.m->ReadAll(Prim(5), false, true, ts) == Result::Ok && ts.size() == 1 && s.io.sent.size() == 1,
+              L"PC steht länger still, als die Antwort dauern darf: Sie liegt schon im Puffer und zählt");
+    }
+    {
         Script s([&](const Bytes& tx, int) { return isReq(tx) ? ack : Reply(5, idA, kwh); });
         const bool nke = s.m->SndNke(5) == Result::Invalid && s.m->Last().fault == Fault::Unexpected;
         Check(nke && s.m->ReqUd2(5, fr) == Result::Invalid && s.m->Last().fault == Fault::Unexpected && Has(s.m->Why(), L"nur eine Bestätigung"),
@@ -1344,6 +1449,53 @@ void TestWrites()
         Target x;
         const bool ok = s.m->AddressForWrite(Prim(5), &x) == Result::Refused && tp->sent.size() == 2 && Has(s.m->Why(), L"mindestens zwei Geräte");
         Check(ok, L"Zweite Antwort erst nach 150 ms bei 2400 Baud: " + s.m->Why());
+    }
+
+    // ---- Eigenes Telegramm, Byte fuer Byte vorgegeben: Vorabfrage ohne SND_NKE und Auswahl, das Telegramm gilt nicht als Wiederholung
+    {
+        auto raw = [&cmd](Script& s, uint8_t a, uint8_t c, int accept = DOUBT_NONE) {
+            Frame rx;
+            const Result r = s.m->CheckRawTarget(a, (c & 0x20) != 0, accept);
+            return r == Result::Ok ? s.m->Raw(MakeLong(c, a, CI_DATA_SEND, cmd), true, rx) : r;
+        };
+        std::wstring bad;
+        for (int kind = 0; kind < 16; ++kind) {
+            const bool data = !(kind & 1), blind = kind & 2, garbled = kind & 8;
+            const uint8_t c = kind & 4 ? 0x53 : 0x73;
+            FakeBus bus{ { { 5, idA } }, {} };
+            bus.m[0].oneFcb = true;                         // merkt sich ein FCB fuer beide Richtungen: Die letzte Abfrage entscheidet
+            bus.m[0].fcb[0] = c >> 5 & 1;
+            bus.m[0].data = data;
+            bus.m[0].garbled = garbled;
+            auto s = bus.Job(2400, blind);
+            Result r = raw(*s, 5, c);
+            std::wstring sent = CFields(s->io.sent);
+            if (!data || garbled) {
+                if (r != Result::Refused || s->m->Unsure() != DOUBT_TARGET || bus.m[0].written + bus.m[0].repeated) bad += L" [nicht gefragt " + std::to_wstring(kind) + L"]";
+                s = bus.Job(2400, blind);
+                r = raw(*s, 5, c, DOUBT_TARGET);
+                sent += L" / " + CFields(s->io.sent);
+            }
+            if (r != Result::Ok || bus.m[0].written != 1 || bus.m[0].repeated || Has(sent, L"40")) bad += L" [" + std::to_wstring(kind) + L": " + sent + L"]";
+        }
+        Check(bad.empty(), L"Eigenes Telegramm mit C 53 und 73, mit und ohne Paritätserkennung, auch nach Zustimmung: einmal ausgeführt" + bad);
+        FakeBus two{ { { 5, idA }, { 5, idB } }, {} };
+        auto s = two.Job();
+        bool ok = raw(*s, 5, 0x73) == Result::Refused && s->m->Unsure() == DOUBT_TARGET && !two.m[0].written && !two.m[1].written;
+        Check(ok && !LogHas(*s, L"SND_UD"), L"Zwei Zähler an der Adresse: erst fragen – " + s->m->Why());
+        s = two.Job();
+        ok = raw(*s, 9, 0x73) == Result::Refused && s->m->Unsure() == DOUBT_TARGET && Has(s->m->Why(), L"kam keine Antwort");
+        Check(ok, L"Niemand antwortet: erst fragen – " + s->m->Why());
+        Script ack([](const Bytes&, int) { return Bytes{ ACK }; });
+        ok = raw(ack, 5, 0x73) == Result::Refused && ack.m->Unsure() == DOUBT_TARGET && Has(ack.m->Why(), L"nur eine Bestätigung (E5)");
+        Check(ok, L"Nur E5 statt Daten: erst fragen – " + ack.m->Why());
+        Script all(nullptr);
+        Check(all.m->CheckRawTarget(255, true) == Result::Ok && all.io.sent.empty(), L"Rundruf 255: keine Vorabfrage");
+        auto* tp = new TimedPort;
+        tp->answer = [&](const Bytes&) -> std::vector<TimedPort::Later> { return { { 5, Reply(5, idA, {}) }, { 150, Reply(5, idB, {}) } }; };
+        Session t(std::unique_ptr<port::Port>(tp), 2400, 0);
+        ok = t.m->CheckRawTarget(5, true) == Result::Refused && t.m->Unsure() == DOUBT_NONE && t.m->CheckRawTarget(5, true, DOUBT_TARGET) == Result::Refused;
+        Check(ok, L"Zwei Geräte nachgewiesen: auch mit Zustimmung nicht gesendet – " + t.m->Why());
     }
 
     // ---- Auf einen Schreibbefehl kommen Daten statt der Bestaetigung: nicht wiederholen

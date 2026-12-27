@@ -25,6 +25,7 @@ enum : uint8_t {
     ADDR_BROADCAST = 255,  // Rundruf ohne Antwort
     CI_DATA_SEND = 0x51,
     CI_SELECT = 0x52,
+    CI_SELECT_MSB = 0x56,  // Auswahl im Modus 2
     CI_APP_RESET = 0x50,
     CI_SYNC = 0x5C,
     CI_RSP_VAR = 0x72,     // variable Datenstruktur, LSB zuerst
@@ -55,6 +56,11 @@ enum class Parse { NeedMore, Ok, Bad };
 // verbraucht wurden; err beschreibt den Fehler (Pruefsumme, Laenge, Stoppzeichen).
 Parse ParseFrame(const uint8_t* p, size_t n, Frame& f, size_t& used, std::wstring& err);
 
+// Telegramm eines Masters, das einen Zaehler aendern kann: Befehl mit CI-Feld, ausser der Auswahl (sie betrifft nur die Adressierung)
+bool CanChange(const Frame& f);
+// Alle gueltigen Telegramme in rohen Bytes; Weckzeichen davor stoeren nicht
+std::vector<Frame> FramesIn(const Bytes& tx);
+
 // Baudraten-CI fuer 300..38400, 0 = nicht unterstuetzt
 uint8_t BaudCI(int baud);
 int CIToBaud(uint8_t ci);
@@ -62,8 +68,9 @@ int CIToBaud(uint8_t ci);
 // ------------------------------------------------------------------ Kennungen
 std::wstring ManufacturerString(uint16_t code);           // 3 Buchstaben, z. B. "REL"
 bool ManufacturerCode(const std::wstring& s, uint16_t& code);
-std::wstring MediumName(uint8_t medium, bool de);
-std::wstring StatusText(uint8_t status, bool de);         // Statusbyte nach EN 13757-3
+// fixed: aus der festen Datenstruktur. Sie nennt bei Waerme keine Einbaustelle, und im Statusbyte bedeuten die Bits 0 und 1 etwas anderes
+std::wstring MediumName(uint8_t medium, bool de, bool fixed = false);
+std::wstring StatusText(uint8_t status, bool de, bool fixed = false);
 std::wstring BcdId(const uint8_t* p);                     // 4 Byte BCD (LSB zuerst) -> 8 Ziffern
 bool ParseBcdId(const std::wstring& s, uint8_t out[4], bool allowWildcard); // "12345678" oder mit 'F'
 
@@ -104,6 +111,7 @@ struct Record {
     std::wstring note;        // Zusatz aus VIFE (z. B. "pro Stunde")
     bool numeric = false;
     bool unreadable = false;  // Zahl mit ungueltigen BCD-Ziffern: value zeigt die Rohziffern
+    uint8_t fixedUnit = 0xFF; // feste Datenstruktur: Einheitencode 00 bis 3F (dib und vib sind dann leer), sonst FF
     double number = 0;        // Wert in "unit" (nur wenn numeric)
 };
 

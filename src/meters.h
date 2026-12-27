@@ -58,7 +58,7 @@ Quantity Classify(const mbus::Record& r);
 
 // Das Wichtigste einer Ablesung: Kennung, Hauptwert (nach Medium), Stichtagswert, Uhrzeit des Zaehlers
 struct Summary {
-    bool header = false;
+    bool header = false, fixed = false;      // fixed: feste Datenstruktur (siehe mbus::StatusText)
     std::wstring id, man;                    // man = 3 Buchstaben (leer bei fester Datenstruktur)
     uint8_t version = 0, medium = 0xFF, status = 0;
     std::wstring quantity, value, unit;      // Hauptwert, z. B. Energie / 12345 / kWh

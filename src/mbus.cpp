@@ -107,6 +107,25 @@ Parse ParseFrame(const uint8_t* p, size_t n, Frame& f, size_t& used, std::wstrin
     }
 }
 
+bool CanChange(const Frame& f)
+{
+    return (f.type == FrameType::Long || f.type == FrameType::Control) && (f.c & 0x40) && f.ci != CI_SELECT && f.ci != CI_SELECT_MSB;
+}
+
+std::vector<Frame> FramesIn(const Bytes& tx)
+{
+    std::vector<Frame> v;
+    for (size_t i = 0; i < tx.size();) {
+        Frame f;
+        size_t used = 0;
+        std::wstring err;
+        const bool ok = ParseFrame(tx.data() + i, tx.size() - i, f, used, err) == Parse::Ok;
+        if (ok) v.push_back(f);
+        i += ok ? used : 1;
+    }
+    return v;
+}
+
 uint8_t BaudCI(int baud)
 {
     static const int b[] = { 300, 600, 1200, 2400, 4800, 9600, 19200, 38400 };
@@ -143,8 +162,9 @@ bool ManufacturerCode(const std::wstring& s, uint16_t& code)
     return true;
 }
 
-std::wstring MediumName(uint8_t m, bool de_)
+std::wstring MediumName(uint8_t m, bool de_, bool fixed)
 {
+    if (fixed && m == 0x04) return T("Wärme", "Heat");
     switch (m) {
     case 0x00: return T("Anderes", "Other");
     case 0x01: return T("Öl", "Oil");
@@ -192,11 +212,12 @@ std::wstring MediumName(uint8_t m, bool de_)
     }
 }
 
-std::wstring StatusText(uint8_t s, bool de_)
+std::wstring StatusText(uint8_t s, bool de_, bool fixed)
 {
     std::wstring t;
     auto add = [&](const wchar_t* x) { if (!t.empty()) t += L", "; t += x; };
-    switch (s & 3) {
+    // In der festen Datenstruktur melden die unteren beiden Bits keinen Fehler: Bit 0 = Zaehler binaer, Bit 1 = Werte vom Stichtag
+    switch (fixed ? 0 : s & 3) {
     case 1: add(T("Anwendung beschäftigt", "application busy")); break;
     case 2: add(T("Anwendungsfehler", "application error")); break;
     case 3: add(T("Alarm/abnormaler Zustand", "alarm/abnormal condition")); break;
@@ -206,6 +227,7 @@ std::wstring StatusText(uint8_t s, bool de_)
     if (s & 0x10) add(T("vorübergehender Fehler", "temporary error"));
     if (s & 0xE0) add(Fmt(T("Herstellerbits %X", "manufacturer bits %X"), s >> 5).c_str());
     if (t.empty()) t = T("in Ordnung", "OK");
+    if (fixed && (s & 0x02)) add(T("beide Werte vom Stichtag", "both values from the due date"));
     return t;
 }
 
@@ -268,6 +290,23 @@ bool HasWildcard(const uint8_t id[4])
     return false;
 }
 
+namespace {
+
+// Feste Datenstruktur: Das Medium steckt in den je zwei oberen Bits der beiden Einheitenbytes (in beiden Modi LSB zuerst)
+uint8_t FixedMediumCode(const Bytes& d) { return (uint8_t)((d[7] & 0xC0) >> 4 | (d[6] & 0xC0) >> 6); }
+
+// Modus 2: mehrbytige Felder MSB zuerst. Die Medien A bis E der festen Datenstruktur meinen das auch bei CI 73 (M-Bus-Dokumentation 8.3.1)
+bool MsbFirst(const Frame& f)
+{
+    if (f.ci == CI_RSP_FIX && f.data.size() >= 16) {
+        const uint8_t m = FixedMediumCode(f.data);
+        return m >= 0x0A && m <= 0x0E;
+    }
+    return f.ci == CI_RSP_VAR_MSB || f.ci == CI_RSP_FIX_MSB;
+}
+
+} // namespace
+
 bool AddressFromResponse(const Frame& f, SecondaryAddress& s)
 {
     s = SecondaryAddress{};
@@ -276,7 +315,7 @@ bool AddressFromResponse(const Frame& f, SecondaryAddress& s)
     const bool var = (f.ci == CI_RSP_VAR || f.ci == CI_RSP_VAR_MSB) && d.size() >= 12;
     const bool fix = (f.ci == CI_RSP_FIX || f.ci == CI_RSP_FIX_MSB) && d.size() >= 16;
     if (!var && !fix) return false;
-    const bool msb = f.ci == CI_RSP_VAR_MSB || f.ci == CI_RSP_FIX_MSB;      // Modus 2: mehrbytige Felder MSB zuerst
+    const bool msb = MsbFirst(f);
     for (int k = 0; k < 4; ++k) s.id[k] = d[msb ? 3 - k : k];
     if (var) {
         s.man = msb ? (uint16_t)(d[4] << 8 | d[5]) : (uint16_t)(d[4] | d[5] << 8);
@@ -441,6 +480,32 @@ Unit PrimaryVif(uint8_t v, bool de_)
     else if (c == 0x7E) { u = { T("beliebige VIF", "Any VIF"), L"" }; }
     else if (c == 0x7F) { u = { T("herstellerspezifisch", "Manufacturer specific"), L"" }; u.known = false; }
     else { u = { Fmt(T("VIF %02X", "VIF %02X"), c), L"" }; u.known = false; }
+    return u;
+}
+
+// Einheitencodes der festen Datenstruktur (M-Bus-Dokumentation 8.3.2). counter: 1 oder 2, fuer Codes ohne Groesse
+Unit FixedUnit(uint8_t c, int counter, bool de_)
+{
+    struct E { char q; const wchar_t* unit; int exp; };
+    static const E tab[] = {                             // ab 02 je drei Codes fuer das 1-, 10- und 100-fache
+        { 'E', L"kWh", -3 }, { 'E', L"kWh", 0 }, { 'E', L"MWh", 0 }, { 'E', L"kJ", 0 }, { 'E', L"MJ", 0 }, { 'E', L"GJ", 0 },
+        { 'P', L"kW", -3 }, { 'P', L"kW", 0 }, { 'P', L"MW", 0 }, { 'P', L"kJ/h", 0 }, { 'P', L"MJ/h", 0 }, { 'P', L"GJ/h", 0 },
+        { 'V', L"m³", -6 }, { 'V', L"m³", -3 }, { 'V', L"m³", 0 }, { 'F', L"m³/h", -6 }, { 'F', L"m³/h", -3 }, { 'F', L"m³/h", 0 },
+    };
+    Unit u;
+    if (c >= 0x02 && c <= 0x37) {
+        const E& e = tab[(c - 2) / 3];
+        u = { e.q == 'E' ? T("Energie", "Energy") : e.q == 'P' ? T("Leistung", "Power") : e.q == 'V' ? T("Volumen", "Volume") : T("Volumenstrom", "Volume flow"),
+              e.unit, e.exp + (c - 2) % 3 };
+    } else if (c <= 0x01) {                              // Ziffern zeigen, wie sie kommen: Ihre Anordnung beschreibt die Dokumentation nicht
+        u = { c ? T("Datum", "Date") : T("Zeit", "Time"), c ? T("T,M,J", "D,M,Y") : L"h,m,s" };
+        u.ident = true;
+    } else if (c == 0x38) u = { T("Temperatur", "Temperature"), L"°C", -3 };
+    else if (c == 0x39) u = { T("Heizkostenverteiler", "H.C.A. units"), T("Einheiten", "units"), 0 };
+    else {
+        u = { Fmt(T("Zähler %d", "Counter %d"), counter), c == 0x3F ? L"" : Fmt(T("Einheitencode %02X", "unit code %02X"), c) };
+        u.known = c == 0x3F;                             // 3F: ohne Einheit
+    }
     return u;
 }
 
@@ -627,7 +692,7 @@ bool DecodeResponse(const Frame& f, Telegram& t, bool de_)
     const Bytes& d = f.data;
     size_t i = 0;
     const uint8_t ci = f.ci;
-    const bool msb = ci == CI_RSP_VAR_MSB || ci == CI_RSP_FIX_MSB;          // Modus 2: mehrbytige Felder MSB zuerst
+    const bool msb = MsbFirst(f);
     SecondaryAddress sa;
     if (ci == CI_RSP_FIX || ci == CI_RSP_FIX_MSB) {
         // feste Datenstruktur: ID(4) Zugriff(1) Status(1) Medium/Einheit(2) Zaehler1(4) Zaehler2(4)
@@ -638,22 +703,35 @@ bool DecodeResponse(const Frame& f, Telegram& t, bool de_)
         t.h.idText = BcdId(t.h.id);
         t.h.access = d[4];
         t.h.status = d[5];
-        const bool binary = (d[5] & 0x80) != 0, stored = (d[5] & 0x40) != 0;
-        t.h.medium = (uint8_t)(((d[7] & 0xC0) >> 4) | ((d[6] & 0xC0) >> 6));       // Medium/Einheit in beiden Modi LSB zuerst
+        // Statusbits der festen Struktur (M-Bus-Dokumentation 6.2, Bild 16): Bit 0 = beide Zaehler binaer mit Vorzeichen statt BCD,
+        // Bit 1 = beide vom Stichtag statt aktuell. libmbus sucht sie in den Bits 7 und 6; die sind herstellerspezifisch
+        const bool binary = d[5] & 0x01, stored = d[5] & 0x02;
+        // Medien: 0 bis 8 wie in der variablen Struktur, A bis E = Gas, Waerme, Warmwasser, Wasser, Heizkostenverteiler im Modus 2, 9 und F reserviert
+        static const uint8_t media[16] = { 0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x0F, 0x03, 0x04, 0x06, 0x07, 0x08, 0x0F };
+        t.h.medium = media[FixedMediumCode(d)];
+        const uint8_t code[2] = { (uint8_t)(d[6] & 0x3F), (uint8_t)(d[7] & 0x3F) };
         for (int k = 0; k < 2; ++k) {
             Record r;
             r.data.assign(d.begin() + 8 + k * 4, d.begin() + 12 + k * 4);
             if (msb) std::reverse(r.data.begin(), r.data.end());
+            const bool same = code[k] == 0x3E && code[1 - k] != 0x3E;              // Einheit wie der andere Zaehler, aber Stichtagswert
+            r.fixedUnit = code[same ? 1 - k : k];
+            r.storage = stored || same;
+            const Unit u = FixedUnit(r.fixedUnit, k + 1, de_);
+            r.name = u.name;
+            r.unit = u.unit;
             long long v = 0;
             std::wstring raw;
-            if (binary) v = (long long)(uint32_t)IntLE(r.data.data(), 4);
+            if (binary) v = IntLE(r.data.data(), 4);
             else r.unreadable = !Bcd(r.data.data(), 4, v, raw);
-            r.name = Fmt(T("Zähler %d", "Counter %d"), k + 1);
-            r.unit = Fmt(T("Einheitencode %02X", "unit code %02X"), (k == 0 ? d[6] : d[7]) & 0x3F);
-            r.numeric = !r.unreadable;
-            r.value = r.numeric ? std::to_wstring(v) : raw + T(" (BCD-Fehler)", " (BCD error)");
-            r.number = r.numeric ? (double)v : 0;
-            r.note = stored ? T("Stichtagswert", "stored value") : T("aktueller Wert", "actual value");
+            if (r.unreadable) r.value = raw + T(" (BCD-Fehler)", " (BCD error)");
+            else if (u.ident) r.value = binary ? std::to_wstring(v) : raw;
+            else {
+                r.value = Scaled(v, u.exp, de_);
+                r.numeric = true;
+                r.number = (double)v * std::pow(10.0, u.exp);
+            }
+            r.note = Fmt(r.storage ? T("Zähler %d, Stichtagswert", "counter %d, due-date value") : T("Zähler %d", "counter %d"), k + 1);
             t.records.push_back(r);
         }
         return true;

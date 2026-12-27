@@ -4,6 +4,7 @@
 #include <cstdarg>
 #include <cstring>
 #include <cwchar>
+#include <utility>
 
 namespace mbus {
 
@@ -163,6 +164,14 @@ bool ParseTarget(const std::wstring& in, Target& t, std::wstring& err, bool isDe
 }
 
 namespace {
+// Schalter, der am Ende des Blocks wieder so steht wie vorher
+struct Flag {
+    bool &f, old;
+    explicit Flag(bool& b) : f(b), old(std::exchange(b, true)) {}
+    ~Flag() { f = old; }
+    Flag(const Flag&) = delete;
+};
+
 // Wie es nach einem abgelehnten Schreibauftrag weitergeht
 const wchar_t* FindHint(bool isDe)
 {
@@ -353,18 +362,18 @@ Result Master::ReceiveOnce(const Bytes& tx, Frame& rx)
     DWORD start = GetTickCount(), lastByte = 0, firstByte = 0;
     for (;;) {
         if (Cancelled()) return Result::Cancelled;
-        DWORD now = GetTickCount();
-        if (buf.empty()) {
-            if (now - start >= first) break;
-        } else if (now - lastByte >= inter) {
-            break;
-        }
-        int n = port_.Read(tmp, sizeof tmp, std::min<DWORD>(100, first));
+        // Nach Ablauf der Frist noch einmal nachsehen: Stand der PC kurz still, liegt die Antwort schon im Puffer
+        const DWORD now = GetTickCount();
+        const bool late = buf.empty() ? now - start >= first : now - lastByte >= inter;
+        const int n = port_.Read(tmp, sizeof tmp, late ? 1 : std::min<DWORD>(100, first));
         if (n < 0) {
             Log(LogKind::Error, TR("Lesefehler an der Schnittstelle", "Read error on the port"));
             return Result::PortError;
         }
-        if (n == 0) continue;
+        if (n == 0) {
+            if (late) break;
+            continue;
+        }
         buf.insert(buf.end(), tmp, tmp + n);
         lastByte = GetTickCount();
         if (!echoChecked) {                               // Echo des Pegelwandlers ausblenden
@@ -627,11 +636,7 @@ Result Master::ReqUd2(uint8_t a, Frame& rsp, int retries)
 
 Result Master::ReqUd2Single(uint8_t a, Frame& rsp, int retries)
 {
-    struct Flag {
-        bool& f;
-        explicit Flag(bool& b) : f(b) { f = true; }
-        ~Flag() { f = false; }
-    } flag(single_);
+    const Flag single(single_);
     Result r = ReqUd2(a, rsp, retries);
     if (r != Result::Ok || port_.SeesParity()) return r;
     // Antworten zwei Zaehler im Gleichtakt, stimmt die Pruefsumme der Ueberlagerung manchmal zufaellig. An einem COM-Anschluss
@@ -724,15 +729,22 @@ std::wstring Master::NotSingle(const std::wstring& addr, Fault garbled) const
                addr.c_str(), FaultText(last_.fault == Fault::None || last_.fault == Fault::NoReply ? garbled : last_.fault, opt_.de));
 }
 
+// Fehlerfrei erst nach gestoerten Antworten: Ein zweites Geraet kann gerade geschwiegen haben. deaf: Der Zaehler hoert nicht auf seine Sekundaeradresse
+std::wstring Master::LateReply(const std::wstring& addr, Fault garbled, bool deaf) const
+{
+    return Fmt(TR("Auf Adresse %s kam erst nach gestörten Antworten (%s) eine fehlerfreie%s. Ob dort noch ein Zähler hört, ist so nicht zu "
+                  "erkennen; alle würden die Änderung übernehmen.",
+                  "Address %s gave a clean reply only after garbled ones (%s)%s. Whether another meter listens there cannot be told this way; "
+                  "all of them would accept the change."),
+               addr.c_str(), FaultText(garbled, opt_.de),
+               deaf ? TR(", und auf seine Sekundäradresse reagiert dieser Zähler nicht", ", and this meter does not react to its secondary address") : L"");
+}
+
 // Nach einer Stoerung: Antwortet der Zaehler dreimal in Folge fehlerfrei? Bei zwei Zaehlern mit derselben Kennung stimmt die Pruefsumme
 // der Ueberlagerung hoechstens ab und zu, eine schlechte Leitung schafft es in einem der drei Anlaeufe
 Result Master::Steady(const SecondaryAddress& s)
 {
-    struct Flag {
-        bool& f;
-        explicit Flag(bool& b) : f(b) { f = true; }
-        ~Flag() { f = false; }
-    } flag(single_);
+    const Flag single(single_);
     Result r = Result::Invalid;
     for (int run = 0; run < 3; ++run) {
         for (int i = 0; i < 3; ++i) {
@@ -865,15 +877,7 @@ Result Master::PrimaryForWrite(const Target& t, Target* exact, int retries, int 
             }
             if (last_.second) return Refuse(NotSingle(AddressText(x.sec), oddFault) + TwinHint(opt_.de));
         }
-        auto doubt = [&] {
-            return Refuse(Fmt(TR("Auf Adresse %s kam erst nach gestörten Antworten (%s) eine fehlerfreie%s. Ob dort noch ein Zähler hört, ist so nicht zu "
-                                 "erkennen; alle würden die Änderung übernehmen.",
-                                 "Address %s gave a clean reply only after garbled ones (%s)%s. Whether another meter listens there cannot be told this way; "
-                                 "all of them would accept the change."),
-                              addr.c_str(), FaultText(oddFault, opt_.de),
-                              deaf ? TR(", und auf seine Sekundäradresse reagiert dieser Zähler nicht", ", and this meter does not react to its secondary address") : L""),
-                          DOUBT_TARGET);
-        };
+        auto doubt = [&] { return Refuse(LateReply(addr, oddFault, deaf), DOUBT_TARGET); };
         if (odd && !sure) return doubt();
         if (!exact) return Result::Ok;
         if (test) {
@@ -917,6 +921,28 @@ Result Master::PrimaryForWrite(const Target& t, Target* exact, int retries, int 
         Log(LogKind::Warn, TR("SND_NKE blieb ohne Bestätigung. Ob der Zähler den folgenden Befehl ausführt oder für eine Wiederholung des vorigen hält, zeigt nur das Auslesen danach.",
                               "SND_NKE was not acknowledged. Whether the meter executes the next command or takes it for a repetition of the previous one is only shown by reading afterwards."));
     return Result::Ok;
+}
+
+Result Master::CheckRawTarget(uint8_t a, bool fcb, int accept)
+{
+    if (a == ADDR_BROADCAST) return Result::Ok;
+    const bool sure = accept & DOUBT_TARGET;
+    const std::wstring addr = std::to_wstring(a);
+    const Flag single(single_);
+    Frame f;
+    fcbReq_[a] = sure || port_.SeesParity() ? !fcb : fcb;    // ohne Paritaetserkennung fragt ReqUd2Single zweimal, mit wechselndem FCB
+    const Result r = sure ? ReqUd2(a, f, 0) : ReqUd2Single(a, f, std::max(opt_.retries, 3));
+    if (r == Result::Cancelled || r == Result::PortError) return r;
+    if (last_.second) return Refuse(NotSingle(addr, oddFault_) + FindHint(opt_.de));
+    if (sure || (r == Result::Ok && !odd_)) return Result::Ok;
+    if (r == Result::Ok) return Refuse(LateReply(addr, oddFault_), DOUBT_TARGET);
+    if (!odd_ && NoData(r, last_, f))
+        return Refuse(Fmt(r == Result::NoReply ? TR("Auf die Datenabfrage an Adresse %s kam keine Antwort.", "The data request to address %s got no reply.")
+                                               : TR("Auf die Datenabfrage an Adresse %s kam nur eine Bestätigung (E5), keine Daten.",
+                                                    "The data request to address %s only got an acknowledge (E5), no data."), addr.c_str()) +
+                          TR(" Welche Zähler dort hören, ist so nicht zu erkennen; alle würden die Änderung übernehmen.",
+                             " Which meters listen there cannot be told this way; all of them would accept the change."), DOUBT_TARGET);
+    return Refuse(NotSingle(addr, oddFault_) + FindHint(opt_.de), DOUBT_TARGET);
 }
 
 Result Master::ReadAll(const Target& t, bool nkeFirst, bool allTelegrams, std::vector<Telegram>& out)

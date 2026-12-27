@@ -5,11 +5,11 @@ Small portable Windows tool to **read and configure M-Bus meters** (EN 13757-2/-
 **Download:** portable version under [Releases](https://github.com/MatzeRunner8/MBusConfBox/releases).
 Deutsch: [README.de.md](README.de.md)
 
-Version 1.6.2 (build 23)
+Version 1.6.3 (build 24)
 
 ## Features
 
-- **Read** – all records in plain text: quantity, value, unit, function, storage, tariff, subunit and raw bytes. Multi-telegram replies are fetched completely. Copy or save as CSV.
+- **Read** – all records in plain text: quantity, value, unit, function, storage, tariff, subunit and raw bytes. Multi-telegram replies are fetched completely. Besides the variable data structure it understands the fixed one of older meters, with units and due-date values. Copy or save as CSV.
 - **Scan bus** – primary addresses 0–250 or secondary addresses with wildcard search (e.g. `FFFFFFFF`, `1234FFFF`), optionally one manufacturer only. Double-click takes over the address, “Add to meter list” takes over the results. If the reply of an address is garbled, for example because several meters answer there, the result says so and cannot be taken over as an address. Also finds the **baud rate** of a meter (300 to 38400 baud).
 - **Meter list** – your meters with name, location, address and baud rate, stored in `MBusConfBox-meters.csv` next to the EXE (also editable in Excel). “Read all” reads them one after the other into one table: meter reading, due-date value and due date, meter time and status per meter. If a meter does not answer, the other baud rates are tried and the list is corrected. If a different meter than the one entered answers at the address, the status says so, and the list only changes if you confirm. Save the reading as CSV for Excel, one row per meter or one row per value. The columns “Success” and “Reply time” count every telegram of the session – in continuous mode they reveal meters with a bad connection.
 - **Cyclic reading** – reads the meter list every 1 minute to 24 hours, on the full minute, quarter hour or hour, and appends every reading to a history file (`MBusConfBox-history.csv`, CSV for Excel) – e.g. to watch consumption or flow temperature over days. While it runs, the PC does not go to sleep. Continuous reading stays on the port that was selected at the start: if the port is missing, the missed reading is entered in the history with time and reason. Once a COM port is back, the reading is made up for; with a gateway, reading continues at the next scheduled time. If the file is open in Excel, the rows are added as soon as it is closed again, at the latest on exit to a file of their own. Sample values from the simulator go to a separate history file (`MBusConfBox-history-Simulator.csv`), never between real readings.
@@ -18,7 +18,7 @@ Version 1.6.2 (build 23)
 - **Pulse adapters (Relay)** – reads and configures Relay PadPuls M1, M2 and M4: primary address, ID, medium, unit, counter reading, pulse value as a fraction (e.g. 5/2 × 1 l), tariff A/B, extended pulse sampling, device clock and next due date; freeze values, short/long telegram, erase monthly values, write protection. Shows the device clock, due-date value, serial number and monthly values. See below.
 - **Commands** – SND_NKE, application reset with subcode, deselect; manufacturer commands for Relay pulse adapters (freeze values, long/short telegram, write protection).
 - **Write record** – e.g. set counter values of pulse adapters (BCD or integer, storage/tariff/subunit, unit and resolution) with a preview of the telegram bytes.
-- **Own telegram** – send any telegram; replies are decoded.
+- **Own telegram** – send any telegram; replies are decoded. If it can change a meter, the program first checks whether exactly one answers.
 - **Network gateways** – level converters with a network port (M-Bus gateways, serial device servers) are entered once and then appear in the port list like a COM port: transparent TCP or RFC 2217, with a connection test. See below.
 - **Adapters and drivers** – all COM ports and USB serial adapters (CP210x, FTDI, CH340, PL2303 …) with their driver state and power saving; install missing drivers via Windows Update, turn off the adapter’s power saving permanently.
 - **Troubleshooting** – when the central unit does not find a meter or the line is disturbed: an assistant that narrows down the cause step by step, a line test, a connection test with reply times and a check of the baud rates on the bus. Results state what was measured and do not speculate: where the measurement is not enough, they name the test that decides. Where the remedy is clear, there is a remedy button. Results can be saved as a report (see below).
@@ -51,7 +51,9 @@ Before MBusConfBox changes a meter, it asks at the address you entered. It only 
 - **255 (broadcast):** only after asking you. No meter acknowledges the command, so MBusConfBox reports “sent, not confirmed”.
 - **Baud rate:** if another device already answers at this address at the new baud rate, the meter is not switched. Afterwards it checks which baud rate the meter answers at.
 
-For pulse adapters, the device that was read last must be the one that answers. Only “Own telegram” goes to a primary address without asking there first.
+For pulse adapters, the device that was read last must be the one that answers.
+
+The same applies to “Own telegram” when it goes to the address you entered, and the program sets the FCB itself. For bytes sent unchanged it only requests data beforehand, because their FCB stays as entered. If several devices are proven to answer, it does not send; if that cannot be told for certain, it asks whether to send anyway.
 
 ## USB level converters
 
@@ -103,7 +105,7 @@ Runs on Windows 7 SP1, 8.1, 10 and 11 (64-bit); dark mode needs Windows 10 versi
 
 Own development (clean room). Procedure and timing (reply timeout, retries, FCB, optical wake-up), the Relay manufacturer commands and the PadPuls settings were derived from an analysis of the program MBConf; no third-party code was copied. Wireless M-Bus follows EN 13757-4/-7 and the OMS specification; some sample radio telegrams in the simulator come from the test data of the open-source project wmbusmeters.
 
-**Not tested with real meters** – so far it has only been checked against the built-in simulators (332 automatic checks). This also applies to network gateways, Relay pulse adapters and radio sticks: none of them has been tried with real hardware yet. Read first and compare before writing to important meters.
+**Not tested with real meters** – so far it has only been checked against the built-in simulators (354 automatic checks). This also applies to network gateways, Relay pulse adapters and radio sticks: none of them has been tried with real hardware yet. Read first and compare before writing to important meters.
 
 ## Build
 
